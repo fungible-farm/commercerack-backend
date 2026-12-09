@@ -15,3 +15,6 @@ pg-migrate:
 # install sqlx-cli (postgres only)
 sqlx-install:
     cargo install sqlx-cli --no-default-features --features postgres,rustls
+
+# 🤓 CI entrypoint: .github/workflows/ci.yml runs this; Rust workspace jobs live in rust.yml (payments thread)
+ci-db: pg-test

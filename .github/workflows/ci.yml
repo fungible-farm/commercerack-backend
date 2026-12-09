@@ -1,0 +1,23 @@
+# CI: Postgres migration parity test. Each step is a justfile recipe; `just ci-db` reproduces locally.
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  db:
+    name: sqlx migrations on postgres:17 (parity with schema.sql)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just,sqlx-cli
+      - run: just ci-db
