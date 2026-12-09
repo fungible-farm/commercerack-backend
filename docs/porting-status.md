@@ -1,6 +1,8 @@
 # Porting status
 
-Snapshot 2026-12-09. Legend: ✅ done · 🔄 in progress (PR/branch) · ⏳ not started · 🗑 proposed drop.
+Snapshot 2026-12-09. Authoritative plan + appendices: project file `port-map/00-rust-port-plan.md` (KEEP-PORT / REPLACE-LIB / DEAD per module, 441 commands classified 69 REQUIRED / 239 ADMIN-ONLY / 133 UNUSED). This page is the summary.
+
+Legend: ✅ done · 🔄 in progress (PR/branch) · ⏳ not started · 🗑 proposed drop.
 
 ## Work streams
 
@@ -22,7 +24,7 @@ Size measured with `wc -l`. Decision column is a **recommendation** pending revi
 |---|---|---:|---|
 | JSON API surface | `JSONAPI`, `WEBAPI`, `ZWEBAPI`, `uwsgi/*` | 40.6k | Port: axum compat router; inventory the 441 commands, port the ones anycommerce calls first |
 | Marketplaces / syndication | `AMAZON3`, `EBAY2`, `LISTING`, `SYNDICATION`, `REPRICE`, `servers/`, `syndication-maps/` | 44.8k | Mostly 🗑; see dead-API table. Re-add Amazon (SP-API) / eBay (REST) later via maintained SDKs if needed |
-| Storefront render | `TOXML`, `TLC`, `PAGE`, `SITE`, `TEMPLATE`, `GTOOLSUI`, `NAVBUTTON` | 35.5k | 🗑 server-side render; SPA replaces it. Keep only data endpoints |
+| Storefront render | `TOXML`, `TLC`, `PAGE`, `SITE`, `TEMPLATE`, `GTOOLSUI`, `NAVBUTTON` | 35.5k | 🗑 TOXML/`vstore.pl`/PAGE/GTOOLSUI/NAVBUTTON; **keep TLC** (`commercerack-tlc`: pest parser) because stored emails, eBay listings and campaigns use it |
 | Jobs / reports | `BATCHJOB`, `REPORT`, `KPIBI`, `SCHEDULER` | 16.9k | Port: job queue worker; reports SHOULD become SQL views |
 | Platform / core | `ZOOVY`, `DBINFO`, `CFG`, `DOMAIN`, `PLATFORM`, `ZTOOLKIT`, `MEDIA` | 15.1k | Port: config (env/TOML), tenancy, DB pool, media |
 | Cart / checkout | `CART2`, `CART/` | 13.9k | Port first (critical path) |
@@ -52,6 +54,10 @@ Size measured with `wc -l`. Decision column is a **recommendation** pending revi
 | `AMAZON3`, `servers/amazon` (MWS) | Amazon MWS | Retired; SP-API replaces |
 | `PLUGIN::TWITTER` | Twitter API v1.1 | Retired |
 | `PLUGIN::STRIKEIRON`, `RATEPOINT`, `CENTRALDESKTOP`, `SILVERPOP`, `RESPONSECM` | various | Defunct / acquired |
+
+## 🚩 Security
+
+Committed TLS keys, cloud/gateway credentials and auth bypasses exist in the tree (see port plan §2). Credentials MUST be rotated before the fork is published; history purge (`git filter-repo`) needs owner approval.
 
 ## Database query porting
 
