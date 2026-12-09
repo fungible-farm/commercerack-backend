@@ -1,0 +1,38 @@
+# Rust workspace (crates/*): fmt, clippy pedantic, unit + integration tests.
+# Postgres migration parity test lives in ci.yml.
+name: rust
+on:
+  push:
+    branches: [master]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: pw
+          POSTGRES_DB: crk
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres -d crk"
+          --health-interval 2s --health-timeout 5s --health-retries 30
+      stripe-mock:
+        image: stripe/stripe-mock:latest
+        ports: ["12111:12111"]
+    env:
+      CARGO_TERM_COLOR: never
+      DATABASE_URL: postgres://postgres:pw@127.0.0.1:5432/crk
+      STRIPE_MOCK_URL: http://127.0.0.1:12111
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@just
+      - run: just rust-ci
+      - run: just payments-test-int

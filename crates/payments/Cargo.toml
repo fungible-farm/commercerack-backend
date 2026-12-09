@@ -1,0 +1,33 @@
+[package]
+name = "commercerack-payments"
+description = "Stripe PaymentIntents (cards, Apple Pay, Google Pay) replacing legacy lib/ZPAY/* gateways"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+async-stripe = { version = "1.0.0-rc.10", default-features = false, features = ["rustls-tls-native", "rustls-ring"] }
+async-stripe-core = { version = "1.0.0-rc.10", features = ["payment_intent"] }
+async-stripe-shared = "1.0.0-rc.10"
+async-stripe-types = "1.0.0-rc.10"
+async-stripe-webhook = { version = "1.0.0-rc.10", features = ["async-stripe-core"] }
+async-trait = "0.1.92"
+axum = "0.8"
+figment = { version = "0.10.19", features = ["env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls", "migrate", "macros", "uuid"] }
+thiserror = "2"
+tracing = "0.1"
+utoipa = { version = "6.0.0", features = ["uuid"] }
+utoipa-axum = "0.3.0"
+uuid = { version = "1.29.3", features = ["v7", "serde"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
+tower = { version = "0.5", features = ["util"] }
+
+[lints]
+workspace = true

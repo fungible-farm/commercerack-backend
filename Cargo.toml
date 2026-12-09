@@ -1,0 +1,15 @@
+# 🤓 Rust port workspace: each crate under crates/ replaces a Perl lib/ area.
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+rust-version = "1.91"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+module_name_repetitions = "allow"
+doc_markdown = "allow"

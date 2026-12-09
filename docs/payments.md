@@ -1,0 +1,154 @@
+# Payments: Stripe (cards, Apple Pay, Google Pay)
+
+`crates/payments` (crate `commercerack-payments`) is a library that `commercerack-api` mounts. It uses
+Stripe **PaymentIntents** with `automatic_payment_methods`. The storefront renders Stripe's
+**Express Checkout Element** for the Apple Pay, Google Pay and Link buttons, and/or the **Payment Element**
+for a card form. One backend path covers every wallet, so there is no separate Apple Pay or Google Pay
+integration.
+
+Greenfield design: there is no legacy schema or Perl compatibility. Ids are uuid v7. Money is `i64` minor
+units plus an uppercase ISO 4217 currency.
+
+## Flow
+
+```mermaid
+sequenceDiagram
+    participant B as Storefront
+    participant A as commercerack-api (payments routes)
+    participant O as commercerack-order (OrderAmounts)
+    participant S as Stripe
+    participant DB as Postgres
+    B->>A: GET /storefront/api/v1/payments/config
+    A-->>B: publishable_key
+    B->>A: POST /storefront/api/v1/payments/intents {shop_id, order_id}
+    A->>O: amount_due(shop, order)
+    A->>S: create PaymentIntent (idempotency key crk-order-amount-currency)
+    A->>DB: payment_intents
+    A-->>B: client_secret
+    B->>S: stripe.confirmPayment (card / Apple Pay / Google Pay)
+    S->>A: POST /webhooks/stripe (signed)
+    A->>DB: stripe_events de-dup, intent status, payment_transactions
+```
+
+## Mounting
+
+```rust
+let payments = Arc::new(commercerack_payments::Payments { cfg, stripe, store, orders });
+let (storefront, spec) = commercerack_payments::storefront_routes(payments.clone()).split_for_parts();
+app.nest("/storefront/api/v1/payments", storefront)
+   .merge(commercerack_payments::webhook_routes(payments)); // /webhooks/stripe
+```
+
+`store: Arc<dyn PaymentStore>` is `PgStore`. `orders: Arc<dyn OrderAmounts>` comes from commercerack-order.
+`PaymentsApi` / `spec` is the utoipa OpenAPI that gets merged into the server spec.
+
+## Routes
+
+| Route | Body / result |
+|---|---|
+| `GET …/payments/config` | `{publishable_key, manual_capture}`. No secrets. |
+| `POST …/payments/intents` | `{shop_id, order_id}` → `{id, stripe_intent_id, client_secret, amount_minor, currency}`. Errors: 404 no order; 409 already succeeded or authorized; 422 nothing due or unsupported currency; 502 Stripe |
+| `POST /webhooks/stripe` | Verified with `Stripe-Signature` → `{result: updated\|duplicate\|stale\|unknown_intent\|null}`. 400 bad signature; 500 store error, which makes Stripe retry |
+
+🚩 The amount always comes from `OrderAmounts`, never from the browser.
+⚠️ `shop_id` in the request body is temporary. It will be replaced by the `commercerack_auth::Shop` extractor, which reads the Host or `X-Shop-Domain` header.
+
+## Schema (`crates/payments/migrations`)
+
+| Table | Purpose |
+|---|---|
+| `payment_intents` | One row per Stripe intent: `shop_id`, `order_id`, amount, currency, `status` (`payment_intent_status` enum), livemode |
+| `payment_transactions` | Ledger rows `kind` ∈ authorization/sale/capture/void/refund/dispute, `status` ∈ pending/success/failure. Unique on `(stripe_object_id, kind)`, so cumulative refunds and disputes update their row in place |
+| `stripe_events` | Webhook idempotency (`evt_…`) |
+
+🤓 These files move to `crates/db/migrations` (as `20261210…`) when commercerack-db lands. At that point
+they gain `shop_id REFERENCES shops(id) ON DELETE CASCADE`, `crk_enable_tenant_rls()`, and run inside
+`tenant_tx`.
+
+## Status rules (`src/status.rs`)
+
+- The intent status mirrors Stripe. `requires_confirmation` maps to `requires_action`. Unknown future statuses are ignored.
+- **Forward-only:** a terminal status (`succeeded`, `canceled`) is never left, because Stripe does not guarantee event order. Every other move is allowed. For example, `processing` → `requires_payment_method` happens when an async debit fails.
+- Ledger rows by event:
+
+| Event | Transaction |
+|---|---|
+| `payment_intent.succeeded` | `sale` success (automatic capture) or `capture` success (manual), amount = `amount_received` |
+| `payment_intent.amount_capturable_updated` | `authorization` success |
+| `payment_intent.payment_failed` | `sale`/`authorization` failure, `failure_code` = decline_code or code |
+| `payment_intent.canceled` | `void` success |
+| `charge.refunded` | `refund` success, cumulative `amount_refunded` per charge |
+| `charge.dispute.created/updated/closed` | `dispute`: pending, then failure if lost or success if won |
+
+Enable exactly these events on the Stripe webhook endpoint. commercerack-order derives `financial_status` from them.
+
+## Configuration (env, `Config::from_env`)
+
+| Var | Notes |
+|---|---|
+| `STRIPE_SECRET_KEY` | `sk_test_…`. Use a restricted key in prod. 🚩 Never commit it. |
+| `STRIPE_PUBLISHABLE_KEY` | `pk_test_…` |
+| `STRIPE_WEBHOOK_SECRET` | `whsec_…`, from the Dashboard endpoint or `just payments-listen` |
+| `STRIPE_API_BASE` | Optional. Set it to `http://localhost:12111` for stripe-mock |
+| `PAYMENTS_CAPTURE` | `manual` authorizes now and captures later. Any other value captures automatically |
+
+## Frontend
+
+```js
+import { loadStripe } from '@stripe/stripe-js';
+
+const api = '/storefront/api/v1/payments';
+const cfg = await (await fetch(`${api}/config`)).json();
+const stripe = await loadStripe(cfg.publishable_key);
+const { client_secret } = await (await fetch(`${api}/intents`, {
+  method: 'POST', headers: { 'content-type': 'application/json' },
+  body: JSON.stringify({ shop_id, order_id }),
+})).json();
+
+const elements = stripe.elements({ clientSecret: client_secret });
+const express = elements.create('expressCheckout');     // Apple Pay, Google Pay, Link
+express.mount('#express-checkout');
+elements.create('payment').mount('#payment-element');   // optional card form
+
+async function pay() {
+  const { error } = await stripe.confirmPayment({
+    elements, confirmParams: { return_url: `${location.origin}/orders/${order_id}` },
+  });
+  if (error) showError(error.message); // the order outcome comes from the webhook, not from here
+}
+express.on('confirm', pay);
+```
+
+Wallet buttons only render on HTTPS, on a **registered domain**, and in a browser or device that has a wallet
+set up. Apple Pay needs Safari or iOS. Google Pay needs Chrome with a saved card.
+
+## Apple Pay and Google Pay setup (manual)
+
+1. Dashboard → Settings → Payment methods: enable **Apple Pay** and **Google Pay**.
+2. Register every storefront domain and subdomain with `STRIPE_SECRET_KEY=sk_… just payments-register-domain shop.example.com`, or in Dashboard → Settings → Payment method domains. A live-mode registration also covers sandboxes. Stripe performs Apple merchant validation, so you need no Apple Merchant ID or CSR.
+3. Local testing needs an HTTPS tunnel, such as ngrok, and that domain registered in the sandbox.
+4. Multi-shop custom domains: register each shop domain when it is added. Connect platforms register per connected account, using the `Stripe-Account` header.
+
+## Development
+
+```sh
+just payments-deps            # stripe-mock :12111 + postgres :55433
+export DATABASE_URL=postgres://postgres:pw@127.0.0.1:55433/crk
+just rust-ci                  # fmt, clippy pedantic, unit + route tests
+just payments-test-int        # stripe-mock + Postgres integration tests
+```
+
+Test cards: `4242 4242 4242 4242` succeeds, and `4000 0000 0000 9995` declines with `insufficient_funds`.
+
+## Replaced legacy code (reference only)
+
+`lib/ZPAY/*` holds 15 Perl gateway modules. These include Authorize.Net, Payflow, PayPal NVP/EC/WPS, LinkPoint,
+Skipjack, ECHO, FeeFighters, PayLeap and Amazon Simple Pay, most of them defunct, plus internal tenders
+(gift card, points, manual). None of them is ported, and Stripe replaces all of the card and wallet modules.
+Gift cards are planned as a v1 feature in their own crate.
+
+## Not yet
+
+- Refund and capture admin routes (`/admin/api/v1/payments/...`). Until they exist, use the Dashboard. Webhooks keep the ledger in sync either way.
+- Stripe Connect for each shop's own account. Today there is a single platform account.
+- Zero-decimal currency handling has to be checked against commercerack-core's `Money` once that exists.
