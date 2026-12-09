@@ -1,0 +1,59 @@
+//! commercerack-db: pool, the single migration set, and tenant-scoped transactions.
+//! 🤓 all workspace migrations live in crates/db/migrations (sqlx keeps one `_sqlx_migrations`).
+
+use commercerack_core::{Error, Id};
+use sqlx::postgres::PgPoolOptions;
+use sqlx::{PgPool, Postgres, Transaction};
+
+pub use sqlx;
+
+pub type Tx = Transaction<'static, Postgres>;
+
+pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+
+pub async fn connect(url: &str) -> Result<PgPool, sqlx::Error> {
+    PgPoolOptions::new().max_connections(20).connect(url).await
+}
+
+/// Begin a tx where RLS restricts every tenant table to `shop_id`.
+/// `SET LOCAL ROLE crk_app` drops owner/superuser RLS bypass; the login role must be a member of crk_app.
+pub async fn tenant_tx(pool: &PgPool, shop_id: Id) -> Result<Tx, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL ROLE crk_app")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SELECT set_config('app.shop_id', $1, true)")
+        .bind(shop_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
+#[allow(clippy::needless_pass_by_value)] // used as `map_err(map_err)`
+/// Map sqlx errors onto domain errors (unique → Conflict, FK/check → Invalid).
+#[must_use]
+pub fn map_err(e: sqlx::Error) -> Error {
+    match &e {
+        sqlx::Error::RowNotFound => Error::NotFound,
+        sqlx::Error::Database(d) => match d.code().as_deref() {
+            Some("23505") => Error::conflict(d.constraint().unwrap_or("unique").to_owned()),
+            Some("23503") => {
+                Error::invalid(format!("reference: {}", d.constraint().unwrap_or("fk")))
+            }
+            Some("23514" | "22P02" | "23502") => Error::invalid(d.message().to_owned()),
+            _ => Error::Internal(e.to_string()),
+        },
+        _ => Error::Internal(e.to_string()),
+    }
+}
+
+/// `?`-friendly: `query.fetch_one(&mut *tx).await.db()?`.
+pub trait DbResultExt<T> {
+    fn db(self) -> Result<T, Error>;
+}
+
+impl<T> DbResultExt<T> for Result<T, sqlx::Error> {
+    fn db(self) -> Result<T, Error> {
+        self.map_err(map_err)
+    }
+}

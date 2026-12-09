@@ -1,0 +1,15 @@
+[
+  {"name": "single default variant", "options": [], "variants": [{"price_minor": 1000}], "ok": true},
+  {"name": "two variants without options", "options": [], "variants": [{"price_minor": 1}, {"price_minor": 2}], "ok": false},
+  {"name": "size x colour", "options": [{"name": "Size", "values": ["S", "M"]}, {"name": "Color", "values": ["Red"]}],
+   "variants": [{"price_minor": 1, "options": ["S", "Red"]}, {"price_minor": 1, "options": ["M", "Red"]}], "ok": true},
+  {"name": "unknown value", "options": [{"name": "Size", "values": ["S"]}], "variants": [{"price_minor": 1, "options": ["XL"]}], "ok": false},
+  {"name": "wrong arity", "options": [{"name": "Size", "values": ["S"]}], "variants": [{"price_minor": 1}], "ok": false},
+  {"name": "duplicate combination", "options": [{"name": "Size", "values": ["S", "M"]}],
+   "variants": [{"price_minor": 1, "options": ["S"]}, {"price_minor": 2, "options": ["S"]}], "ok": false},
+  {"name": "duplicate option name", "options": [{"name": "Size", "values": ["S"]}, {"name": "size", "values": ["M"]}],
+   "variants": [{"price_minor": 1, "options": ["S", "M"]}], "ok": false},
+  {"name": "duplicate option value", "options": [{"name": "Size", "values": ["S", "S"]}], "variants": [{"price_minor": 1, "options": ["S"]}], "ok": false},
+  {"name": "duplicate sku", "options": [{"name": "Size", "values": ["S", "M"]}],
+   "variants": [{"price_minor": 1, "options": ["S"], "sku": "X"}, {"price_minor": 1, "options": ["M"], "sku": "X"}], "ok": false}
+]

@@ -1,0 +1,39 @@
+[package]
+name = "commercerack-api"
+description = "axum REST: /admin/api/v1 + /storefront/api/v1, OpenAPI via utoipa"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+commercerack-core = { workspace = true, features = ["http"] }
+commercerack-db.workspace = true
+commercerack-auth.workspace = true
+commercerack-catalog.workspace = true
+commercerack-inventory.workspace = true
+commercerack-customer.workspace = true
+commercerack-cart.workspace = true
+commercerack-order.workspace = true
+axum.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tower-http.workspace = true
+utoipa.workspace = true
+utoipa-axum.workspace = true
+utoipa-scalar.workspace = true
+uuid.workspace = true
+validator.workspace = true
+chrono.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+tower.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

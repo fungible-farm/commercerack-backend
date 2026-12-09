@@ -1,0 +1,29 @@
+[package]
+name = "commercerack-auth"
+description = "argon2 passwords, opaque session tokens, staff RBAC, tenant extractors"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+commercerack-core = { workspace = true, features = ["http"] }
+commercerack-db.workspace = true
+argon2.workspace = true
+axum.workspace = true
+base64.workspace = true
+rand.workspace = true
+serde.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+utoipa.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+tower.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
