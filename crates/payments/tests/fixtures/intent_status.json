@@ -1,0 +1,20 @@
+[
+  {"status":"succeeded","capture":"automatic","decline":null,"has_error":false,"want":"001"},
+  {"status":"succeeded","capture":"automatic_async","decline":null,"has_error":false,"want":"001"},
+  {"status":"succeeded","capture":"manual","decline":null,"has_error":false,"want":"002"},
+  {"status":"requires_capture","capture":"manual","decline":null,"has_error":false,"want":"199"},
+  {"status":"processing","capture":"automatic","decline":null,"has_error":false,"want":"120"},
+  {"status":"requires_action","capture":"automatic","decline":null,"has_error":false,"want":"150"},
+  {"status":"requires_confirmation","capture":"automatic","decline":null,"has_error":false,"want":"150"},
+  {"status":"requires_payment_method","capture":"automatic","decline":null,"has_error":false,"want":"101"},
+  {"status":"requires_payment_method","capture":"automatic","decline":null,"has_error":true,"want":"200"},
+  {"status":"requires_payment_method","capture":"automatic","decline":"generic_decline","has_error":true,"want":"200"},
+  {"status":"requires_payment_method","capture":"automatic","decline":"insufficient_funds","has_error":true,"want":"204"},
+  {"status":"requires_payment_method","capture":"automatic","decline":"expired_card","has_error":true,"want":"203"},
+  {"status":"requires_payment_method","capture":"automatic","decline":"incorrect_cvc","has_error":true,"want":"207"},
+  {"status":"requires_payment_method","capture":"automatic","decline":"fraudulent","has_error":true,"want":"206"},
+  {"status":"requires_payment_method","capture":"automatic","decline":"incorrect_number","has_error":true,"want":"208"},
+  {"status":"requires_payment_method","capture":"automatic","decline":"processing_error","has_error":true,"want":"250"},
+  {"status":"canceled","capture":"automatic","decline":null,"has_error":false,"want":"603"},
+  {"status":"some_future_status","capture":"automatic","decline":null,"has_error":false,"want":"257"}
+]
