@@ -3,7 +3,7 @@
 //! 🤓 when commercerack-db lands, `PaymentStore` moves there and this crate keeps only the impl.
 
 use std::collections::{HashMap, HashSet};
-use std::future::Future;
+use std::future::{Future, ready};
 use std::sync::Mutex;
 
 use sqlx::PgPool;
@@ -222,45 +222,55 @@ impl MemStore {
     }
 }
 
+// Sync bodies wrapped in `ready()`: no awaits, so no `async fn` (clippy::unused_async_trait_impl).
 impl PaymentStore for MemStore {
-    async fn quote(&self, order: &OrderRef) -> Result<Option<Quote>, StoreError> {
-        Ok(self.lock().orders.get(order).cloned())
+    fn quote(
+        &self,
+        order: &OrderRef,
+    ) -> impl Future<Output = Result<Option<Quote>, StoreError>> + Send {
+        ready(Ok(self.lock().orders.get(order).cloned()))
     }
 
-    async fn link_intent(
+    fn link_intent(
         &self,
         order: &OrderRef,
         intent_id: &str,
         _: i64,
         _: &str,
-    ) -> Result<(), StoreError> {
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
         self.lock()
             .intents
             .insert(intent_id.to_owned(), order.clone());
-        Ok(())
+        ready(Ok(()))
     }
 
-    async fn apply_event(
+    fn apply_event(
         &self,
         event_id: &str,
         _: &str,
         intent_id: &str,
         new: Zps,
-    ) -> Result<Applied, StoreError> {
+    ) -> impl Future<Output = Result<Applied, StoreError>> + Send {
+        ready(Ok(self.apply_sync(event_id, intent_id, new)))
+    }
+}
+
+impl MemStore {
+    fn apply_sync(&self, event_id: &str, intent_id: &str, new: Zps) -> Applied {
         let mut m = self.lock();
         if !m.events.insert(event_id.to_owned()) {
-            return Ok(Applied::Duplicate);
+            return Applied::Duplicate;
         }
         let Some(order) = m.intents.get(intent_id).cloned() else {
-            return Ok(Applied::UnknownIntent);
+            return Applied::UnknownIntent;
         };
         let Some(q) = m.orders.get_mut(&order) else {
-            return Ok(Applied::UnknownIntent);
+            return Applied::UnknownIntent;
         };
         if !should_apply(&q.payment_status, new) {
-            return Ok(Applied::Stale);
+            return Applied::Stale;
         }
         new.code().clone_into(&mut q.payment_status);
-        Ok(Applied::Updated)
+        Applied::Updated
     }
 }
