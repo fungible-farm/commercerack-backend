@@ -11,7 +11,7 @@ Legend: ✅ done · 🔄 in progress (PR/branch) · ⏳ not started · 🗑 prop
 | MySQL → Postgres schema | 🔄 | PR #1 `feat/postgres-schema` (sqlx migrations, pgloader-generated) |
 | Perl inventory / port plan | 🔄 | separate work stream |
 | Containerization (backend + Postgres) | 🔄 | separate work stream |
-| Payments: Stripe + Google Pay + Apple Pay | 🔄 | separate work stream |
+| Payments: Stripe + Google Pay + Apple Pay | 🔄 | PR #2, see [payments.md](payments.md) |
 | CI (build + tests green) | 🔄 | separate work stream; no `.github/workflows` on `master` yet |
 | Rust workspace / first crate | ⏳ | — |
 | Documentation | 🔄 | this branch |

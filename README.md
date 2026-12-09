@@ -21,6 +21,7 @@ The port MUST:
 | [docs/architecture.md](docs/architecture.md) | Legacy runtime topology, request flow, target Rust architecture (diagrams) |
 | [docs/development.md](docs/development.md) | Local setup, toolchain, `just` recipes, env gotchas |
 | [docs/schema.md](docs/schema.md) | Database notes, MySQL→Postgres mapping pointer |
+| [docs/payments.md](docs/payments.md) | Stripe (cards, Google Pay, Apple Pay) flow, env, routes, ZPAY gateway status (PR #2) |
 | [docs/porting-status.md](docs/porting-status.md) | Subsystem inventory, size, port/drop decisions, status |
 | [docs/legacy/](docs/legacy/) | Original 2014 README and CentOS build notes (reference only) |
 
