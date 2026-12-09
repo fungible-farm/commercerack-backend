@@ -1,0 +1,15 @@
+-- 🤓 pgloader cast rules: MySQL 5.7 (schema.sql) -> Postgres. Driven by `just pg-regen`.
+-- ⚠️ GUESS: 0000-00-00 zero-dates become NULL (NOT NULL + zero default dropped); unix *_GMT int columns stay bigint.
+LOAD DATABASE
+  FROM mysql://root:pw@my/commercerack
+  INTO postgresql://postgres:pw@pg/commercerack
+WITH schema only, create tables, create indexes, foreign keys, downcase identifiers
+SET PostgreSQL PARAMETERS search_path to 'public'
+CAST type timestamp with extra on update current timestamp to timestamptz keep default keep not null,
+     type timestamp when default 'CURRENT_TIMESTAMP' to timestamptz keep default keep not null,
+     type datetime when default 'CURRENT_TIMESTAMP' to timestamptz keep default,
+     type timestamp to timestamptz drop default drop not null using zero-dates-to-null,
+     type datetime to timestamptz drop default drop not null using zero-dates-to-null,
+     type date drop not null drop default using zero-dates-to-null,
+     type tinyint when (= precision 1) to boolean drop typemod
+ALTER SCHEMA 'commercerack' RENAME TO 'public';
