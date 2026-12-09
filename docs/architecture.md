@@ -80,12 +80,13 @@ flowchart LR
 | Async jobs | uWSGI spooler, BATCHJOB, cron | Postgres-backed job queue (e.g. `apalis`) |
 | Payments | 15 `ZPAY::*` gateways | Stripe only (`async-stripe`) |
 | Images | Image::Magick | `image` crate |
-| Templates | TOXML/TLC server render | dropped; SPA renders |
-| Search | Elasticsearch (old client) | Postgres FTS or maintained engine; decide in port |
+| Templates | TOXML/TLC server render | TOXML dropped; TLC kept for emails/listings (`pest`) |
+| Search | Elasticsearch (old client) | `tantivy` or `meilisearch-sdk` |
+| Config | `/etc/commercerack.ini`, `platform.yaml` | `figment` |
 
 Design rules for the port:
 
-- Each subsystem MUST land as its own crate in a Cargo workspace (`crates/<domain>`), with tests before code (TDD).
+- Each subsystem MUST land as its own crate in the root Cargo workspace (`members = ["crates/*"]`), named `commercerack-<context>` (core, db, api, catalog, cart, order, payments, shipping, tlc, media, jobs, migrate), tests first (TDD).
 - The compat router MUST preserve command names and response shapes the frontend consumes; new endpoints MAY be REST.
 - Card data MUST NOT touch the backend; Stripe Elements / Payment Request handles it (PCI SAQ-A).
 - Tenancy (`MID`/`USERNAME` columns) SHOULD be preserved in schema v1, then enforced via Postgres RLS.
