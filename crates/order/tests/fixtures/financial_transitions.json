@@ -1,0 +1,278 @@
+[
+ {
+  "name": "auth from pending",
+  "from": {
+   "status": "pending",
+   "total_minor": 1000,
+   "paid_minor": 0,
+   "refunded_minor": 0
+  },
+  "event": {
+   "type": "authorized",
+   "amount_minor": 1000
+  },
+  "want": {
+   "applied": {
+    "status": "authorized",
+    "total_minor": 1000,
+    "paid_minor": 0,
+    "refunded_minor": 0
+   }
+  }
+ },
+ {
+  "name": "late auth after paid ignored",
+  "from": {
+   "status": "paid",
+   "total_minor": 1000,
+   "paid_minor": 1000,
+   "refunded_minor": 0
+  },
+  "event": {
+   "type": "authorized",
+   "amount_minor": 1000
+  },
+  "want": "ignored"
+ },
+ {
+  "name": "capture full",
+  "from": {
+   "status": "authorized",
+   "total_minor": 1000,
+   "paid_minor": 0,
+   "refunded_minor": 0
+  },
+  "event": {
+   "type": "captured",
+   "amount_minor": 1000
+  },
+  "want": {
+   "applied": {
+    "status": "paid",
+    "total_minor": 1000,
+    "paid_minor": 1000,
+    "refunded_minor": 0
+   }
+  }
+ },
+ {
+  "name": "capture partial",
+  "from": {
+   "status": "pending",
+   "total_minor": 1000,
+   "paid_minor": 0,
+   "refunded_minor": 0
+  },
+  "event": {
+   "type": "captured",
+   "amount_minor": 400
+  },
+  "want": {
+   "applied": {
+    "status": "partially_paid",
+    "total_minor": 1000,
+    "paid_minor": 400,
+    "refunded_minor": 0
+   }
+  }
+ },
+ {
+  "name": "capture rest",
+  "from": {
+   "status": "partially_paid",
+   "total_minor": 1000,
+   "paid_minor": 400,
+   "refunded_minor": 0
+  },
+  "event": {
+   "type": "captured",
+   "amount_minor": 600
+  },
+  "want": {
+   "applied": {
+    "status": "paid",
+    "total_minor": 1000,
+    "paid_minor": 1000,
+    "refunded_minor": 0
+   }
+  }
+ },
+ {
+  "name": "duplicate capture after paid ignored",
+  "from": {
+   "status": "paid",
+   "total_minor": 1000,
+   "paid_minor": 1000,
+   "refunded_minor": 0
+  },
+  "event": {
+   "type": "captured",
+   "amount_minor": 1000
+  },
+  "want": "ignored"
+ },
+ {
+  "name": "capture after void rejected",
+  "from": {
+   "status": "voided",
+   "total_minor": 1000,
+   "paid_minor": 0,
+   "refunded_minor": 0
+  },
+  "event": {
+   "type": "captured",
+   "amount_minor": 1000
+  },
+  "want": "rejected"
+ },
+ {
+  "name": "zero capture rejected",
+  "from": {
+   "status": "pending",
+   "total_minor": 1000,
+   "paid_minor": 0,
+   "refunded_minor": 0
+  },
+  "event": {
+   "type": "captured",
+   "amount_minor": 0
+  },
+  "want": "rejected"
+ },
+ {
+  "name": "failed is ignored",
+  "from": {
+   "status": "pending",
+   "total_minor": 1000,
+   "paid_minor": 0,
+   "refunded_minor": 0
+  },
+  "event": {
+   "type": "failed"
+  },
+  "want": "ignored"
+ },
+ {
+  "name": "void pending",
+  "from": {
+   "status": "pending",
+   "total_minor": 1000,
+   "paid_minor": 0,
+   "refunded_minor": 0
+  },
+  "event": {
+   "type": "voided"
+  },
+  "want": {
+   "applied": {
+    "status": "voided",
+    "total_minor": 1000,
+    "paid_minor": 0,
+    "refunded_minor": 0
+   }
+  }
+ },
+ {
+  "name": "void authorized",
+  "from": {
+   "status": "authorized",
+   "total_minor": 1000,
+   "paid_minor": 0,
+   "refunded_minor": 0
+  },
+  "event": {
+   "type": "voided"
+  },
+  "want": {
+   "applied": {
+    "status": "voided",
+    "total_minor": 1000,
+    "paid_minor": 0,
+    "refunded_minor": 0
+   }
+  }
+ },
+ {
+  "name": "void paid rejected",
+  "from": {
+   "status": "paid",
+   "total_minor": 1000,
+   "paid_minor": 1000,
+   "refunded_minor": 0
+  },
+  "event": {
+   "type": "voided"
+  },
+  "want": "rejected"
+ },
+ {
+  "name": "partial refund",
+  "from": {
+   "status": "paid",
+   "total_minor": 1000,
+   "paid_minor": 1000,
+   "refunded_minor": 0
+  },
+  "event": {
+   "type": "refunded",
+   "amount_minor": 300
+  },
+  "want": {
+   "applied": {
+    "status": "partially_refunded",
+    "total_minor": 1000,
+    "paid_minor": 1000,
+    "refunded_minor": 300
+   }
+  }
+ },
+ {
+  "name": "refund rest",
+  "from": {
+   "status": "partially_refunded",
+   "total_minor": 1000,
+   "paid_minor": 1000,
+   "refunded_minor": 300
+  },
+  "event": {
+   "type": "refunded",
+   "amount_minor": 700
+  },
+  "want": {
+   "applied": {
+    "status": "refunded",
+    "total_minor": 1000,
+    "paid_minor": 1000,
+    "refunded_minor": 1000
+   }
+  }
+ },
+ {
+  "name": "over-refund rejected",
+  "from": {
+   "status": "paid",
+   "total_minor": 1000,
+   "paid_minor": 1000,
+   "refunded_minor": 0
+  },
+  "event": {
+   "type": "refunded",
+   "amount_minor": 1001
+  },
+  "want": "rejected"
+ },
+ {
+  "name": "refund unpaid rejected",
+  "from": {
+   "status": "pending",
+   "total_minor": 1000,
+   "paid_minor": 0,
+   "refunded_minor": 0
+  },
+  "event": {
+   "type": "refunded",
+   "amount_minor": 1
+  },
+  "want": "rejected"
+ }
+]

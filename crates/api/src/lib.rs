@@ -1,0 +1,112 @@
+//! commercerack-api: axum REST.
+//!
+//! | prefix | auth | tenant |
+//! |---|---|---|
+//! | `/admin/api/v1` | `Authorization: Bearer` staff session or API key | from the token |
+//! | `/storefront/api/v1` | optional customer bearer | `X-Shop-Domain` header, else `Host` |
+//!
+//! `GET /openapi.json` serves the generated spec; `GET /docs` serves Scalar.
+
+pub mod admin;
+pub mod bootstrap;
+pub mod extract;
+pub mod storefront;
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::extract::FromRef;
+use axum::routing::get;
+use commercerack_core::config::Config;
+use sqlx::PgPool;
+use utoipa::OpenApi;
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_scalar::{Scalar, Servable};
+
+#[derive(Clone)]
+pub struct AppState {
+    pub pool: PgPool,
+    pub cfg: Arc<Config>,
+}
+
+impl FromRef<AppState> for PgPool {
+    fn from_ref(s: &AppState) -> PgPool {
+        s.pool.clone()
+    }
+}
+
+#[derive(OpenApi)]
+#[openapi(
+    info(title = "CommerceRack API", description = "Headless commerce: admin + storefront REST. Money is integer minor units + ISO 4217 currency."),
+    tags((name = "admin", description = "Shop administration (staff / API key)"), (name = "storefront", description = "Public storefront API")),
+    modifiers(&BearerAuth)
+)]
+struct ApiDoc;
+
+struct BearerAuth;
+
+impl utoipa::Modify for BearerAuth {
+    fn modify(&self, api: &mut utoipa::openapi::OpenApi) {
+        use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
+        api.components
+            .get_or_insert_with(Default::default)
+            .add_security_scheme(
+                "bearer",
+                SecurityScheme::Http(HttpBuilder::new().scheme(HttpAuthScheme::Bearer).build()),
+            );
+    }
+}
+
+/// Router + OpenAPI document (before state is applied).
+pub fn api() -> (Router<AppState>, utoipa::openapi::OpenApi) {
+    OpenApiRouter::with_openapi(ApiDoc::openapi())
+        .nest("/admin/api/v1", admin::routes())
+        .nest("/storefront/api/v1", storefront::routes())
+        .split_for_parts()
+}
+
+#[must_use]
+pub fn openapi() -> utoipa::openapi::OpenApi {
+    api().1
+}
+
+pub fn app(state: AppState) -> Router {
+    let (router, spec) = api();
+    let cors = cors(&state.cfg.cors_origins);
+    let spec_json = spec.clone();
+    router
+        .route("/healthz", get(|| async { "ok" }))
+        .route(
+            "/openapi.json",
+            get(move || async move { axum::Json(spec_json) }),
+        )
+        .merge(Scalar::with_url("/docs", spec))
+        .layer(cors)
+        .layer(tower_http::trace::TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+fn cors(origins: &str) -> tower_http::cors::CorsLayer {
+    use axum::http::{HeaderName, HeaderValue, Method, header};
+    use tower_http::cors::{AllowOrigin, CorsLayer};
+    let list: Vec<HeaderValue> = origins
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(|o| o.parse().ok())
+        .collect();
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::list(list))
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PATCH,
+            Method::PUT,
+            Method::DELETE,
+        ])
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            HeaderName::from_static("x-shop-domain"),
+        ])
+}

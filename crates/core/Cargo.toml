@@ -1,0 +1,28 @@
+[package]
+name = "commercerack-core"
+description = "Shared primitives: uuid v7 ids, integer money, errors, config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+http = ["dep:axum", "dep:serde_json", "dep:tracing"]
+
+[dependencies]
+axum = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+figment.workspace = true
+iso_currency.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+utoipa.workspace = true
+uuid.workspace = true
+validator.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true
