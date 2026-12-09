@@ -1,0 +1,17 @@
+[
+  {"current":"","new":"101","apply":true},
+  {"current":"101","new":"150","apply":true},
+  {"current":"150","new":"204","apply":true},
+  {"current":"204","new":"001","apply":true},
+  {"current":"199","new":"002","apply":true},
+  {"current":"120","new":"001","apply":true},
+  {"current":"001","new":"120","apply":false},
+  {"current":"001","new":"001","apply":false},
+  {"current":"001","new":"400","apply":true},
+  {"current":"001","new":"303","apply":true},
+  {"current":"400","new":"301","apply":true},
+  {"current":"400","new":"001","apply":false},
+  {"current":"303","new":"001","apply":false},
+  {"current":"603","new":"001","apply":false},
+  {"current":"603","new":"101","apply":false}
+]
