@@ -1,0 +1,65 @@
+# Adversarial review (Claude Code headless): `just review-council` + `just gauntlet` on the PR diff.
+# Paid model runs, so on demand only: manual dispatch, or adding the label `review` to a PR.
+# Skipped (not failed) when the repository has no ANTHROPIC_API_KEY secret (also: PRs from forks).
+name: review
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: base ref to diff against (git diff base...HEAD)
+        default: master
+  pull_request:
+    types: [labeled]
+permissions:
+  contents: read
+concurrency:
+  group: review-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  gate:
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'review'
+    runs-on: ubuntu-latest
+    outputs:
+      has_key: ${{ steps.key.outputs.has_key }}
+    steps:
+      - id: key
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          if [ -n "$ANTHROPIC_API_KEY" ]; then echo "has_key=true" >> "$GITHUB_OUTPUT";
+          else echo "has_key=false" >> "$GITHUB_OUTPUT"; echo "::notice::ANTHROPIC_API_KEY secret not set: review skipped"; fi
+  review:
+    needs: gate
+    if: needs.gate.outputs.has_key == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        tool: [review-council, gauntlet]
+    env:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      BASE: ${{ github.event_name == 'workflow_dispatch' && inputs.base || github.base_ref }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          # review the PR head commit itself, not the merge ref
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@just
+      - run: npm install -g @anthropic-ai/claude-code
+      - run: just ${{ matrix.tool }} "origin/${BASE}"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.tool }}
+          path: |
+            reviews/
+            .code-gauntlet/
+          if-no-files-found: ignore

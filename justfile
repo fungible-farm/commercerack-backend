@@ -80,3 +80,41 @@ stripe-trigger event="payment_intent.succeeded":
 # register a storefront domain for Apple Pay / Google Pay / Link (test key → sandbox; live key → both)
 payments-register-domain domain:
     curl -sS https://api.stripe.com/v1/payment_method_domains -u "$STRIPE_SECRET_KEY:" -d "domain_name={{domain}}"
+
+# ---------------------------------------------------------------- adversarial review (Claude Code headless)
+# Both need `claude` (npm i -g @anthropic-ai/claude-code) authenticated (ANTHROPIC_API_KEY or login); they
+# review `git diff <base>...HEAD`, never edit/commit/push, and write reports to reviews/. Paid model runs:
+# CI runs them only on demand (.github/workflows/review.yml: manual dispatch or PR label `review`).
+
+review_tools := "Read,Grep,Glob,Task,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git status:*),Bash(git rev-parse:*),Bash(git merge-base:*),Bash(cargo test:*),Bash(cargo clippy:*),Bash(just rust-ci),Bash(just api-test)"
+
+# review-council skill (github.com/ianpcook/review-council-skill) → reviews/review-council.md
+review-council base="origin/master":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    base='{{trim_start_match(base, "base=")}}'
+    mkdir -p reviews
+    test -f ~/.claude/skills/review-council/SKILL.md \
+      || npx --yes github:ianpcook/review-council-skill#v0.5.0 install --target claude
+    claude -p "Use the review-council skill (lanes=all) to review this branch: the frozen diff is \`git diff --diff-filter=d ${base}...HEAD\` at HEAD $(git rev-parse HEAD). Review only: do not edit, commit or push anything in the repository. Write the final council report (verdict, findings with evidence, critic notes, coverage) as markdown to reviews/review-council.md." \
+      --allowedTools "{{review_tools}},Write(reviews/**),Edit(reviews/**)" \
+      --output-format text | tee reviews/review-council.log
+
+# code-gauntlet plugin (github.com/liatrio-labs/claude-code-gauntlet), local branch mode → reviews/code-gauntlet.md
+gauntlet base="origin/master":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    base='{{trim_start_match(base, "base=")}}'
+    mkdir -p reviews
+    claude plugin list 2>/dev/null | grep -q code-gauntlet || {
+      claude plugin marketplace add https://github.com/liatrio-labs/claude-code-gauntlet.git
+      claude plugin install code-gauntlet@code-gauntlet
+    }
+    CODE_GAUNTLET_HEADLESS=1 CODE_GAUNTLET_DELIVERY=markdown CODE_GAUNTLET_POST_MODE=dry-run \
+    CODE_GAUNTLET_PR_NOT_FOUND_POLICY=local \
+      claude -p "/code-gauntlet full review of this branch's changes against ${base} (git diff ${base}...HEAD)" \
+      --allowedTools "{{review_tools}},Workflow(code-gauntlet:code-gauntlet-pipeline),Bash(python3:*),Bash(python:*),Write(.code-gauntlet/**)" \
+      --output-format text | tee reviews/code-gauntlet.log
+    report=$(find .code-gauntlet -name '*.md' -type f -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -1 | cut -d' ' -f2-)
+    if [ -z "$report" ]; then echo "no gauntlet report under .code-gauntlet/" >&2; exit 1; fi
+    cp "$report" reviews/code-gauntlet.md && echo "report: reviews/code-gauntlet.md (from $report)"

@@ -3,3 +3,5 @@
 /mutants.out*
 /mutants.diff
 /var
+/.code-gauntlet
+/reviews/*.log
