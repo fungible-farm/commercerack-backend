@@ -435,6 +435,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "figment",
+ "iso_country",
  "iso_currency",
  "serde",
  "serde_json",
