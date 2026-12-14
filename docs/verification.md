@@ -8,7 +8,7 @@ Each layer proves something the others cannot. Every step is a `just` recipe; CI
 | proptest | `just rust-ci` (runs inside `cargo test`) | invariants over generated inputs, shrunk to minimal counterexamples | anything needing a database |
 | proptest state machine | same (`crates/order/tests/financial_props.rs`) | random payment-event sequences never leave the valid state space; SUT agrees with an independent reference model | provider semantics (Stripe) |
 | sqlx DB tests | `just api-test` (`#[sqlx::test] #[ignore]`, fresh DB per test) | SQL, RLS tenant isolation (also as a **non-superuser** login role), checkout locking/oversell and lock scope (`lock_timeout` probe), search + collection ordering, HTTP contract, outbox atomicity + SKIP LOCKED relay, apalis email delivery (lettre stub), Stripe via wiremock (intents, cancel, auto-refund), media upload/serve, discount usage + gift card races, unpaid-order expiry, rate limits | browser/frontend behaviour, real SMTP/S3/Stripe, multi-replica rate limits |
-| cargo-mutants | `just mutants`, `just mutants-diff base=<ref>` | the tests above actually *detect* deliberate defects (not just execute the code) | correctness of the spec itself |
+| cargo-mutants | `just mutants` (pure), `just mutants-diff <base> [k/n]`, `just mutants-db` (DB-bound) | the tests above actually *detect* deliberate defects (not just execute the code) | correctness of the spec itself |
 | e2e harness | anycommerce frontend harness + rust-anything replay | the storefront/admin UI works against this API end to end; recorded traffic replays unchanged | internals |
 | adversarial review | `just review-council`, `just gauntlet` (Claude Code headless → `reviews/`); CI `review.yml` (review-council only) on `workflow_dispatch` from the default branch with a PR number, when `ANTHROPIC_API_KEY` is set; the gauntlet (needs Bash) runs locally only. Findings → test → fix: `docs/review-log.md` | spec gaps, security and design issues no test was written for | — |
 
@@ -56,7 +56,14 @@ Each layer proves something the others cannot. Every step is a `just` recipe; CI
 Config: `.cargo/mutants.toml`. `just mutants` mutates the pure files (money, address, shipping quote, tax,
 order state, catalog variants, cart pricing) against unit + proptest tests. `just mutants-diff` mutates the
 lines a PR changes and runs the whole workspace **including the ignored DB tests**, so DB-bound functions are
-judged by the e2e suite (needs `DATABASE_URL`). CI job `mutants` runs it on PRs and uploads `mutants.out`.
+judged by the e2e suite (needs `DATABASE_URL`). CI job `mutants` runs it on PRs as 6 round-robin shards
+(`just mutants-diff <base> k/6 -j 2`, one job each, `mutants.out-k` artifacts); any MISSED or TIMEOUT fails its
+shard. `just mutants-db` mutates the whole DB-bound sources (`order`, `cart`, `payments`) the same way; it is
+slow (every mutant runs the workspace + DB suite), so pass `--shard k/n` or `-F <fn>`.
+
+What each number covers: the `just mutants` rows are the **pure files only** (unit + proptest; no DB code). The
+DB-bound code (checkout, cart, payments webhooks/ledger) is only mutated by `mutants-diff` / `mutants-db`, i.e.
+by CI on PRs and by the narrow local re-runs listed below; there is no full local `mutants-db` run on record.
 
 Results (2026-12-14):
 
@@ -72,6 +79,30 @@ guard) were equivalent mutants: the decoder `Limits` already reject oversize sid
 was removed and the inclusive boundary pinned by a test (`MAX_DIM` accepted, `MAX_DIM + 1` rejected, both axes).
 `mutants-diff` for this PR's DB-bound code (cart/order/discount/giftcard repos, jobs, API) is left to the CI
 `mutants` job (hundreds of workspace + DB runs; not run locally).
+
+Third run (CI `mutants` on 83c0e06, `mutants-diff` vs `claude/project-thread-s1gxl3`, workspace + DB tests, one
+unsharded job): **21 MISSED**, all in DB-bound code the pure run never mutates (caught/unviable totals are in that
+run's CI artifact, not copied here). Re-located on 70f82d9 and handled:
+
+| survivor(s) | resolution |
+|---|---|
+| `payments::status` `order_event` arms (authorization success, auth/sale/capture failure, void), `is_cumulative → true`, `upper → ""`, `from_event` dispute arm + `DisputeStatus::Lost` arm | pure unit tests: every kind/status → `PaymentEvent`, cumulative kinds, disputes and refunds parsed from signed fixture events (status by outcome, currency uppercased) |
+| `payments::Config::manual_capture` (3) | unit test (`manual` only, case-sensitive); also `from_env` (Jail env test) |
+| `ledger::apply_event` `changed \|= prev != …` (2), guard `s == x.status && !cumulative` (2) | DB test `same_state_under_new_event_id_is_stale`: a re-sent capture is `stale` with no order event, a ledger-only refund is `updated` |
+| `ledger::order_intents → Ok(vec![])` | DB test `authorized_intent_blocks_a_second_intent` |
+| `cart::applied_gift_cards` `&& → \|\|`, `order` gift card filter `> → >=` | DB test `stale_cart_items_are_rechecked`: a card disabled after it was applied covers 0 and is not redeemed |
+| `cart::remove_discount` `== → !=` | same test: remove by code (any case) 200, unknown / already removed 404 |
+| `order::preflight` `inactive > 0 → <` | same test: product archived after it was added → 422 |
+| `order::cancel` `credited > 0 → >=` | `cancel_gives_discount_use_back` asserts no `payment` timeline entry without gift card tender |
+| `order::debit_gift_cards` `t > 0 → >=` | equivalent: `redeem` of a positive amount takes > 0 or fails (an emptied card is not `usable` → 409). The redundant `if` was removed; `gift_card_spent_during_checkout_covers_less` pins both cases (partially spent → covers less, emptied → 409, nothing debited) |
+
+Verification (local, narrow, `--in-place`, DB tests included): `payments` status/config/ledger (`apply_event`,
+`order_intents`) — 62 mutants: 54 caught, 7 unviable, 1 missed (`Config::from_env`, then killed by the Jail
+test: `config.rs` re-run 4/4 caught); `order`/`cart` functions above (`debit_gift_cards`, `preflight`, `cancel`,
+`applied_gift_cards`, `remove_discount`, API suite) — 23 mutants: 21 caught, 2 unviable, 0 missed. The first
+`order`/`cart` pass had 13 TIMEOUTs: the race test polled for a lock waiter without a bound, so a mutant that never
+reached the lock hung it; the poll is now capped at 30 s and the re-run caught all 13. No `#[mutants::skip]` or
+new excludes were needed. Diff-wide: CI after this change (not re-run locally in full).
 
 Survivors killed by new tests (first run): zero `Authorized` amount, zero/negative `Refunded` amount, duplicate `Voided`
 (fixture cases), and the "multiple variants require options" message (unit test). No accepted survivors.
