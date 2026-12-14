@@ -28,10 +28,11 @@ mutants_files := "-f crates/core/src/money.rs -f crates/core/src/address.rs -f c
 mutants *args:
     cargo mutants --no-shuffle {{mutants_files}} {{args}}
 
-# mutation testing of lines changed vs `base` (PR gate), `just mutants-diff base=origin/x` or `just mutants-diff origin/x`
+# mutation testing of lines changed vs `base` (PR gate): whole workspace incl. DB tests (needs DATABASE_URL)
+# `just mutants-diff base=origin/x` or `just mutants-diff origin/x`
 mutants-diff base="origin/master" *args:
     git diff {{trim_start_match(base, "base=")}}...HEAD > mutants.diff
-    cargo mutants --no-shuffle --in-diff mutants.diff {{args}}
+    cargo mutants --no-shuffle --in-diff mutants.diff --test-workspace=true {{args}} -- -- --include-ignored
 
 # apply migrations to CRK_DATABASE_URL
 migrate:
