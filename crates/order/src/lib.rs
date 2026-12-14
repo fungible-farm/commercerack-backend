@@ -138,36 +138,18 @@ pub async fn checkout(
         None => customer::ensure_guest(tx, shop_id, &email).await?,
     };
     let id = new_id();
-    let number: i64 = sqlx::query_scalar(
-        "UPDATE shops SET order_seq = order_seq + 1 WHERE id = $1 RETURNING order_seq",
-    )
-    .bind(shop_id)
-    .fetch_one(&mut **tx)
-    .await
-    .db()?;
+    // Order numbers are per shop and gapless, so taking one locks the `shops` row until commit. Insert
+    // with a unique placeholder and take the real number last, after every lock that can wait
+    // (stock, discount, gift cards): concurrent checkouts in a shop overlap instead of queueing.
+    let placeholder: i64 = sqlx::query_scalar("SELECT -nextval('order_number_placeholder_seq')")
+        .fetch_one(&mut **tx)
+        .await
+        .db()?;
     let reference = format!("order:{id}");
     let qty: Vec<(Uuid, i32)> = c.lines.iter().map(|l| (l.variant_id, l.quantity)).collect();
     inventory::commit(tx, shop_id, &qty, &reference).await?;
     let t = &c.totals;
-    sqlx::query(
-        "INSERT INTO orders (id, shop_id, number, cart_id, customer_id, email, currency, subtotal_minor, shipping_minor, tax_minor, discount_minor, total_minor) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
-    )
-    .bind(id)
-    .bind(shop_id)
-    .bind(number)
-    .bind(cart_id)
-    .bind(customer_id)
-    .bind(&email)
-    .bind(&c.currency)
-    .bind(t.subtotal.amount_minor)
-    .bind(t.shipping.amount_minor)
-    .bind(t.tax.amount_minor)
-    .bind(t.discount.amount_minor)
-    .bind(t.total.amount_minor)
-    .execute(&mut **tx)
-    .await
-    .db()?;
+    insert_order(tx, shop_id, id, placeholder, &c, customer_id, &email).await?;
     insert_lines(tx, shop_id, id, &c.lines).await?;
     insert_address(tx, shop_id, id, "shipping", &ship).await?;
     event(
@@ -190,18 +172,70 @@ pub async fn checkout(
         )
         .await?;
     }
+    let (taken, refs) = debit_gift_cards(tx, shop_id, id, &c.gift_cards).await?;
     cart::mark_completed(tx, cart_id).await?;
+    assign_number(tx, shop_id, id).await?;
     let placed = emit(tx, shop_id, Topic::OrderCreated, id).await?;
-    pay_with_gift_cards(tx, shop_id, id, &c.gift_cards).await?;
+    if taken > 0 {
+        record_payment(
+            tx,
+            shop_id,
+            id,
+            PaymentEvent::Captured {
+                amount_minor: taken,
+            },
+            &refs,
+        )
+        .await?;
+    }
     let free = t.total.amount_minor == 0;
     if free {
         settle_zero_total(tx, shop_id, id).await?;
     }
-    if c.gift_cards.is_empty() && !free {
+    if taken == 0 && !free {
         Ok(placed)
     } else {
         get(tx, id).await
     }
+}
+
+/// Take the shop's next order number (row lock on `shops` until commit) and set it on the order.
+async fn assign_number(tx: &mut Tx, shop_id: Uuid, id: Uuid) -> Result<(), Error> {
+    let number: i64 = sqlx::query_scalar(
+        "UPDATE shops SET order_seq = order_seq + 1 WHERE id = $1 RETURNING order_seq",
+    )
+    .bind(shop_id)
+    .fetch_one(&mut **tx)
+    .await
+    .db()?;
+    sqlx::query("UPDATE orders SET number = $2 WHERE id = $1")
+        .bind(id)
+        .bind(number)
+        .execute(&mut **tx)
+        .await
+        .db()?;
+    Ok(())
+}
+
+/// Debit the cart's gift cards (row-locked, so concurrent orders never overspend a card). Returns the
+/// sum taken and the tender reference (`gift_card:<last4>,…`), recorded as one capture by the caller.
+/// A card spent concurrently covers less; the rest stays `amount_due` for the card/wallet payment.
+async fn debit_gift_cards(
+    tx: &mut Tx,
+    shop_id: Uuid,
+    order_id: Uuid,
+    cards: &[cart::AppliedGiftCard],
+) -> Result<(i64, String), Error> {
+    let mut taken = 0i64;
+    let mut refs = Vec::new();
+    for g in cards.iter().filter(|g| g.amount.amount_minor > 0) {
+        let t = giftcard::repo::redeem(tx, shop_id, g.id, order_id, g.amount.amount_minor).await?;
+        if t > 0 {
+            taken = taken.saturating_add(t);
+            refs.push(format!("gift_card:{}", g.last4));
+        }
+    }
+    Ok((taken, refs.join(",")))
 }
 
 /// Nothing to collect (100 % discount, free shipping): the order is paid at checkout and `order.paid`
@@ -223,39 +257,6 @@ async fn settle_zero_total(tx: &mut Tx, shop_id: Uuid, id: Uuid) -> Result<(), E
     )
     .await?;
     emit(tx, shop_id, Topic::OrderPaid, id).await?;
-    Ok(())
-}
-
-/// Debit the cart's gift cards (row-locked, so concurrent orders never overspend a card) and record
-/// the sum as one capture. A card spent concurrently covers less; the rest stays `amount_due` for the
-/// card/wallet payment (the order JSON shows it).
-async fn pay_with_gift_cards(
-    tx: &mut Tx,
-    shop_id: Uuid,
-    order_id: Uuid,
-    cards: &[cart::AppliedGiftCard],
-) -> Result<(), Error> {
-    let mut taken = 0i64;
-    let mut refs = Vec::new();
-    for g in cards.iter().filter(|g| g.amount.amount_minor > 0) {
-        let t = giftcard::repo::redeem(tx, shop_id, g.id, order_id, g.amount.amount_minor).await?;
-        if t > 0 {
-            taken = taken.saturating_add(t);
-            refs.push(format!("gift_card:{}", g.last4));
-        }
-    }
-    if taken > 0 {
-        record_payment(
-            tx,
-            shop_id,
-            order_id,
-            PaymentEvent::Captured {
-                amount_minor: taken,
-            },
-            &refs.join(","),
-        )
-        .await?;
-    }
     Ok(())
 }
 
@@ -297,6 +298,38 @@ async fn emit(tx: &mut Tx, shop_id: Uuid, topic: Topic, id: Uuid) -> Result<Orde
     let o = get(tx, id).await?;
     events::publish(tx, shop_id, topic, id, &o).await?;
     Ok(o)
+}
+
+async fn insert_order(
+    tx: &mut Tx,
+    shop_id: Uuid,
+    id: Uuid,
+    number: i64,
+    c: &cart::Cart,
+    customer_id: Uuid,
+    email: &str,
+) -> Result<(), Error> {
+    let t = &c.totals;
+    sqlx::query(
+        "INSERT INTO orders (id, shop_id, number, cart_id, customer_id, email, currency, subtotal_minor, shipping_minor, tax_minor, discount_minor, total_minor) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+    )
+    .bind(id)
+    .bind(shop_id)
+    .bind(number)
+    .bind(c.id)
+    .bind(customer_id)
+    .bind(email)
+    .bind(&c.currency)
+    .bind(t.subtotal.amount_minor)
+    .bind(t.shipping.amount_minor)
+    .bind(t.tax.amount_minor)
+    .bind(t.discount.amount_minor)
+    .bind(t.total.amount_minor)
+    .execute(&mut **tx)
+    .await
+    .db()?;
+    Ok(())
 }
 
 async fn insert_lines(
