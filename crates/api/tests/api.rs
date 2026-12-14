@@ -2184,3 +2184,87 @@ async fn unpaid_orders_expire_and_release_holds(pool: PgPool) {
         "idempotent"
     );
 }
+
+/// Review (performance): the per-shop order number was taken first in the checkout tx, so the `shops`
+/// row lock was held while the tx waited on inventory / discount / gift card locks and every checkout in
+/// the shop queued behind it. Checkout B (another product, another shopper) must not wait for checkout A
+/// that is blocked on a stock row.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn checkout_does_not_serialise_on_shop_row(pool: PgPool) {
+    let t = T::new(pool).await;
+    let tok = t.admin("shop-a").await;
+    let p = t.product(&tok).await;
+    let small = p["variants"][0]["id"].as_str().expect("v").to_owned();
+    let medium = p["variants"][1]["id"].as_str().expect("v").to_owned();
+    let cart_a: uuid::Uuid = t
+        .cart("a.test", None, &small, 1)
+        .await
+        .parse()
+        .expect("uuid");
+    let cart_b: uuid::Uuid = t
+        .cart("a.test", None, &medium, 1)
+        .await
+        .parse()
+        .expect("uuid");
+    let (s, v) = t
+        .call(
+            "PATCH",
+            &format!("/storefront/api/v1/carts/{cart_b}"),
+            Some("a.test"),
+            None,
+            Some(json!({"email": "bea@x.test"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let shop: uuid::Uuid = sqlx::query_scalar("SELECT id FROM shops WHERE handle = 'shop-a'")
+        .fetch_one(&t.pool)
+        .await
+        .expect("shop");
+    // C holds the stock row of `small`
+    let mut c = commercerack_db::tenant_tx(&t.pool, shop).await.expect("tx");
+    sqlx::query(
+        "SELECT 1 FROM inventory_levels l JOIN inventory_items i ON i.id = l.inventory_item_id \
+         WHERE i.variant_id = $1::uuid FOR UPDATE OF l",
+    )
+    .bind(&small)
+    .execute(&mut *c)
+    .await
+    .expect("lock stock");
+    // A blocks on it inside checkout
+    let pool = t.pool.clone();
+    let a = tokio::spawn(async move {
+        let mut tx = commercerack_db::tenant_tx(&pool, shop).await.expect("tx");
+        let o = commercerack_order::checkout(&mut tx, shop, cart_a, None).await;
+        tx.commit().await.expect("commit");
+        o
+    });
+    for _ in 0..200 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(&t.pool)
+        .await
+        .expect("activity");
+        if waiting > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // B must get through while A waits
+    let mut b = commercerack_db::tenant_tx(&t.pool, shop).await.expect("tx");
+    sqlx::query("SET LOCAL lock_timeout = '2s'")
+        .execute(&mut *b)
+        .await
+        .expect("timeout");
+    let ob = commercerack_order::checkout(&mut b, shop, cart_b, None)
+        .await
+        .expect("checkout B waited on checkout A's shop row lock");
+    b.commit().await.expect("commit B");
+    c.rollback().await.expect("release");
+    let oa = a.await.expect("join").expect("checkout A");
+    assert_ne!(oa.number, ob.number);
+    let mut nums = [oa.number, ob.number];
+    nums.sort_unstable();
+    assert_eq!(nums, [1001, 1002], "numbers stay gapless");
+}
