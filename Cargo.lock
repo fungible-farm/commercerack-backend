@@ -917,6 +917,7 @@ dependencies = [
  "commercerack-auth",
  "commercerack-core",
  "commercerack-db",
+ "commercerack-events",
  "commercerack-order",
  "figment",
  "form_urlencoded",

@@ -64,7 +64,7 @@ pub fn template_for(topic: Topic) -> Option<&'static str> {
         Topic::OrderCreated => Some("order_confirmation"),
         Topic::OrderPaid => Some("payment_received"),
         Topic::OrderFulfilled => Some("shipped"),
-        Topic::OrderCancelled => None,
+        Topic::OrderCancelled | Topic::PaymentAnomaly => None,
     }
 }
 
