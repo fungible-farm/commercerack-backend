@@ -1,0 +1,238 @@
+//! The worker's periodic sweeps (reservation expiry, Stripe reconciliation), started by `run` against
+//! real Postgres; Stripe is an in-process wiremock server. Run: `just api-test` (needs DATABASE_URL).
+
+use std::future::Future;
+use std::time::Duration;
+
+use commercerack_core::new_id;
+use commercerack_db::{MIGRATOR, tenant_tx};
+use commercerack_jobs::{Sweeps, payments_tick, run};
+use commercerack_notify::Mailer;
+use commercerack_payments::Config;
+use commercerack_payments::ledger::{self, NewIntent};
+use commercerack_payments::sweep::{SweepReport, Sweeper};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use uuid::Uuid;
+use wiremock::matchers::{method, path_regex};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const PI: &str = "pi_sweep_1";
+
+fn cfg_at(base: &str) -> Config {
+    Config {
+        stripe_secret_key: "sk_test_123".into(),
+        stripe_publishable_key: "pk_test_123".into(),
+        stripe_webhook_secret: "whsec_test".into(),
+        stripe_api_base: Some(base.into()),
+        payments_capture: None,
+    }
+}
+
+/// Stripe stub: `POST /v1/payment_intents/{id}/cancel` → a canceled intent.
+async fn stripe() -> MockServer {
+    let server = MockServer::start().await;
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../payments/tests/fixtures/objects/payment_intent.json"
+    ))
+    .expect("fixture");
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/v1/payment_intents/[^/]+/cancel$"))
+        .respond_with(move |req: &wiremock::Request| {
+            let mut o = fixture.clone();
+            o["id"] = json!(req.url.path().split('/').nth(3).unwrap_or_default());
+            o["status"] = json!("canceled");
+            ResponseTemplate::new(200).set_body_json(o)
+        })
+        .mount(&server)
+        .await;
+    server
+}
+
+/// A shop with one unpaid open order created an hour ago (default location for `cancel`).
+async fn shop_with_order(pool: &PgPool) -> (Uuid, Uuid) {
+    let (shop, order) = (new_id(), new_id());
+    sqlx::query("INSERT INTO shops (id, handle, name) VALUES ($1, 'sweep', 'Sweep Shop')")
+        .bind(shop)
+        .execute(pool)
+        .await
+        .expect("shop");
+    sqlx::query(
+        "INSERT INTO locations (id, shop_id, name, is_default) VALUES ($1, $2, 'Default', true)",
+    )
+    .bind(new_id())
+    .bind(shop)
+    .execute(pool)
+    .await
+    .expect("location");
+    sqlx::query(
+        "INSERT INTO orders (id, shop_id, number, email, currency, subtotal_minor, total_minor, created_at) \
+         VALUES ($1, $2, 1001, 'ada@x.test', 'USD', 1999, 1999, now() - interval '1 hour')",
+    )
+    .bind(order)
+    .bind(shop)
+    .execute(pool)
+    .await
+    .expect("order");
+    (shop, order)
+}
+
+async fn order_status(pool: &PgPool, order: Uuid) -> String {
+    sqlx::query_scalar("SELECT status::text FROM orders WHERE id = $1")
+        .bind(order)
+        .fetch_one(pool)
+        .await
+        .expect("order")
+}
+
+async fn intent_status(pool: &PgPool) -> String {
+    sqlx::query_scalar("SELECT status::text FROM payment_intents WHERE stripe_intent_id = $1")
+        .bind(PI)
+        .fetch_one(pool)
+        .await
+        .expect("intent")
+}
+
+/// Run the worker with `sweeps` until `done` resolves (or 15 s pass), then stop it.
+async fn with_worker<F: Future<Output = bool>>(
+    pool: &PgPool,
+    sweeps: Sweeps,
+    mut done: impl FnMut() -> F,
+) -> bool {
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let worker = tokio::spawn(run(
+        pool.clone(),
+        Mailer::stub("orders@shop.test").expect("mailer"),
+        Duration::from_millis(50),
+        sweeps,
+        async move {
+            let _ = stopped.await;
+        },
+    ));
+    let mut ok = false;
+    for _ in 0..150 {
+        if done().await {
+            ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let _ = stop.send(());
+    tokio::time::timeout(Duration::from_secs(10), worker)
+        .await
+        .expect("worker stops")
+        .expect("join")
+        .expect("worker");
+    ok
+}
+
+/// `run` starts the expiry loop for a non-zero `pending_ttl` and it cancels the expired unpaid order;
+/// a zero TTL disables expiry (it would otherwise cancel every unpaid order at once).
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn worker_expires_pending_orders(pool: PgPool) {
+    let (_, order) = shop_with_order(&pool).await;
+
+    let zero = Sweeps {
+        pending_ttl: Some(Duration::ZERO),
+        stripe: None,
+    };
+    let mut polls = 0;
+    let ran = with_worker(&pool, zero, || {
+        polls += 1;
+        let pool = pool.clone();
+        let stop_after = polls > 20; // ~2 s: more than one expiry period (1 s)
+        async move { stop_after || order_status(&pool, order).await == "cancelled" }
+    })
+    .await;
+    assert!(ran, "worker ran");
+    assert_eq!(
+        order_status(&pool, order).await,
+        "open",
+        "zero TTL: no expiry"
+    );
+
+    let ttl = Sweeps {
+        pending_ttl: Some(Duration::from_secs(60)),
+        stripe: None,
+    };
+    let expired = with_worker(&pool, ttl, || {
+        let pool = pool.clone();
+        async move { order_status(&pool, order).await == "cancelled" }
+    })
+    .await;
+    assert!(expired, "expiry loop cancelled the hour-old unpaid order");
+}
+
+/// `payments_tick` reports only a sweep that did something; `run` with Stripe configured runs the
+/// payments loop, which cancels the open intent of a cancelled order with Stripe.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn worker_sweeps_payments(pool: PgPool) {
+    let server = stripe().await;
+    let cfg = cfg_at(&server.uri());
+    let (shop, order) = shop_with_order(&pool).await;
+    ledger::insert_intent(
+        &pool,
+        &NewIntent {
+            id: new_id(),
+            shop_id: shop,
+            order_id: order,
+            stripe_intent_id: PI.into(),
+            amount_minor: 1999,
+            currency: "USD".into(),
+            livemode: false,
+        },
+    )
+    .await
+    .expect("intent");
+    let sweeper = Sweeper::new(pool.clone(), &cfg).expect("sweeper");
+    assert_eq!(
+        payments_tick(&sweeper).await.expect("tick"),
+        None,
+        "open order: idle sweep reports nothing"
+    );
+    assert!(server.received_requests().await.expect("rec").is_empty());
+
+    let mut tx = tenant_tx(&pool, shop).await.expect("tx");
+    commercerack_order::cancel(&mut tx, shop, order, "test")
+        .await
+        .expect("cancel");
+    tx.commit().await.expect("commit");
+
+    let sweeps = Sweeps {
+        pending_ttl: None,
+        stripe: Some(cfg.clone()),
+    };
+    let swept = with_worker(&pool, sweeps, || {
+        let pool = pool.clone();
+        async move { intent_status(&pool).await == "canceled" }
+    })
+    .await;
+    assert!(swept, "payments loop cancelled the intent");
+    let cancels = server
+        .received_requests()
+        .await
+        .expect("rec")
+        .iter()
+        .filter(|r| r.url.path() == format!("/v1/payment_intents/{PI}/cancel"))
+        .count();
+    assert_eq!(cancels, 1);
+
+    // a sweep that acts is reported; the next (idle) one is not
+    sqlx::query(
+        "UPDATE payment_intents SET status = 'requires_payment_method' WHERE stripe_intent_id = $1",
+    )
+    .bind(PI)
+    .execute(&pool)
+    .await
+    .expect("reopen");
+    assert_eq!(
+        payments_tick(&sweeper).await.expect("tick"),
+        Some(SweepReport {
+            cancelled: 1,
+            refunded: 0
+        })
+    );
+    assert_eq!(payments_tick(&sweeper).await.expect("tick"), None);
+}
