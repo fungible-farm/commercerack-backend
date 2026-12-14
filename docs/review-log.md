@@ -32,3 +32,28 @@ secret exists): `41af79b`. Not run locally.
 Residual (from the reviews, not changed here): `crk_app` has DML on the non-RLS global tables (`sessions`,
 `api_keys`, `shops`, `stripe_events`); media decode allows 512 MiB per upload with no concurrency cap;
 once-per-customer discounts are keyed on the typed email; rate limits are per process.
+
+## 2026-12-14: round 2 (reviewed head `7e9291c`)
+
+Report: `reviews/round-2.md` (single-context review with lanes; no independent challenger). Backend findings
+only; F7/F8 (anycommerce) are out of scope here. The F2 deployment half (storefront nginx
+`X-Forwarded-For $remote_addr`, demo `CRK_TRUSTED_PROXY_HOPS=1`) belongs to anycommerce.
+
+| # | finding (severity) | verified how | regression test (failed first with) | fix commit |
+|---|---|---|---|---|
+| 0 | CI `rust` job fails on clippy 0.1.100 (`unused_async_trait_impl` at `limit.rs:70`; also `assert!(….is_empty())` in the outbox test) | **Confirmed**: `cargo +stable clippy --workspace --all-targets -D warnings` (rustc 1.100.1) | the lint itself | `3614aef` fix(clippy): `std::future::ready` in the `ClientIp` extractor; `assert_eq!(…, vec![])` |
+| F1 | Auto-refund of an over-payment comes back as `charge.refunded` and refunds the paid order (Medium) | **Confirmed** with the review's reproduction | `payments::capture_on_cancelled_or_paid_order_is_refunded`, extended: `charge.refunded` for `pi_second` (`("refunded",1999,1999)`, expected `("paid",1999,0)`), plus replays and a genuine `pi_first` refund | `911c1fa` fix(payments): refunds of an intent up to `refund_due_minor` count as `auto_refunded_minor` (timeline `auto_refund_settled`) and never reach `record_payment`; anything beyond still does. Migration `20261214003300` |
+| F2 | Rate-limit client IP spoofable (leftmost XFF) or global (proxy IP) (Medium) | **Confirmed** by code (`limit.rs` took `split(',').next()`) | `api::limit::tests::client_ip_is_nth_forwarded_entry_from_the_right`, `…counts_entries_across_repeated_headers` (did not compile: `client_ip` took a bool) | `ad6c3cc` fix(api)!: `CRK_TRUSTED_PROXY_HOPS` (default 0) = N-th XFF entry from the right, else socket peer. `CRK_TRUST_FORWARDED_FOR` **removed**: the server refuses to start while it is set (greenfield; failing loudly beats silently changing which IP is keyed). Config table in `docs/api.md` |
+| F3 | Per-account limit bypassed with leading whitespace (Low) | **Confirmed** with the review's reproduction | `api::account_limit_key_normalises_email_like_login` (right password after 3 attempts with `"  ada@…"`, `"\tADA@…"` → 200, expected 429) | `489ea94` fix(api): one `commercerack_core::normalize_email` (trim + case-fold) for customer/staff login lookups and the limiter key; `Limits::login(ip, scope, email)` builds the key |
+| F4 | Third parties can lock an account out; IPv6 keyed per /128; O(n) `retain_recent` on every call above 10k keys (Low) | **Confirmed** by code and test | `api::third_party_cannot_lock_out_account_and_ipv6_keyed_by_64` (4th attacker IP → 429, owner locked out); unit `known_pair_skips_account_cap…`, `ipv6_is_keyed_by_64…`, `limiter_forgets_idle_keys_once_per_interval`, `known_pairs_expire_and_are_bounded` | `5c9a8a3` fix(api): budget per (account, client IP); a per-account cap across clients (`CRK_RATE_LOGIN_ACCOUNT_GLOBAL_PER_MIN`, 100) that client IPs with a successful login in the last 30 days skip (≤100k remembered pairs); IPv6 keyed by /64; limiters drop idle keys once a minute (`retain_recent` + `shrink_to_fit`) |
+| F5 | Review workflow: unpinned third-party code with the API key in env; agent may run PR code (Low) | **Confirmed** by reading `review.yml` / `justfile` | `scripts/check_review_workflow.py` (`just workflow-policy`, now in the rust CI job) failed with 15 violations on the old workflow; mutations of the new one (unpinned npm, cargo in the agent tools, key on a `just` step, unpinned gauntlet, missing same-repo check, persisted credentials) are caught | `298e4f3` ci(review): gate = label `review` + same-repo PR + trusted author association + sender write/maintain/admin; `checks` builds/tests without secrets; key only on the `claude` step, which runs no repository code with read-only agent tools; actions by sha, claude-code by version, skill/plugin by sha; `permissions: {}`/`contents: read`; reports checked for the key before upload; justfile `base` passed as env (quote-safe) |
+
+Not changed (residual): under `pull_request` the workflow file comes from the PR branch, so a write-access
+collaborator can still change it (no worse than any workflow). During a sustained distributed attack on one
+account (≥ global / per-IP quota addresses) a login from a never-used address is refused until it stops.
+Limits stay per process. From the review's residual list, also not addressed here: the payments sweep retries a
+permanently failing Stripe call every sweep, and one shop's DB error aborts that sweep pass for later shops.
+
+Verification at the last fix commit: `cargo +stable clippy --workspace --all-targets -- -D warnings` (1.100.1) clean;
+`just rust-ci` 91 passed; `just api-test` 41 passed (PG); `just workflow-policy` clean; `just mutants` 294 mutants,
+244 caught, 50 unviable, 0 missed (now including `core/src/email.rs`).
