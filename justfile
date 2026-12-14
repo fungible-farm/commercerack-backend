@@ -46,3 +46,16 @@ demo-shop email="owner@example.com":
 
 docker-build:
     docker build -t commercerack:dev .
+
+# stripe-mock on :12111 for payments integration tests (picked up by api-test via STRIPE_MOCK_URL)
+stripe-mock:
+    docker run -d --rm --name crk-stripe-mock -p 127.0.0.1:12111:12111 stripe/stripe-mock:latest
+    @echo 'export STRIPE_MOCK_URL=http://127.0.0.1:12111'
+
+# forward Stripe test-mode webhooks to the local api server (stripe CLI); prints whsec_ to export
+payments-listen:
+    stripe listen --forward-to localhost:8080/webhooks/stripe
+
+# register a storefront domain for Apple Pay / Google Pay / Link (test key → sandbox; live key → both)
+payments-register-domain domain:
+    curl -sS https://api.stripe.com/v1/payment_method_domains -u "$STRIPE_SECRET_KEY:" -d "domain_name={{domain}}"

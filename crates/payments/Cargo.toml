@@ -1,0 +1,37 @@
+[package]
+name = "commercerack-payments"
+description = "Stripe PaymentIntents: card, Apple Pay, Google Pay; webhooks -> order financial state"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+commercerack-core = { workspace = true, features = ["http"] }
+commercerack-db.workspace = true
+commercerack-auth.workspace = true
+commercerack-order.workspace = true
+async-stripe = { version = "1.0.0-rc.10", default-features = false, features = ["rustls-tls-native", "rustls-ring"] }
+async-stripe-core = { version = "1.0.0-rc.10", features = ["payment_intent"] }
+async-stripe-shared = "1.0.0-rc.10"
+async-stripe-types = "1.0.0-rc.10"
+async-stripe-webhook = { version = "1.0.0-rc.10", features = ["async-stripe-core"] }
+axum.workspace = true
+figment.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tracing.workspace = true
+utoipa.workspace = true
+utoipa-axum.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+tokio.workspace = true
+tower.workspace = true
+sqlx.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true
