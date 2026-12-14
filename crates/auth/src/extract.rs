@@ -124,14 +124,16 @@ where
         let pool = PgPool::from_ref(state);
         let t = bearer(parts).ok_or(Error::Unauthorized)?;
         if let Some((shop_id, uid)) = token::lookup_session(&pool, t, Kind::Staff).await? {
-            // role read live so demotions take effect immediately (no tenant tx needed: lookup by pk + shop)
+            // role read live so demotions take effect immediately. staff_users has forced RLS: read it in
+            // the session's tenant tx, or a non-superuser login sees no rows (review B2).
+            let mut tx = commercerack_db::tenant_tx(&pool, shop_id).await.db()?;
             let role: Option<String> =
-                sqlx::query_scalar("SELECT role FROM staff_users WHERE id = $1 AND shop_id = $2")
+                sqlx::query_scalar("SELECT role FROM staff_users WHERE id = $1")
                     .bind(uid)
-                    .bind(shop_id)
-                    .fetch_optional(&pool)
+                    .fetch_optional(&mut *tx)
                     .await
                     .db()?;
+            tx.commit().await.db()?;
             let role = role
                 .as_deref()
                 .and_then(Role::parse)

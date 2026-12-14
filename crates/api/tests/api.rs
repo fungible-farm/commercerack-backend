@@ -1840,3 +1840,66 @@ async fn register_over_guest_email_does_not_expose_orders(pool: PgPool) {
         .await;
     assert_eq!(s, StatusCode::OK);
 }
+
+/// Review B2: production logs in as a non-superuser (member of crk_app + crk_relay). Staff bearer
+/// auth must not read RLS-forced tables outside a tenant tx (superuser test pools hid this).
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn non_superuser_login_role_serves_admin_and_checkout(pool: PgPool) {
+    sqlx::query(
+        "DO $$ BEGIN CREATE ROLE crk_test_login LOGIN PASSWORD 'crk-test-login'; \
+         EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$",
+    )
+    .execute(&pool)
+    .await
+    .expect("role");
+    sqlx::query("GRANT crk_app, crk_relay TO crk_test_login")
+        .execute(&pool)
+        .await
+        .expect("grant");
+    let su = T::new(pool.clone()).await; // shops created by the migrating (owner) role
+    let opts = pool
+        .connect_options()
+        .as_ref()
+        .clone()
+        .username("crk_test_login")
+        .password("crk-test-login");
+    let restricted = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(opts)
+        .await
+        .expect("connect as crk_test_login");
+    let is_super: bool =
+        sqlx::query_scalar("SELECT rolsuper FROM pg_roles WHERE rolname = current_user")
+            .fetch_one(&restricted)
+            .await
+            .expect("rolsuper");
+    assert!(!is_super);
+    let t = T {
+        app: app(AppState::new(restricted.clone(), mem_cfg()).expect("state")),
+        pool: restricted,
+    };
+    let tok = t.admin("shop-a").await;
+    let (s, v) = t
+        .call("GET", "/admin/api/v1/shop", None, Some(&tok), None)
+        .await;
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "staff session rejected for non-superuser: {v}"
+    );
+    let p = t.product(&tok).await;
+    let small = p["variants"][0]["id"].as_str().expect("v").to_owned();
+    let cart = t.cart("a.test", None, &small, 1).await;
+    let (s, o) = t
+        .call(
+            "POST",
+            &format!("/storefront/api/v1/carts/{cart}/checkout"),
+            Some("a.test"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{o}");
+    let _ = su;
+}
