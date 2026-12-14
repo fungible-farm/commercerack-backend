@@ -732,6 +732,12 @@ async fn openapi_served(pool: PgPool) {
         "/storefront/api/v1/payments/config",
         "/admin/api/v1/products/{id}/media",
         "/admin/api/v1/products/{id}/media/{media_id}",
+        "/storefront/api/v1/carts/{id}/discount_codes",
+        "/storefront/api/v1/carts/{id}/discount_codes/{code}",
+        "/storefront/api/v1/carts/{id}/gift_cards",
+        "/storefront/api/v1/carts/{id}/gift_cards/{gift_card_id}",
+        "/admin/api/v1/discount_codes/{id}",
+        "/admin/api/v1/gift_cards/{id}/adjustments",
     ] {
         assert!(paths.contains_key(p), "missing {p}");
     }
@@ -1348,4 +1354,417 @@ async fn product_media_upload_serve_delete(pool: PgPool) {
         )
         .await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+/// [subtotal, discount, shipping, tax, total]
+fn five(v: &Value) -> [i64; 5] {
+    ["subtotal", "discount", "shipping", "tax", "total"]
+        .map(|k| v[k]["amount_minor"].as_i64().expect(k))
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+#[allow(clippy::too_many_lines)] // one storyline: setup → pricing order → tender → limits → cancel
+async fn discounts_and_gift_cards(pool: PgPool) {
+    let t = T::new(pool).await;
+    let tok = t.admin("shop-a").await;
+    let p = t.product(&tok).await;
+    let small = p["variants"][0]["id"].as_str().expect("v").to_owned();
+    let f: Value = serde_json::from_str(include_str!("fixtures/promo.json")).expect("fx");
+    let st: Value = serde_json::from_str(include_str!("fixtures/shipping_tax.json")).expect("fx");
+    let admin = |m: &'static str, u: String, b: Option<Value>| {
+        let tok = tok.clone();
+        let t = &t;
+        async move { t.call(m, &u, None, Some(&tok), b).await }
+    };
+
+    // shipping (UK Standard 500, free over 10000) + VAT 20% incl. shipping
+    let (_, z) = admin(
+        "POST",
+        "/admin/api/v1/shipping_zones".into(),
+        Some(st["zones"][0].clone()),
+    )
+    .await;
+    let mut rate = st["rates"][0].clone();
+    rate["zone_id"] = z["id"].clone();
+    let (_, std_rate) = admin("POST", "/admin/api/v1/shipping_rates".into(), Some(rate)).await;
+    let (s, _) = admin(
+        "POST",
+        "/admin/api/v1/tax_rates".into(),
+        Some(st["tax_rates"][0].clone()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+
+    // admin discount CRUD
+    for d in f["discounts"].as_array().expect("d") {
+        let (s, v) = admin(
+            "POST",
+            "/admin/api/v1/discount_codes".into(),
+            Some(d.clone()),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+    }
+    for c in f["invalid_discounts"].as_array().expect("inv") {
+        let (s, v) = admin(
+            "POST",
+            "/admin/api/v1/discount_codes".into(),
+            Some(c["body"].clone()),
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{}: {v}", c["why"]);
+    }
+    let (s, _) = admin(
+        "POST",
+        "/admin/api/v1/discount_codes".into(),
+        Some(f["discounts"][0].clone()),
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::CONFLICT,
+        "codes are unique per shop, case-insensitive"
+    );
+    let (_, list) = admin("GET", "/admin/api/v1/discount_codes".into(), None).await;
+    let codes: Vec<&str> = list
+        .as_array()
+        .expect("l")
+        .iter()
+        .filter_map(|d| d["code"].as_str())
+        .collect();
+    assert_eq!(codes, ["SAVE10", "FIVER", "ONCE", "LATER"]);
+    let (_, k) = admin(
+        "POST",
+        "/admin/api/v1/api-keys".into(),
+        Some(json!({"name": "s", "role": "staff"})),
+    )
+    .await;
+    let (s, _) = t
+        .call(
+            "POST",
+            "/admin/api/v1/discount_codes",
+            None,
+            k["token"].as_str(),
+            Some(json!({"code": "S", "kind": "fixed", "value": 1})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let b = t.admin("shop-b").await;
+    let (_, other) = t
+        .call("GET", "/admin/api/v1/discount_codes", None, Some(&b), None)
+        .await;
+    assert_eq!(other, json!([]), "tenant isolated");
+
+    // pricing order: discount → shipping → tax
+    let cart = t.cart("a.test", None, &small, 4).await;
+    let cu = format!("/storefront/api/v1/carts/{cart}");
+    let sf = |m: &'static str, u: String, b: Option<Value>| {
+        let t = &t;
+        async move { t.call(m, &u, Some("a.test"), None, b).await }
+    };
+    let (_, c) = sf(
+        "PATCH",
+        cu.clone(),
+        Some(json!({"shipping_rate_id": std_rate["id"]})),
+    )
+    .await;
+    assert_eq!(
+        five(&c["totals"]).to_vec(),
+        strs_i64(&f["ordering"]["before"])
+    );
+    let (s, c) = sf(
+        "POST",
+        format!("{cu}/discount_codes"),
+        Some(json!({"code": " save10 "})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{c}");
+    assert_eq!(
+        five(&c["totals"]).to_vec(),
+        strs_i64(&f["ordering"]["after"]),
+        "{}",
+        f["ordering"]["why"]
+    );
+    assert_eq!(c["discount_codes"][0]["code"], "SAVE10");
+    assert_eq!(c["discount_codes"][0]["applicable"], true);
+    assert_eq!(c["shipping_rate"]["price"]["amount_minor"], 500);
+    let (_, q) = sf("GET", format!("{cu}/shipping_rates"), None).await;
+    assert_eq!(
+        q[0]["price"]["amount_minor"], 500,
+        "quotes use the discounted subtotal"
+    );
+    for (code, why) in [
+        ("LATER", "not active yet"),
+        ("NOPE", "unknown discount code"),
+    ] {
+        let (s, e) = sf(
+            "POST",
+            format!("{cu}/discount_codes"),
+            Some(json!({"code": code})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{e}");
+        assert!(
+            e["error"]["message"].as_str().expect("m").contains(why),
+            "{e}"
+        );
+    }
+    let (_, c) = sf("GET", cu.clone(), None).await;
+    assert_eq!(
+        c["discount_codes"][0]["code"], "SAVE10",
+        "failed apply rolled back"
+    );
+
+    // gift card: issued once with code, applied as tender
+    let (s, g) = admin(
+        "POST",
+        "/admin/api/v1/gift_cards".into(),
+        Some(json!({"initial_minor": 5000, "note": "promo"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{g}");
+    let code = g["code"].as_str().expect("code").to_owned();
+    let gid = g["id"].as_str().expect("gid").to_owned();
+    let (_, gl) = admin("GET", "/admin/api/v1/gift_cards".into(), None).await;
+    assert!(gl[0].get("code").is_none(), "code never listed");
+    let typed = code.replace('-', "").to_lowercase();
+    let (s, c) = sf(
+        "POST",
+        format!("{cu}/gift_cards"),
+        Some(json!({"code": typed})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{c}");
+    assert_eq!(c["gift_cards"][0]["amount"]["amount_minor"], 5000);
+    assert_eq!(
+        (
+            c["totals"]["gift_cards"]["amount_minor"].as_i64(),
+            c["totals"]["due"]["amount_minor"].as_i64()
+        ),
+        (Some(5000), Some(6400))
+    );
+    let (s, _) = sf(
+        "POST",
+        format!("{cu}/gift_cards"),
+        Some(json!({"code": "AAAA-BBBB-CCCC-DDDD"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // checkout: discount redeemed, gift card debited and captured
+    let (s, o) = sf("POST", format!("{cu}/checkout"), None).await;
+    assert_eq!(s, StatusCode::CREATED, "{o}");
+    assert_eq!(five(&o).to_vec(), strs_i64(&f["ordering"]["after"]));
+    assert_eq!(
+        (
+            o["paid"]["amount_minor"].as_i64(),
+            o["financial_status"].as_str()
+        ),
+        (Some(5000), Some("partially_paid"))
+    );
+    let oid = o["id"].as_str().expect("oid").to_owned();
+    let (_, gd) = admin("GET", format!("/admin/api/v1/gift_cards/{gid}"), None).await;
+    assert_eq!(gd["balance"]["amount_minor"], 0);
+    let (_, d) = admin(
+        "GET",
+        format!(
+            "/admin/api/v1/discount_codes/{}",
+            list[0]["id"].as_str().expect("id")
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(d["usage_count"], 1);
+    assert_eq!(
+        t.outbox(&oid).await,
+        ["order.created"],
+        "partially paid: no order.paid"
+    );
+
+    // cancel credits the gift card back
+    let (s, c) = admin(
+        "POST",
+        format!("/admin/api/v1/orders/{oid}/cancel"),
+        Some(json!({"reason": "test"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{c}");
+    assert_eq!(c["financial_status"], "refunded");
+    let (_, gd) = admin("GET", format!("/admin/api/v1/gift_cards/{gid}"), None).await;
+    assert_eq!(gd["balance"]["amount_minor"], 5000);
+    let kinds: Vec<(&str, i64)> = gd["transactions"]
+        .as_array()
+        .expect("tx")
+        .iter()
+        .map(|x| {
+            (
+                x["kind"].as_str().expect("k"),
+                x["amount"]["amount_minor"].as_i64().expect("a"),
+            )
+        })
+        .collect();
+    assert_eq!(kinds, [("redeem", -5000), ("refund", 5000)]);
+
+    // once per customer (by email)
+    let c4 = t.cart("a.test", None, &small, 1).await;
+    sf(
+        "PATCH",
+        format!("/storefront/api/v1/carts/{c4}"),
+        Some(json!({"shipping_rate_id": std_rate["id"]})),
+    )
+    .await;
+    let (s, _) = sf(
+        "POST",
+        format!("/storefront/api/v1/carts/{c4}/discount_codes"),
+        Some(json!({"code": "fiver"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = sf(
+        "POST",
+        format!("/storefront/api/v1/carts/{c4}/checkout"),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let c5 = t.cart("a.test", None, &small, 1).await;
+    let (s, e) = sf(
+        "POST",
+        format!("/storefront/api/v1/carts/{c5}/discount_codes"),
+        Some(json!({"code": "FIVER"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{e}");
+    assert!(
+        e["error"]["message"]
+            .as_str()
+            .expect("m")
+            .contains("already used")
+    );
+
+    // usage limit 1 under a concurrent race: exactly one checkout wins
+    let (r1, r2) = (
+        t.cart("a.test", None, &small, 1).await,
+        t.cart("a.test", None, &small, 1).await,
+    );
+    for r in [&r1, &r2] {
+        sf(
+            "PATCH",
+            format!("/storefront/api/v1/carts/{r}"),
+            Some(json!({"shipping_rate_id": std_rate["id"]})),
+        )
+        .await;
+        let (s, v) = sf(
+            "POST",
+            format!("/storefront/api/v1/carts/{r}/discount_codes"),
+            Some(json!({"code": "ONCE"})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+    let (u1, u2) = (
+        format!("/storefront/api/v1/carts/{r1}/checkout"),
+        format!("/storefront/api/v1/carts/{r2}/checkout"),
+    );
+    let (a, b2) = tokio::join!(
+        t.call("POST", &u1, Some("a.test"), None, None),
+        t.call("POST", &u2, Some("a.test"), None, None)
+    );
+    let mut codes = [a.0, b2.0];
+    codes.sort();
+    assert_eq!(
+        codes,
+        [StatusCode::CREATED, StatusCode::CONFLICT],
+        "{} / {}",
+        a.1,
+        b2.1
+    );
+    let loser = if a.0 == StatusCode::CONFLICT {
+        &a.1
+    } else {
+        &b2.1
+    };
+    assert!(
+        loser["error"]["message"]
+            .as_str()
+            .expect("m")
+            .contains("usage limit"),
+        "{loser}"
+    );
+    let n: i32 = sqlx::query_scalar("SELECT usage_count FROM discount_codes WHERE code = 'ONCE'")
+        .fetch_one(&t.pool)
+        .await
+        .expect("n");
+    assert_eq!(n, 1);
+
+    // one gift card (5000) on two carts of 3600 each, checked out concurrently: never overspent
+    let (g1, g2) = (
+        t.cart("a.test", None, &small, 1).await,
+        t.cart("a.test", None, &small, 1).await,
+    );
+    for r in [&g1, &g2] {
+        sf(
+            "PATCH",
+            format!("/storefront/api/v1/carts/{r}"),
+            Some(json!({"shipping_rate_id": std_rate["id"]})),
+        )
+        .await;
+        let (s, v) = sf(
+            "POST",
+            format!("/storefront/api/v1/carts/{r}/gift_cards"),
+            Some(json!({"code": code})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(
+            v["totals"]["due"]["amount_minor"], 0,
+            "card covers the whole order"
+        );
+    }
+    let (u1, u2) = (
+        format!("/storefront/api/v1/carts/{g1}/checkout"),
+        format!("/storefront/api/v1/carts/{g2}/checkout"),
+    );
+    let (a, b2) = tokio::join!(
+        t.call("POST", &u1, Some("a.test"), None, None),
+        t.call("POST", &u2, Some("a.test"), None, None)
+    );
+    assert_eq!(
+        (a.0, b2.0),
+        (StatusCode::CREATED, StatusCode::CREATED),
+        "{} / {}",
+        a.1,
+        b2.1
+    );
+    let mut paid = [&a.1, &b2.1].map(|o| {
+        (
+            o["paid"]["amount_minor"].as_i64().expect("p"),
+            o["financial_status"].as_str().expect("f").to_owned(),
+        )
+    });
+    paid.sort();
+    assert_eq!(
+        paid,
+        [
+            (1400, "partially_paid".to_owned()),
+            (3600, "paid".to_owned())
+        ],
+        "second order covers only the rest"
+    );
+    let (_, gd) = admin("GET", format!("/admin/api/v1/gift_cards/{gid}"), None).await;
+    assert_eq!(gd["balance"]["amount_minor"], 0);
+    let full = if a.1["financial_status"] == "paid" {
+        &a.1
+    } else {
+        &b2.1
+    };
+    assert_eq!(
+        t.outbox(full["id"].as_str().expect("id")).await,
+        ["order.created", "order.paid"]
+    );
+}
+
+fn strs_i64(v: &Value) -> Vec<i64> {
+    serde_json::from_value(v.clone()).expect("ints")
 }

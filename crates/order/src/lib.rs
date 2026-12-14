@@ -8,7 +8,9 @@ use commercerack_cart as cart;
 use commercerack_core::{Address, Currency, Error, Money, money::parse_currency, new_id};
 use commercerack_customer as customer;
 use commercerack_db::{DbResultExt, Tx};
+use commercerack_discount as discount;
 use commercerack_events::{self as events, Topic};
+use commercerack_giftcard as giftcard;
 use commercerack_inventory as inventory;
 use commercerack_shipping as shipping;
 use serde::{Deserialize, Serialize};
@@ -130,26 +132,7 @@ pub async fn checkout(
         .shipping_address
         .clone()
         .ok_or_else(|| Error::invalid("shipping_address is required"))?;
-    // Shops with no rates configured ship free; otherwise a rate valid for the address is required.
-    if c.shipping_rate.is_none() && shipping::repo::any_rates(tx).await? {
-        let available = cart::shipping_rates(tx, cart_id, who).await?;
-        return Err(Error::invalid(if available.is_empty() {
-            "no shipping rates for this address"
-        } else {
-            "shipping_rate_id is required (see GET /carts/{id}/shipping_rates)"
-        }));
-    }
-    let inactive: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM cart_lines l JOIN variants v ON v.id = l.variant_id JOIN products p ON p.id = v.product_id \
-         WHERE l.cart_id = $1 AND p.status <> 'active'",
-    )
-    .bind(cart_id)
-    .fetch_one(&mut **tx)
-    .await
-    .db()?;
-    if inactive > 0 {
-        return Err(Error::invalid("cart contains unavailable products"));
-    }
+    preflight(tx, &c, cart_id, who).await?;
     let customer_id = match c.customer_id.or(who) {
         Some(id) => id,
         None => customer::ensure_guest(tx, shop_id, &email).await?,
@@ -192,11 +175,95 @@ pub async fn checkout(
         shop_id,
         id,
         "placed",
-        serde_json::json!({ "cart_id": cart_id, "shipping_rate": c.shipping_rate, "tax_lines": c.tax_lines }),
+        serde_json::json!({ "cart_id": cart_id, "shipping_rate": c.shipping_rate, "tax_lines": c.tax_lines, "discount_codes": c.discount_codes }),
     )
     .await?;
+    for d in &c.discount_codes {
+        // atomic: usage limit + once-per-customer under concurrency (409 → whole checkout rolls back)
+        discount::repo::redeem(
+            tx,
+            shop_id,
+            d.discount_id,
+            id,
+            &email,
+            d.amount.amount_minor,
+        )
+        .await?;
+    }
     cart::mark_completed(tx, cart_id).await?;
-    emit(tx, shop_id, Topic::OrderCreated, id).await
+    let placed = emit(tx, shop_id, Topic::OrderCreated, id).await?;
+    pay_with_gift_cards(tx, shop_id, id, &c.gift_cards).await?;
+    if c.gift_cards.is_empty() {
+        Ok(placed)
+    } else {
+        get(tx, id).await
+    }
+}
+
+/// Debit the cart's gift cards (row-locked, so concurrent orders never overspend a card) and record
+/// the sum as one capture. A card spent concurrently covers less; the rest stays `amount_due` for the
+/// card/wallet payment (the order JSON shows it).
+async fn pay_with_gift_cards(
+    tx: &mut Tx,
+    shop_id: Uuid,
+    order_id: Uuid,
+    cards: &[cart::AppliedGiftCard],
+) -> Result<(), Error> {
+    let mut taken = 0i64;
+    let mut refs = Vec::new();
+    for g in cards.iter().filter(|g| g.amount.amount_minor > 0) {
+        let t = giftcard::repo::redeem(tx, shop_id, g.id, order_id, g.amount.amount_minor).await?;
+        if t > 0 {
+            taken = taken.saturating_add(t);
+            refs.push(format!("gift_card:{}", g.last4));
+        }
+    }
+    if taken > 0 {
+        record_payment(
+            tx,
+            shop_id,
+            order_id,
+            PaymentEvent::Captured {
+                amount_minor: taken,
+            },
+            &refs.join(","),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Cart-level checks before any write: shipping rate, product availability, discount still applies.
+async fn preflight(
+    tx: &mut Tx,
+    c: &cart::Cart,
+    cart_id: Uuid,
+    who: Option<Uuid>,
+) -> Result<(), Error> {
+    // Shops with no rates configured ship free; otherwise a rate valid for the address is required.
+    if c.shipping_rate.is_none() && shipping::repo::any_rates(tx).await? {
+        let available = cart::shipping_rates(tx, cart_id, who).await?;
+        return Err(Error::invalid(if available.is_empty() {
+            "no shipping rates for this address"
+        } else {
+            "shipping_rate_id is required (see GET /carts/{id}/shipping_rates)"
+        }));
+    }
+    let inactive: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM cart_lines l JOIN variants v ON v.id = l.variant_id JOIN products p ON p.id = v.product_id \
+         WHERE l.cart_id = $1 AND p.status <> 'active'",
+    )
+    .bind(cart_id)
+    .fetch_one(&mut **tx)
+    .await
+    .db()?;
+    if inactive > 0 {
+        return Err(Error::invalid("cart contains unavailable products"));
+    }
+    if let Some(m) = c.discount_codes.iter().find_map(|d| d.message.clone()) {
+        return Err(Error::conflict(m)); // 409 like a lost usage race: shopper removes the code or fixes the cart
+    }
+    Ok(())
 }
 
 /// Load the order and append it to the outbox under `topic` (same tx as the change).
@@ -451,6 +518,23 @@ pub async fn cancel(tx: &mut Tx, shop_id: Uuid, id: Uuid, reason: &str) -> Resul
     }
     let qty = open_qty(tx, id).await?;
     inventory::release(tx, shop_id, &qty, &format!("order:{id}")).await?;
+    // gift card tender goes back to the cards; card/wallet money is refunded via the provider
+    let credited = giftcard::repo::refund_order(tx, shop_id, id).await?;
+    let fin = if credited > 0 {
+        record_payment(
+            tx,
+            shop_id,
+            id,
+            PaymentEvent::Refunded {
+                amount_minor: credited,
+            },
+            "gift_card",
+        )
+        .await?;
+        lock(tx, id).await?.2
+    } else {
+        fin
+    };
     let fin_status = match state::apply(fin, PaymentEvent::Voided) {
         Outcome::Applied(f) => f.status,
         _ => fin.status,

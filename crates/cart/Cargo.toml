@@ -20,6 +20,8 @@ validator.workspace = true
 commercerack-inventory.workspace = true
 commercerack-shipping.workspace = true
 commercerack-tax.workspace = true
+commercerack-discount.workspace = true
+commercerack-giftcard.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

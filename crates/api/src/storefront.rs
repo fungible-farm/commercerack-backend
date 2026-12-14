@@ -39,6 +39,10 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(add_line))
         .routes(routes!(set_line, remove_line))
         .routes(routes!(shipping_rates))
+        .routes(routes!(apply_discount))
+        .routes(routes!(remove_discount))
+        .routes(routes!(add_gift_card))
+        .routes(routes!(remove_gift_card))
         .routes(routes!(checkout))
         .routes(routes!(cart_order))
 }
@@ -310,6 +314,67 @@ async fn update_cart(
 ) -> R<cart::Cart> {
     let mut t = tx(&st, m.shop.id).await?;
     let c = cart::update(&mut t, id, m.customer_id, b).await?;
+    commit(t).await?;
+    Ok(Json(c))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct CodeBody {
+    pub code: String,
+}
+
+/// Apply a discount code (one per cart; replaces the previous). 422 with the reason when it does not apply.
+#[utoipa::path(post, path = "/carts/{id}/discount_codes", tag = "storefront", request_body = CodeBody,
+    responses((status = 200, body = cart::Cart), (status = 404), (status = 422)))]
+async fn apply_discount(
+    State(st): State<AppState>,
+    m: MaybeCustomer,
+    Path(id): Path<Uuid>,
+    Body(b): Body<CodeBody>,
+) -> R<cart::Cart> {
+    let mut t = tx(&st, m.shop.id).await?;
+    let c = cart::apply_discount(&mut t, id, m.customer_id, &b.code).await?;
+    commit(t).await?;
+    Ok(Json(c))
+}
+
+#[utoipa::path(delete, path = "/carts/{id}/discount_codes/{code}", tag = "storefront",
+    responses((status = 200, body = cart::Cart), (status = 404)))]
+async fn remove_discount(
+    State(st): State<AppState>,
+    m: MaybeCustomer,
+    Path((id, code)): Path<(Uuid, String)>,
+) -> R<cart::Cart> {
+    let mut t = tx(&st, m.shop.id).await?;
+    let c = cart::remove_discount(&mut t, id, m.customer_id, &code).await?;
+    commit(t).await?;
+    Ok(Json(c))
+}
+
+/// Apply a gift card by code (tender: reduces `totals.due`, debited at checkout).
+#[utoipa::path(post, path = "/carts/{id}/gift_cards", tag = "storefront", request_body = CodeBody,
+    responses((status = 200, body = cart::Cart), (status = 404), (status = 422)))]
+async fn add_gift_card(
+    State(st): State<AppState>,
+    m: MaybeCustomer,
+    Path(id): Path<Uuid>,
+    Body(b): Body<CodeBody>,
+) -> R<cart::Cart> {
+    let mut t = tx(&st, m.shop.id).await?;
+    let c = cart::add_gift_card(&mut t, m.shop.id, id, m.customer_id, &b.code).await?;
+    commit(t).await?;
+    Ok(Json(c))
+}
+
+#[utoipa::path(delete, path = "/carts/{id}/gift_cards/{gift_card_id}", tag = "storefront",
+    responses((status = 200, body = cart::Cart), (status = 404)))]
+async fn remove_gift_card(
+    State(st): State<AppState>,
+    m: MaybeCustomer,
+    Path((id, gift_card_id)): Path<(Uuid, Uuid)>,
+) -> R<cart::Cart> {
+    let mut t = tx(&st, m.shop.id).await?;
+    let c = cart::remove_gift_card(&mut t, id, m.customer_id, gift_card_id).await?;
     commit(t).await?;
     Ok(Json(c))
 }
