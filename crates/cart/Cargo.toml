@@ -17,7 +17,6 @@ utoipa.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 validator.workspace = true
-commercerack-catalog.workspace = true
 commercerack-inventory.workspace = true
 
 [dev-dependencies]
