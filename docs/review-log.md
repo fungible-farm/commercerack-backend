@@ -26,7 +26,7 @@ Refuted: none of the ten. The reviews' own knocked-down candidates (multi-locati
 media path traversal, HTML injection in emails, customer-login timing, …) were not re-opened.
 
 Tooling: `just review-council` / `just gauntlet` (Claude Code headless, reports → `reviews/`) and
-`.github/workflows/review.yml` (manual dispatch or PR label `review`; runs only if the `ANTHROPIC_API_KEY`
+`.github/workflows/review.yml` (dispatch-only since round 3; runs only if the `ANTHROPIC_API_KEY`
 secret exists): `41af79b`. Not run locally.
 
 Residual (from the reviews, not changed here): `crk_app` has DML on the non-RLS global tables (`sessions`,
@@ -57,3 +57,23 @@ permanently failing Stripe call every sweep, and one shop's DB error aborts that
 Verification at the last fix commit: `cargo +stable clippy --workspace --all-targets -- -D warnings` (1.100.1) clean;
 `just rust-ci` 91 passed; `just api-test` 41 passed (PG); `just workflow-policy` clean; `just mutants` 294 mutants,
 244 caught, 50 unviable, 0 missed (now including `core/src/email.rs`).
+
+## 2026-12-14: round 3 (reviewed head `2b8e42d`)
+
+Report: `reviews/round-3.md` (single-context adversarial verification of the round-2 fixes). R3-4 (anycommerce)
+is out of scope here.
+
+| # | finding (severity) | verified how | regression test (failed first with) | fix commit |
+|---|---|---|---|---|
+| R3-1 | A lost dispute on the over-payment intent refunds the paid order (`(Dispute, Failure)` → `Refunded` bypassed `settle_auto_refund`) (Low–Medium) | **Confirmed** with the review's reproduction | `payments::capture_on_cancelled_or_paid_order_is_refunded`, extended: lost 1499 dispute on `pi_second` after the legit 500 refund of `pi_first` (`order_event` `Refunded{1499}`, expected none); `payments::lost_dispute_only_reverses_what_the_order_took` (dispute before the sweep: order `refunded`, expected `paid`; sweep must not refund; cap after a partial refund; replays) | `0002cc5` fix(payments): `settle_dispute` passes the order at most captured − `refund_due_minor` − `order_reversed_minor` of that intent; the excess goes to `dispute_unapplied_minor`, timeline `payment_anomaly` and outbox `payment.anomaly` (no email), and lowers what the sweep still refunds (the bank returned it). Migration `20261214003400` |
+| R3-2 | Registrations fill the known-pair map; once full (100k) no new staff pair is remembered for 30 days, restoring the F4 owner lockout; O(n) `retain` per login when full (Low–Medium) | **Confirmed** by code (`Known::insert` refused new keys when full; `register` called `login_succeeded`) | `api::limit::tests::customer_churn_cannot_switch_off_staff_known_pairs`, `known_pairs_expire_and_evict_least_recently_used` (did not compile: no separate stores / LRU) | `fe0f09d` fix(api): `hashlink::LruCache` stores evict the least recently used pair; staff (10k) and customer (100k) pairs are separate; registrations no longer mark a pair known |
+| R3-3 | `review.yml`: the key step could read `/proc/self/environ` via `git diff --no-index`, run PR code via the prefix-matched `python3 <scripts>/` rule, and loaded the PR's `.claude/settings.json` hooks / `CLAUDE.md`; exact-match leak check (Medium) | **Confirmed** by reading (not runtime-verified, as in the review) | `scripts/check_review_workflow.py` rewritten: the round-2 workflow now fails with 30 violations; `scripts/test_review_ci.py` (snapshot drops symlinks/hardlinks/agent config, leak check catches fragments and encodings, 11 policy mutations caught) | `6c9c255` ci(review): `workflow_dispatch` only, job runs only on the default branch and checks the dispatcher's permission; checks out the base only; PR diff + head tarball fetched via the API as data, extracted by `review_snapshot.py` (regular files only, no `.claude/`, `.mcp.json`, `CLAUDE*.md`, read-only); `claude -p` in that directory with `--setting-sources user --strict-mcp-config`, tools Read/Grep/Glob/Task/Skill, no Bash/Write/web; report = stdout; `review_leak_check.py` (key, reversed, any 8 characters of the secret part, base64/hex) gates the upload. code-gauntlet needs Bash, so it is local-only (`just gauntlet`). `just workflow-policy` enforces this and runs the script tests; actionlint clean |
+
+Not changed (residual): the round-3 F1 residual (the sweep retries a refund Stripe rejects after a dashboard refund
+of the over-payment intent) stays. Known pairs are still per process and lost on restart. The local
+`just review-council` / `just gauntlet` recipes keep their broader tools (they run on the developer's machine, on
+their own checkout). The `rust` CI job still runs the PR's code without secrets.
+
+Verification at the last fix commit: `just rust-ci` 92 passed; `just api-test` 42 passed (PG); `just workflow-policy`
+clean (policy + 8 script tests); actionlint 1.7 clean on `review.yml`/`rust.yml`; `just mutants` 294 mutants, 244
+caught, 50 unviable, 0 missed.
