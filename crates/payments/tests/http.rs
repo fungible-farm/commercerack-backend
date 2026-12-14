@@ -502,3 +502,179 @@ fn openapi_lists_storefront_paths() {
         "{paths:?}"
     );
 }
+
+// ------------------------------------------------------------------ review: cancel ↔ Stripe
+
+/// Stripe stub for the worker sweep: intent cancel → `canceled`, refund create → succeeded refund.
+async fn sweep_stub() -> wiremock::MockServer {
+    use wiremock::matchers::{method, path, path_regex};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/v1/payment_intents/[^/]+/cancel$"))
+        .respond_with(|req: &wiremock::Request| {
+            let id = req
+                .url
+                .path()
+                .split('/')
+                .nth(3)
+                .unwrap_or_default()
+                .to_owned();
+            let mut o = object("payment_intent");
+            o["id"] = json!(id);
+            o["status"] = json!("canceled");
+            ResponseTemplate::new(200).set_body_json(o)
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/refunds"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(object("refund")))
+        .mount(&server)
+        .await;
+    server
+}
+
+async fn cancel_order(t: &T) {
+    exec(
+        &t.pool,
+        "INSERT INTO locations (id, shop_id, name, is_default) VALUES ($1, $2, 'Default', true) ON CONFLICT DO NOTHING",
+        new_id(),
+        t.shop,
+    )
+    .await;
+    let mut tx = commercerack_db::tenant_tx(&t.pool, t.shop)
+        .await
+        .expect("tx");
+    commercerack_order::cancel(&mut tx, t.shop, t.order, "test")
+        .await
+        .expect("cancel");
+    tx.commit().await.expect("commit");
+}
+
+fn sent_forms(
+    reqs: &[wiremock::Request],
+    p: &str,
+) -> Vec<std::collections::HashMap<String, String>> {
+    reqs.iter()
+        .filter(|r| r.url.path() == p)
+        .map(|r| form_urlencoded::parse(&r.body).into_owned().collect())
+        .collect()
+}
+
+/// Review B3: cancelling an order cancels its open PaymentIntent with Stripe (worker sweep), so the
+/// shopper's still-mounted Payment Element can no longer take money.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn cancelled_order_cancels_open_intent(pool: PgPool) {
+    let stripe = sweep_stub().await;
+    let cfg = cfg_at(&stripe.uri());
+    let t = setup_with(pool, cfg.clone()).await;
+    let sweeper =
+        commercerack_payments::sweep::Sweeper::new(t.pool.clone(), &cfg).expect("sweeper");
+    assert_eq!(
+        sweeper.run_once().await.expect("sweep").cancelled,
+        0,
+        "open order: intent kept"
+    );
+    cancel_order(&t).await;
+    let r = sweeper.run_once().await.expect("sweep");
+    assert_eq!(r.cancelled, 1);
+    let reqs = stripe.received_requests().await.expect("recorded");
+    assert_eq!(
+        sent_forms(&reqs, &format!("/v1/payment_intents/{PI}/cancel")).len(),
+        1
+    );
+    assert_eq!(t.intent_status().await, "canceled");
+    assert_eq!(
+        sweeper.run_once().await.expect("sweep").cancelled,
+        0,
+        "idempotent"
+    );
+}
+
+/// Review B3: a capture that the order rejects (cancelled order) or ignores (already paid by another
+/// intent) is money the shop must not keep: it is flagged on the order timeline and refunded via Stripe.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn capture_on_cancelled_or_paid_order_is_refunded(pool: PgPool) {
+    let stripe = sweep_stub().await;
+    let cfg = cfg_at(&stripe.uri());
+    let t = setup_with(pool, cfg.clone()).await;
+    cancel_order(&t).await;
+    let (code, body) = t
+        .hook(
+            &event("evt_1", "payment_intent.succeeded", pi(&t, "succeeded")),
+            WHSEC,
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["result"]["order_outcome"], "rejected", "{body}");
+    let kinds: Vec<String> = sqlx::query_scalar(
+        "SELECT kind FROM order_events WHERE order_id = $1 ORDER BY created_at, id",
+    )
+    .bind(t.order)
+    .fetch_all(&t.pool)
+    .await
+    .expect("events");
+    assert!(kinds.iter().any(|k| k == "refund_required"), "{kinds:?}");
+    let sweeper =
+        commercerack_payments::sweep::Sweeper::new(t.pool.clone(), &cfg).expect("sweeper");
+    let r = sweeper.run_once().await.expect("sweep");
+    assert_eq!(r.refunded, 1);
+    let reqs = stripe.received_requests().await.expect("recorded");
+    let refunds = sent_forms(&reqs, "/v1/refunds");
+    assert_eq!(refunds.len(), 1);
+    assert_eq!(refunds[0]["payment_intent"], PI);
+    assert_eq!(refunds[0]["amount"], "1999");
+    assert_eq!(
+        sweeper.run_once().await.expect("again").refunded,
+        0,
+        "refund requested once"
+    );
+
+    // over-payment: a second intent succeeds after the order is already paid
+    let t2 = T {
+        order: new_id(),
+        ..t
+    };
+    exec(
+        &t2.pool,
+        "INSERT INTO orders (id, shop_id, number, email, currency, subtotal_minor, total_minor) \
+         VALUES ($1, $2, 1002, 'ada@x.test', 'USD', 1999, 1999)",
+        t2.order,
+        t2.shop,
+    )
+    .await;
+    for (n, pi_id) in [(1, "pi_first"), (2, "pi_second")] {
+        ledger::insert_intent(
+            &t2.pool,
+            &NewIntent {
+                id: new_id(),
+                shop_id: t2.shop,
+                order_id: t2.order,
+                stripe_intent_id: pi_id.into(),
+                amount_minor: 1999,
+                currency: "USD".into(),
+                livemode: false,
+            },
+        )
+        .await
+        .expect("intent");
+        let mut o = pi(&t2, "succeeded");
+        o["id"] = json!(pi_id);
+        let (_, body) = t2
+            .hook(
+                &event(&format!("evt_p{n}"), "payment_intent.succeeded", o),
+                WHSEC,
+            )
+            .await;
+        assert_eq!(body["result"]["applied"], "updated", "{body}");
+    }
+    assert_eq!(t2.order_fin().await, ("paid".into(), 1999, 0));
+    assert_eq!(sweeper.run_once().await.expect("sweep").refunded, 1);
+    let reqs = stripe.received_requests().await.expect("recorded");
+    let refunds = sent_forms(&reqs, "/v1/refunds");
+    assert_eq!(refunds.len(), 2);
+    assert_eq!(refunds[1]["payment_intent"], "pi_second");
+}

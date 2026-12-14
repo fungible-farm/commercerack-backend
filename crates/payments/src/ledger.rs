@@ -144,6 +144,11 @@ pub async fn apply_event(
                 &t.stripe_intent_id,
             )
             .await?;
+            if let PaymentEvent::Captured { amount_minor } = ev
+                && !matches!(out, Outcome::Applied(_))
+            {
+                flag_refund(&mut tx, shop_id, intent_id, order_id, amount_minor, t).await?;
+            }
             res.order_event = Some(ev);
             res.order_outcome = Some(out);
         }
@@ -190,4 +195,38 @@ async fn upsert_txn(
     .await
     .db()?;
     Ok(prev)
+}
+
+/// Stripe captured money the order did not take (cancelled / voided, or already paid by another intent):
+/// owe it back. The worker's payments sweep creates the refund; the timeline shows operators why.
+async fn flag_refund(
+    tx: &mut Tx,
+    shop_id: Id,
+    intent_id: Id,
+    order_id: Id,
+    amount_minor: i64,
+    t: &Transition,
+) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE payment_intents SET refund_due_minor = refund_due_minor + $2 WHERE id = $1",
+    )
+    .bind(intent_id)
+    .bind(amount_minor)
+    .execute(&mut **tx)
+    .await
+    .db()?;
+    commercerack_order::annotate(
+        tx,
+        shop_id,
+        order_id,
+        "refund_required",
+        serde_json::json!({ "reference": t.stripe_intent_id, "amount_minor": amount_minor }),
+    )
+    .await?;
+    tracing::warn!(
+        intent = t.stripe_intent_id,
+        amount_minor,
+        "capture not taken by order: refund queued"
+    );
+    Ok(())
 }

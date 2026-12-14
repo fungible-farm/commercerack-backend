@@ -111,6 +111,7 @@ async fn main() -> anyhow::Result<()> {
                 std::time::Duration::from_millis(cfg.worker_poll_ms),
                 commercerack_jobs::Sweeps {
                     pending_ttl: Some(ttl),
+                    stripe: payments_config()?,
                 },
                 shutdown(),
             )
@@ -130,13 +131,21 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
-/// Stripe payments are optional: without `STRIPE_SECRET_KEY` the server runs without them.
-fn payments(pool: &sqlx::PgPool) -> anyhow::Result<Option<commercerack_payments::PaymentsState>> {
+/// Stripe settings when `STRIPE_SECRET_KEY` is set (payments are optional).
+fn payments_config() -> anyhow::Result<Option<commercerack_payments::Config>> {
     let cfg = commercerack_payments::Config::from_env().context("payments config")?;
     if cfg.stripe_secret_key.is_empty() {
-        tracing::warn!("STRIPE_SECRET_KEY unset: payments routes not mounted");
+        tracing::warn!("STRIPE_SECRET_KEY unset: Stripe payments disabled");
         return Ok(None);
     }
+    Ok(Some(cfg))
+}
+
+/// Stripe payments are optional: without `STRIPE_SECRET_KEY` the server runs without them.
+fn payments(pool: &sqlx::PgPool) -> anyhow::Result<Option<commercerack_payments::PaymentsState>> {
+    let Some(cfg) = payments_config()? else {
+        return Ok(None);
+    };
     if cfg.stripe_webhook_secret.is_empty() {
         anyhow::bail!("STRIPE_WEBHOOK_SECRET is required when STRIPE_SECRET_KEY is set");
     }

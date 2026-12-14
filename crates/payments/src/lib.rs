@@ -13,6 +13,7 @@ pub mod config;
 pub mod http;
 pub mod ledger;
 pub mod status;
+pub mod sweep;
 
 pub use config::Config;
 pub use http::{PaymentsApi, PaymentsState, storefront_routes, webhook_routes};
