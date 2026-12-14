@@ -1,0 +1,28 @@
+[package]
+name = "commercerack-cart"
+description = "carts, cart lines, pricing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+commercerack-core.workspace = true
+commercerack-db.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+utoipa.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+validator.workspace = true
+commercerack-inventory.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+tower.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
