@@ -22,6 +22,7 @@ commercerack-shipping.workspace = true
 commercerack-tax.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 http-body-util.workspace = true
 tower.workspace = true
 serde_json.workspace = true

@@ -274,5 +274,33 @@
    "amount_minor": 1
   },
   "want": "rejected"
+ },
+ {
+  "name": "over-capture rejected (proptest regression: paid > total)",
+  "from": {
+   "status": "pending",
+   "total_minor": 1,
+   "paid_minor": 0,
+   "refunded_minor": 0
+  },
+  "event": {
+   "type": "captured",
+   "amount_minor": 1203
+  },
+  "want": "rejected"
+ },
+ {
+  "name": "capture beyond remaining balance rejected",
+  "from": {
+   "status": "partially_paid",
+   "total_minor": 1000,
+   "paid_minor": 400,
+   "refunded_minor": 0
+  },
+  "event": {
+   "type": "captured",
+   "amount_minor": 601
+  },
+  "want": "rejected"
  }
 ]
