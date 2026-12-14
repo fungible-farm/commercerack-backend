@@ -1,0 +1,281 @@
+//! Discount codes in the tenant tx: admin CRUD, lookup, and the checkout-time `redeem`.
+
+use chrono::{DateTime, Utc};
+use commercerack_core::{Error, new_id};
+use commercerack_db::{DbResultExt, Tx};
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+use uuid::Uuid;
+use validator::Validate;
+
+use crate::{Ineligible, Kind, Rule, normalize};
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct DiscountCode {
+    pub id: Uuid,
+    pub code: String,
+    pub kind: Kind,
+    /// Percentage: basis points (1500 = 15%). Fixed: minor units.
+    pub value: i64,
+    pub min_subtotal_minor: i64,
+    /// `null` = unlimited.
+    pub usage_limit: Option<i32>,
+    pub usage_count: i32,
+    pub once_per_customer: bool,
+    pub starts_at: Option<DateTime<Utc>>,
+    pub ends_at: Option<DateTime<Utc>>,
+    pub active: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl DiscountCode {
+    #[must_use]
+    pub fn rule(&self) -> Rule {
+        Rule {
+            kind: self.kind,
+            value: self.value,
+            min_subtotal_minor: self.min_subtotal_minor,
+            usage_limit: self.usage_limit,
+            usage_count: self.usage_count,
+            starts_at: self.starts_at,
+            ends_at: self.ends_at,
+            active: self.active,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Validate, ToSchema)]
+pub struct DiscountInput {
+    /// Letters, digits, `-`, `_`; matched case-insensitively.
+    #[validate(length(min = 1, max = 64))]
+    pub code: String,
+    pub kind: Kind,
+    #[validate(range(min = 1))]
+    pub value: i64,
+    #[serde(default)]
+    #[validate(range(min = 0))]
+    pub min_subtotal_minor: i64,
+    #[validate(range(min = 1))]
+    pub usage_limit: Option<i32>,
+    #[serde(default)]
+    pub once_per_customer: bool,
+    pub starts_at: Option<DateTime<Utc>>,
+    pub ends_at: Option<DateTime<Utc>>,
+    #[serde(default = "yes")]
+    pub active: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(sqlx::FromRow)]
+struct Row {
+    id: Uuid,
+    code: String,
+    kind: String,
+    value: i64,
+    min_subtotal_minor: i64,
+    usage_limit: Option<i32>,
+    usage_count: i32,
+    once_per_customer: bool,
+    starts_at: Option<DateTime<Utc>>,
+    ends_at: Option<DateTime<Utc>>,
+    active: bool,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+impl From<Row> for DiscountCode {
+    fn from(r: Row) -> Self {
+        DiscountCode {
+            id: r.id,
+            code: r.code,
+            kind: Kind::parse(&r.kind).unwrap_or(Kind::Fixed),
+            value: r.value,
+            min_subtotal_minor: r.min_subtotal_minor,
+            usage_limit: r.usage_limit,
+            usage_count: r.usage_count,
+            once_per_customer: r.once_per_customer,
+            starts_at: r.starts_at,
+            ends_at: r.ends_at,
+            active: r.active,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+        }
+    }
+}
+
+const COLS: &str = "id, code::text AS code, kind, value, min_subtotal_minor, usage_limit, usage_count, \
+    once_per_customer, starts_at, ends_at, active, created_at, updated_at";
+
+fn check(d: &DiscountInput) -> Result<(), Error> {
+    d.validate()
+        .map_err(|e| Error::invalid(e.to_string().replace('\n', "; ")))?;
+    if d.kind == Kind::Percentage && d.value > 10_000 {
+        return Err(Error::invalid(
+            "percentage value is basis points, at most 10000",
+        ));
+    }
+    if let (Some(s), Some(e)) = (d.starts_at, d.ends_at)
+        && e <= s
+    {
+        return Err(Error::invalid("ends_at must be after starts_at"));
+    }
+    Ok(())
+}
+
+pub async fn list(tx: &mut Tx) -> Result<Vec<DiscountCode>, Error> {
+    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLS} FROM discount_codes ORDER BY id"
+    )))
+    .fetch_all(&mut **tx)
+    .await
+    .db()?;
+    Ok(rows.into_iter().map(Into::into).collect())
+}
+
+pub async fn get(tx: &mut Tx, id: Uuid) -> Result<DiscountCode, Error> {
+    let r: Row = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLS} FROM discount_codes WHERE id = $1"
+    )))
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await
+    .db()?
+    .ok_or(Error::NotFound)?;
+    Ok(r.into())
+}
+
+/// Case-insensitive lookup.
+pub async fn find(tx: &mut Tx, code: &str) -> Result<Option<DiscountCode>, Error> {
+    let r: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLS} FROM discount_codes WHERE code = $1::citext"
+    )))
+    .bind(code.trim())
+    .fetch_optional(&mut **tx)
+    .await
+    .db()?;
+    Ok(r.map(Into::into))
+}
+
+pub async fn create(tx: &mut Tx, shop_id: Uuid, d: DiscountInput) -> Result<DiscountCode, Error> {
+    check(&d)?;
+    let r: Row = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO discount_codes (id, shop_id, code, kind, value, min_subtotal_minor, usage_limit, once_per_customer, starts_at, ends_at, active) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING {COLS}"
+    )))
+    .bind(new_id())
+    .bind(shop_id)
+    .bind(normalize(&d.code))
+    .bind(d.kind.as_str())
+    .bind(d.value)
+    .bind(d.min_subtotal_minor)
+    .bind(d.usage_limit)
+    .bind(d.once_per_customer)
+    .bind(d.starts_at)
+    .bind(d.ends_at)
+    .bind(d.active)
+    .fetch_one(&mut **tx)
+    .await
+    .db()?;
+    Ok(r.into())
+}
+
+/// Replace the definition; `usage_count` is kept (a limit below it is rejected).
+pub async fn update(tx: &mut Tx, id: Uuid, d: DiscountInput) -> Result<DiscountCode, Error> {
+    check(&d)?;
+    let r: Row = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "UPDATE discount_codes SET code = $2, kind = $3, value = $4, min_subtotal_minor = $5, usage_limit = $6, \
+         once_per_customer = $7, starts_at = $8, ends_at = $9, active = $10 WHERE id = $1 RETURNING {COLS}"
+    )))
+    .bind(id)
+    .bind(normalize(&d.code))
+    .bind(d.kind.as_str())
+    .bind(d.value)
+    .bind(d.min_subtotal_minor)
+    .bind(d.usage_limit)
+    .bind(d.once_per_customer)
+    .bind(d.starts_at)
+    .bind(d.ends_at)
+    .bind(d.active)
+    .fetch_optional(&mut **tx)
+    .await
+    .db()?
+    .ok_or(Error::NotFound)?;
+    Ok(r.into())
+}
+
+/// Deletes the code and its redemption rows; orders keep their snapshotted discount.
+pub async fn delete(tx: &mut Tx, id: Uuid) -> Result<(), Error> {
+    let n = sqlx::query("DELETE FROM discount_codes WHERE id = $1")
+        .bind(id)
+        .execute(&mut **tx)
+        .await
+        .db()?
+        .rows_affected();
+    if n == 0 { Err(Error::NotFound) } else { Ok(()) }
+}
+
+/// Has `email` already redeemed this once-per-customer code?
+pub async fn used_by(tx: &mut Tx, id: Uuid, email: &str) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM discount_redemptions WHERE discount_id = $1 AND once_key = $2::citext)",
+    )
+    .bind(id)
+    .bind(email)
+    .fetch_one(&mut **tx)
+    .await
+    .db()
+}
+
+/// Checkout: consume one use atomically and record the redemption.
+/// The conditional UPDATE row-locks the code, so concurrent checkouts serialize and never exceed
+/// `usage_limit`; the `(discount_id, once_key)` unique index enforces once-per-customer.
+/// Errors are `Conflict` with the shopper-facing reason (the checkout tx rolls back).
+pub async fn redeem(
+    tx: &mut Tx,
+    shop_id: Uuid,
+    id: Uuid,
+    order_id: Uuid,
+    email: &str,
+    amount_minor: i64,
+) -> Result<(), Error> {
+    let once: Option<bool> = sqlx::query_scalar(
+        "UPDATE discount_codes SET usage_count = usage_count + 1 \
+         WHERE id = $1 AND active AND (usage_limit IS NULL OR usage_count < usage_limit) \
+           AND (starts_at IS NULL OR starts_at <= now()) AND (ends_at IS NULL OR ends_at > now()) \
+         RETURNING once_per_customer",
+    )
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await
+    .db()?;
+    let Some(once) = once else {
+        let d = get(tx, id).await?;
+        let why = crate::amount(&d.rule(), i64::MAX, Utc::now())
+            .err()
+            .unwrap_or(Ineligible::UsageLimitReached);
+        return Err(Error::conflict(why.to_string()));
+    };
+    let res = sqlx::query(
+        "INSERT INTO discount_redemptions (id, shop_id, discount_id, order_id, once_key, amount_minor) \
+         VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(new_id())
+    .bind(shop_id)
+    .bind(id)
+    .bind(order_id)
+    .bind(once.then_some(email))
+    .bind(amount_minor)
+    .execute(&mut **tx)
+    .await;
+    match res {
+        Ok(_) => Ok(()),
+        Err(sqlx::Error::Database(d)) if d.code().as_deref() == Some("23505") => {
+            Err(Error::conflict(Ineligible::AlreadyUsed.to_string()))
+        }
+        Err(e) => Err(commercerack_db::map_err(e)),
+    }
+}
