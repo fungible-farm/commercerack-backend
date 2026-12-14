@@ -7,10 +7,10 @@ Each layer proves something the others cannot. Every step is a `just` recipe; CI
 | unit + fixtures | `just rust-ci` | documented cases (`tests/fixtures/*.json`) for quoting, tax, transitions, validation; fmt + clippy pedantic | behaviour between the cases |
 | proptest | `just rust-ci` (runs inside `cargo test`) | invariants over generated inputs, shrunk to minimal counterexamples | anything needing a database |
 | proptest state machine | same (`crates/order/tests/financial_props.rs`) | random payment-event sequences never leave the valid state space; SUT agrees with an independent reference model | provider semantics (Stripe) |
-| sqlx DB tests | `just api-test` (`#[sqlx::test] #[ignore]`, fresh DB per test) | SQL, RLS tenant isolation, checkout locking/oversell, search + collection ordering, HTTP contract, outbox atomicity + SKIP LOCKED relay, apalis email delivery (lettre stub), Stripe via wiremock, media upload/serve, discount usage + gift card races | browser/frontend behaviour, real SMTP/S3/Stripe |
+| sqlx DB tests | `just api-test` (`#[sqlx::test] #[ignore]`, fresh DB per test) | SQL, RLS tenant isolation (also as a **non-superuser** login role), checkout locking/oversell and lock scope (`lock_timeout` probe), search + collection ordering, HTTP contract, outbox atomicity + SKIP LOCKED relay, apalis email delivery (lettre stub), Stripe via wiremock (intents, cancel, auto-refund), media upload/serve, discount usage + gift card races, unpaid-order expiry, rate limits | browser/frontend behaviour, real SMTP/S3/Stripe, multi-replica rate limits |
 | cargo-mutants | `just mutants`, `just mutants-diff base=<ref>` | the tests above actually *detect* deliberate defects (not just execute the code) | correctness of the spec itself |
 | e2e harness | anycommerce frontend harness + rust-anything replay | the storefront/admin UI works against this API end to end; recorded traffic replays unchanged | internals |
-| adversarial review | review-council / gauntlet style blind reviewers on each PR | spec gaps, security and design issues no test was written for | — |
+| adversarial review | `just review-council`, `just gauntlet` (Claude Code headless → `reviews/`); CI `review.yml` on dispatch or PR label `review` when `ANTHROPIC_API_KEY` is set. Findings → test → fix: `docs/review-log.md` | spec gaps, security and design issues no test was written for | — |
 
 ## Property tests
 
@@ -41,6 +41,12 @@ Each layer proves something the others cannot. Every step is a `just` recipe; CI
 - **sqlx offline**: apalis-postgres' compile-time queries tried to reach `DATABASE_URL` during `just api-test`
   builds (schema `apalis` absent) → `SQLX_OFFLINE=true` forced in `.cargo/config.toml`.
 
+- **Adversarial review of PR 8** (`docs/review-log.md`): guest-email account takeover, unpaid orders holding
+  stock, cancel not reaching Stripe, zero-total orders stuck `pending`, staff auth broken for non-superuser DB
+  logins (superuser test pools bypass RLS: now a test runs as a non-superuser), admin login timing oracle, no
+  login/code throttling, checkouts queueing on the `shops` row, discount use not given back on cancel. Each has a
+  regression test that failed before its fix.
+
 - **Over-capture** (`order::state::apply`): `Captured{1203}` on a total-1 order stored `paid > total` with status `paid`.
   Now `Rejected` (recorded for operators, state unchanged). Regression: fixture cases
   "over-capture rejected", "capture beyond remaining balance rejected" + committed `.proptest-regressions`.
@@ -58,6 +64,7 @@ Results (2026-12-14):
 |---|---|---|---|---|
 | `just mutants` (127 mutants) | 115 | 0 | 12 | 0 |
 | `just mutants` after payments/outbox/media/discounts (288 mutants; + discount, giftcard, media sniff/image_ops, notify format/render) | 238 | 0 | 50 | 0 |
+| `just mutants` after review fixes (292 mutants; + `core::duration`) | 242 | 0 | 50 | 0 |
 | `mutants-diff` vs `claude/project-thread-s1gxl3` (83 mutants, workspace + DB tests) | 69 (+1, see below) | 0 | 13 | 1 → 0 |
 
 Second run (2026-12-14, PR 8): 7 survivors in `media::dimensions` (an explicit `w == 0 || h == 0 || w > MAX_DIM …`

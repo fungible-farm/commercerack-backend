@@ -87,6 +87,24 @@ crate sends only the difference. All of this runs in the same transaction as the
 
 Enable exactly these events on the Stripe webhook endpoint.
 
+### Cancelled orders and money the order did not take (worker sweep)
+
+`commercerack worker` with `STRIPE_SECRET_KEY` set runs `commercerack_payments::sweep` (every
+max(`CRK_WORKER_POLL_MS`, 5 s), per shop in a tenant tx, Stripe called outside any tx):
+
+- An intent still `requires_payment_method|requires_action|requires_capture` on a **cancelled** order
+  (admin cancel or unpaid-order expiry) is cancelled with Stripe (`POST /v1/payment_intents/{id}/cancel`,
+  reason `abandoned`), so a Payment Element left open can no longer take money and a manual-capture
+  authorization hold is released.
+- A capture the order **rejects** (order cancelled/voided, over-capture) or **ignores** (already paid by
+  another intent) is money the shop must not keep: the webhook adds it to `payment_intents.refund_due_minor`
+  and writes `refund_required` on the order timeline (`Order.events`, admin-visible). The sweep creates the
+  refund once (`POST /v1/refunds`, idempotency key `crk-refund-<pi>-<due>`), sets `refund_requested_minor`
+  and writes `auto_refund`. The resulting `charge.refunded` is ledgered as usual.
+
+A failed Stripe call is logged and retried on the next sweep. Tests: `cancelled_order_cancels_open_intent`,
+`capture_on_cancelled_or_paid_order_is_refunded` (wiremock).
+
 ## Configuration (env, `Config::from_env`)
 
 | Var | Notes |
