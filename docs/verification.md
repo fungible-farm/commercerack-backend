@@ -56,9 +56,11 @@ Each layer proves something the others cannot. Every step is a `just` recipe; CI
 Config: `.cargo/mutants.toml`. `just mutants` mutates the pure files (money, address, shipping quote, tax,
 order state, catalog variants, cart pricing) against unit + proptest tests. `just mutants-diff` mutates the
 lines a PR changes and runs the whole workspace **including the ignored DB tests**, so DB-bound functions are
-judged by the e2e suite (needs `DATABASE_URL`). CI job `mutants` runs it on PRs as 6 round-robin shards
-(`just mutants-diff <base> k/6 -j 2`, one job each, `mutants.out-k` artifacts); any MISSED or TIMEOUT fails its
-shard. `just mutants-db` mutates the whole DB-bound sources (`order`, `cart`, `payments`) the same way; it is
+judged by the e2e suite (needs `DATABASE_URL`). CI job `mutants` runs it on PRs as 10 round-robin shards
+(`just mutants-diff <base> k/10 -j 2 --copy-target=true`, one job each, 90 min timeout, `mutants.out-k`
+artifacts); each shard restores its own `Swatinem/rust-cache` (`key: mutants-k`) and pre-builds the workspace
+tests (`cargo test --workspace --no-run`), and `--copy-target=true` hands that `target/` to the mutant build
+dirs so they build incrementally. Any MISSED or TIMEOUT fails its shard. `just mutants-db` mutates the whole DB-bound sources (`order`, `cart`, `payments`) the same way; it is
 slow (every mutant runs the workspace + DB suite), so pass `--shard k/n` or `-F <fn>`.
 
 What each number covers: the `just mutants` rows are the **pure files only** (unit + proptest; no DB code). The
@@ -118,6 +120,18 @@ Verification (local, `--in-place --test-workspace=true`, DB tests included): `cr
 24 mutants: 23 caught, 1 unviable, 0 missed. HEAD re-check of the other 8 (`-F` over `debit_gift_cards`,
 `preflight`, `manual_capture`, `apply_event`, `upper`, `from_event`; 39 mutants incl. all 8 listed): 37 caught,
 2 unviable, 0 missed.
+
+Fifth run (CI `mutants` on 3d433af, 6 shards): 4 MISSED in `payments` (the `jobs` ones were already killed in
+d761600); shards 1/6 and 3/6 hit the 60 min job timeout, so their remaining mutants were untested (hence 10
+shards, 90 min, cached pre-build above).
+
+| survivor(s) | resolution |
+|---|---|
+| `ledger::settle_auto_refund` `ours > 0 → >=`, `amount - ours → +`; `settle_dispute` `excess > 0 → >=` | the cap split (`min`, remainder, "only positive parts act") is now one pure `split_at_cap(amount, cap) -> (Option, Option)` used by both; `>=` was observable only as a zero-amount write + timeline note, now each part is `None` unless positive. Unit boundaries (`cap` 0, = amount, > amount, 1/1, 1/0) + proptest (parts sum to amount, head ≤ cap, tail iff amount > cap) |
+| `Sweeper::refund` `due - requested → +` | `Owed::outstanding()` + unit test (1000 − 300 = 700) |
+
+Verification (local, `--in-place`, `--test-package` payments + jobs, DB tests included): `crates/payments/src/
+{ledger,sweep}.rs` whole files — 70 mutants: 63 caught, 7 unviable, 0 missed, 0 timeout.
 
 Survivors killed by new tests (first run): zero `Authorized` amount, zero/negative `Refunded` amount, duplicate `Voided`
 (fixture cases), and the "multiple variants require options" message (unit test). No accepted survivors.
