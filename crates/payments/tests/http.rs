@@ -471,6 +471,65 @@ async fn create_intent_charges_amount_due(pool: PgPool) {
     );
 }
 
+/// Defence in depth: an intent already authorized (or succeeded) blocks a second one even while the
+/// order still reads as payable, so a shopper can never be charged twice for one order.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn authorized_intent_blocks_a_second_intent(pool: PgPool) {
+    let t = setup(pool).await; // Stripe at a discard port: any call would fail with 500
+    sqlx::query(
+        "UPDATE payment_intents SET status = 'requires_capture' WHERE stripe_intent_id = $1",
+    )
+    .bind(PI)
+    .execute(&t.pool)
+    .await
+    .expect("status");
+    assert_eq!(t.order_fin().await.0, "pending");
+    let (code, body) = send(&t.app, intent_req(t.order)).await;
+    assert_eq!(code, StatusCode::CONFLICT, "{body}");
+}
+
+/// Stripe re-sends the same state under a new event id (e.g. `amount_capturable_updated` after
+/// `succeeded`): new money only comes from cumulative kinds, so a repeated capture is stale.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn same_state_under_new_event_id_is_stale(pool: PgPool) {
+    let t = setup(pool).await;
+    let (_, body) = t
+        .hook(
+            &event("evt_1", "payment_intent.succeeded", pi(&t, "succeeded")),
+            WHSEC,
+        )
+        .await;
+    assert_eq!(body["result"]["order_event"]["type"], "captured", "{body}");
+    let (_, body) = t
+        .hook(
+            &event("evt_2", "payment_intent.succeeded", pi(&t, "succeeded")),
+            WHSEC,
+        )
+        .await;
+    assert_eq!(body["result"]["applied"], "stale", "{body}");
+    assert_eq!(body["result"]["order_event"], Value::Null, "{body}");
+    assert_eq!(t.order_fin().await, ("paid".into(), 1999, 0));
+    assert_eq!(anomalies(&t).await, Vec::<i64>::new(), "no over-capture");
+    // a ledger-only change (no intent status in the event) is still an update
+    let mut c = object("charge");
+    c["payment_intent"] = json!(PI);
+    c["metadata"] = json!({ "shop_id": t.shop });
+    c["amount_refunded"] = json!(500);
+    let (_, body) = t
+        .hook(&event("evt_3", "charge.refunded", c.clone()), WHSEC)
+        .await;
+    assert_eq!(body["result"]["applied"], "updated", "{body}");
+    let (_, body) = t.hook(&event("evt_4", "charge.refunded", c), WHSEC).await;
+    assert_eq!(body["result"]["applied"], "stale", "{body}");
+    assert_eq!(body["result"]["order_event"], Value::Null, "{body}");
+    assert_eq!(
+        t.order_fin().await,
+        ("partially_refunded".into(), 1999, 500)
+    );
+}
+
 #[sqlx::test(migrator = "MIGRATOR")]
 #[ignore = "needs DATABASE_URL"]
 async fn over_capture_is_rejected_by_order(pool: PgPool) {

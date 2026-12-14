@@ -40,3 +40,35 @@ impl Config {
         self.payments_capture.as_deref() == Some("manual")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+
+    #[test]
+    fn only_manual_means_manual_capture() {
+        let with = |v: Option<&str>| Config {
+            payments_capture: v.map(str::to_owned),
+            ..Config::default()
+        };
+        assert!(with(Some("manual")).manual_capture());
+        for v in [None, Some("automatic"), Some("Manual"), Some("")] {
+            assert!(!with(v).manual_capture(), "{v:?}");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::result_large_err)] // figment::Jail closures return figment::Error
+    fn from_env_reads_only_the_stripe_keys() {
+        figment::Jail::expect_with(|jail| {
+            jail.set_env("STRIPE_SECRET_KEY", "sk_test_env");
+            jail.set_env("PAYMENTS_CAPTURE", "manual");
+            jail.set_env("CRK_STRIPE_PUBLISHABLE_KEY", "ignored: prefixed");
+            let c = Config::from_env().expect("config");
+            assert_eq!(c.stripe_secret_key, "sk_test_env");
+            assert!(c.manual_capture());
+            assert_eq!(c.stripe_publishable_key, "");
+            Ok(())
+        });
+    }
+}

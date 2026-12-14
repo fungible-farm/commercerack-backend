@@ -2009,6 +2009,14 @@ async fn cancel_gives_discount_use_back(pool: PgPool) {
         )
         .await;
     assert_eq!(s, StatusCode::OK, "{c}");
+    assert!(
+        c["events"]
+            .as_array()
+            .expect("events")
+            .iter()
+            .all(|e| e["kind"] != "payment"),
+        "no gift card tender: nothing to credit back, no payment entry: {c}"
+    );
     let (_, d) = t
         .call(
             "GET",
@@ -2028,6 +2036,209 @@ async fn cancel_gives_discount_use_back(pool: PgPool) {
         StatusCode::CREATED,
         "same email may use the code again: {o2}"
     );
+}
+
+/// Cart state that went stale after it was added is re-checked: an archived product blocks checkout,
+/// a disabled gift card covers nothing (and is not redeemed), a discount code can be removed again.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+#[allow(clippy::too_many_lines)] // one storyline per stale item
+async fn stale_cart_items_are_rechecked(pool: PgPool) {
+    let t = T::new(pool).await;
+    let tok = t.admin("shop-a").await;
+    let sf = |m: &'static str, u: String, b: Option<Value>| {
+        let t = &t;
+        async move { t.call(m, &u, Some("a.test"), None, b).await }
+    };
+    let admin = |m: &'static str, u: String, b: Option<Value>| {
+        let tok = tok.clone();
+        let t = &t;
+        async move { t.call(m, &u, None, Some(&tok), b).await }
+    };
+    let p = t.product(&tok).await;
+    let small = p["variants"][0]["id"].as_str().expect("v").to_owned();
+
+    // discount code: removed by code (any case), unknown or already removed → 404
+    let (s, _) = admin(
+        "POST",
+        "/admin/api/v1/discount_codes".into(),
+        Some(json!({"code": "TEN", "kind": "fixed", "value": 1000})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let cart = t.cart("a.test", None, &small, 1).await;
+    let cu = format!("/storefront/api/v1/carts/{cart}");
+    let (s, c) = sf(
+        "POST",
+        format!("{cu}/discount_codes"),
+        Some(json!({"code": "TEN"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{c}");
+    assert_eq!(c["totals"]["total"]["amount_minor"], 1500, "{c}");
+    let (s, _) = sf("DELETE", format!("{cu}/discount_codes/NOPE"), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, c) = sf("DELETE", format!("{cu}/discount_codes/ten"), None).await;
+    assert_eq!(s, StatusCode::OK, "{c}");
+    assert_eq!(c["discount_codes"], json!([]), "{c}");
+    assert_eq!(c["totals"]["total"]["amount_minor"], 2500, "{c}");
+    let (s, _) = sf("DELETE", format!("{cu}/discount_codes/TEN"), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "already removed");
+
+    // gift card disabled after it was applied: covers nothing, checkout goes through without it
+    let (_, g) = admin(
+        "POST",
+        "/admin/api/v1/gift_cards".into(),
+        Some(json!({"initial_minor": 1000})),
+    )
+    .await;
+    let gid = g["id"].as_str().expect("gid").to_owned();
+    let (s, c) = sf(
+        "POST",
+        format!("{cu}/gift_cards"),
+        Some(json!({"code": g["code"]})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{c}");
+    assert_eq!(c["gift_cards"][0]["amount"]["amount_minor"], 1000);
+    let (s, v) = admin(
+        "PATCH",
+        format!("/admin/api/v1/gift_cards/{gid}"),
+        Some(json!({"active": false})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (_, c) = sf("GET", cu.clone(), None).await;
+    assert_eq!(c["gift_cards"][0]["amount"]["amount_minor"], 0, "{c}");
+    assert_eq!(c["totals"]["due"]["amount_minor"], 2500, "{c}");
+    let (s, o) = sf("POST", format!("{cu}/checkout"), None).await;
+    assert_eq!(s, StatusCode::CREATED, "{o}");
+    assert_eq!(o["financial_status"], "pending", "{o}");
+    let (_, gd) = admin("GET", format!("/admin/api/v1/gift_cards/{gid}"), None).await;
+    assert_eq!(gd["balance"]["amount_minor"], 1000, "{gd}");
+
+    // product archived after it was added: checkout refuses the cart
+    let cart = t.cart("a.test", None, &small, 1).await;
+    let (s, v) = admin(
+        "PATCH",
+        format!("/admin/api/v1/products/{}", p["id"].as_str().expect("pid")),
+        Some(json!({"status": "archived"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, e) = sf(
+        "POST",
+        format!("/storefront/api/v1/carts/{cart}/checkout"),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{e}");
+    assert!(
+        e["error"]["message"]
+            .as_str()
+            .expect("m")
+            .contains("unavailable products"),
+        "{e}"
+    );
+}
+
+/// A gift card spent by a concurrent tx after the cart was priced covers only what is left (the rest
+/// stays due); one emptied concurrently fails the checkout with 409 and debits nothing.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn gift_card_spent_during_checkout_covers_less(pool: PgPool) {
+    let t = T::new(pool).await;
+    let tok = t.admin("shop-a").await;
+    let p = t.product(&tok).await;
+    let small = p["variants"][0]["id"].as_str().expect("v").to_owned();
+    // cart of 2500 (free shipping, no tax) with cards of 1000 then 5000; the 1000 card's balance is
+    // set to `left` by another tx that holds its row lock until checkout waits on it
+    let race = |left: i64| {
+        let t = &t;
+        let tok = tok.clone();
+        let small = small.clone();
+        async move {
+            let cart = t.cart("a.test", None, &small, 1).await;
+            let mut cards = Vec::new();
+            for minor in [1000, 5000] {
+                let (s, g) = t
+                    .call(
+                        "POST",
+                        "/admin/api/v1/gift_cards",
+                        None,
+                        Some(&tok),
+                        Some(json!({"initial_minor": minor})),
+                    )
+                    .await;
+                assert_eq!(s, StatusCode::CREATED, "{g}");
+                let (s, c) = t
+                    .call(
+                        "POST",
+                        &format!("/storefront/api/v1/carts/{cart}/gift_cards"),
+                        Some("a.test"),
+                        None,
+                        Some(json!({"code": g["code"]})),
+                    )
+                    .await;
+                assert_eq!(s, StatusCode::OK, "{c}");
+                cards.push(
+                    g["id"]
+                        .as_str()
+                        .expect("id")
+                        .parse::<uuid::Uuid>()
+                        .expect("uuid"),
+                );
+            }
+            let mut other = t.pool.begin().await.expect("tx");
+            sqlx::query("UPDATE gift_cards SET balance_minor = $2 WHERE id = $1")
+                .bind(cards[0])
+                .bind(left)
+                .execute(&mut *other)
+                .await
+                .expect("spend");
+            let uri = format!("/storefront/api/v1/carts/{cart}/checkout");
+            let release = async {
+                // bounded: a checkout that never waits (a broken build) must fail, not hang the suite
+                for _ in 0..1500 {
+                    let waiting: i64 = sqlx::query_scalar(
+                        "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database()",
+                    )
+                    .fetch_one(&t.pool)
+                    .await
+                    .expect("activity");
+                    if waiting > 0 {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                other.commit().await.expect("commit");
+            };
+            let ((s, o), ()) =
+                tokio::join!(t.call("POST", &uri, Some("a.test"), None, None), release);
+            let balances: Vec<i64> = sqlx::query_scalar(
+                "SELECT balance_minor FROM gift_cards WHERE id = ANY($1) ORDER BY initial_minor",
+            )
+            .bind(&cards)
+            .fetch_all(&t.pool)
+            .await
+            .expect("balances");
+            (s, o, balances)
+        }
+    };
+    let (s, o, balances) = race(400).await;
+    assert_eq!(s, StatusCode::CREATED, "{o}");
+    assert_eq!(
+        (
+            o["paid"]["amount_minor"].as_i64(),
+            o["financial_status"].as_str()
+        ),
+        (Some(1900), Some("partially_paid")),
+        "priced 1000 + 1500, the first card only had 400 left: {o}"
+    );
+    assert_eq!(balances, [0, 3500]);
+    let (s, o, balances) = race(0).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{o}");
+    assert_eq!(balances, [0, 5000], "nothing debited");
 }
 
 /// Review: unpaid orders reserved stock forever (anonymous checkout could sell out the catalog). The

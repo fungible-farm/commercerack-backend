@@ -220,7 +220,8 @@ async fn assign_number(tx: &mut Tx, shop_id: Uuid, id: Uuid) -> Result<(), Error
 
 /// Debit the cart's gift cards (row-locked, so concurrent orders never overspend a card). Returns the
 /// sum taken and the tender reference (`gift_card:<last4>,…`), recorded as one capture by the caller.
-/// A card spent concurrently covers less; the rest stays `amount_due` for the card/wallet payment.
+/// A card spent concurrently covers less; the rest stays `amount_due` for the card/wallet payment. A card
+/// emptied (or disabled) concurrently fails `redeem` with 409: the shopper retries on a re-priced cart.
 async fn debit_gift_cards(
     tx: &mut Tx,
     shop_id: Uuid,
@@ -230,11 +231,10 @@ async fn debit_gift_cards(
     let mut taken = 0i64;
     let mut refs = Vec::new();
     for g in cards.iter().filter(|g| g.amount.amount_minor > 0) {
+        // > 0: `redeem` takes min(want, balance) from a usable card, whose balance is positive
         let t = giftcard::repo::redeem(tx, shop_id, g.id, order_id, g.amount.amount_minor).await?;
-        if t > 0 {
-            taken = taken.saturating_add(t);
-            refs.push(format!("gift_card:{}", g.last4));
-        }
+        taken = taken.saturating_add(t);
+        refs.push(format!("gift_card:{}", g.last4));
     }
     Ok((taken, refs.join(",")))
 }
