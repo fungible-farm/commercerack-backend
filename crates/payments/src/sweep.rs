@@ -46,6 +46,13 @@ struct Owed {
     requested: i64,
 }
 
+impl Owed {
+    /// What is still to refund: due (net of lost disputes) minus what was already requested.
+    fn outstanding(&self) -> i64 {
+        self.due - self.requested
+    }
+}
+
 impl Sweeper {
     /// # Errors
     /// Invalid Stripe client configuration.
@@ -124,7 +131,7 @@ impl Sweeper {
     }
 
     async fn refund(&self, shop: Uuid, o: &Owed) -> Result<bool, Error> {
-        let amount = o.due - o.requested;
+        let amount = o.outstanding();
         let key = IdempotencyKey::new(format!("crk-refund-{}-{}", o.stripe_intent_id, o.due))
             .map_err(|e| Error::Internal(e.to_string()))?;
         let meta = HashMap::from([
@@ -171,5 +178,23 @@ impl Sweeper {
             "auto-refunded money the order did not take"
         );
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Owed;
+    use uuid::Uuid;
+
+    #[test]
+    fn outstanding_is_due_minus_requested() {
+        let o = Owed {
+            id: Uuid::nil(),
+            order_id: Uuid::nil(),
+            stripe_intent_id: "pi_x".into(),
+            due: 1000,
+            requested: 300,
+        };
+        assert_eq!(o.outstanding(), 700);
     }
 }
