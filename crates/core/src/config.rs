@@ -12,6 +12,12 @@ pub struct Config {
     pub session_ttl_hours: i64,
     /// Comma-separated CORS origins for the storefront; empty → none.
     pub cors_origins: String,
+    /// Mail transport for `commercerack worker`: `smtp://host:port`, `smtps://…`, `file:///dir`, `stub:`.
+    pub smtp_url: String,
+    /// Envelope sender; the display name is the shop name.
+    pub mail_from: String,
+    /// Worker idle poll interval (outbox relay + job fetch), milliseconds.
+    pub worker_poll_ms: u64,
 }
 
 impl Default for Config {
@@ -21,6 +27,9 @@ impl Default for Config {
             bind: SocketAddr::from(([0, 0, 0, 0], 8080)),
             session_ttl_hours: 24 * 30,
             cors_origins: String::new(),
+            smtp_url: "smtp://localhost:1025".into(),
+            mail_from: "orders@localhost".into(),
+            worker_poll_ms: 1000,
         }
     }
 }

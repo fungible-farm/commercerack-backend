@@ -1,4 +1,5 @@
-# `just up` → Postgres 17 + API on :8080. `just demo-shop` bootstraps a shop on domain localhost.
+# `just up` → Postgres 17 + API on :8080 + worker + Mailpit (SMTP :1025, UI http://localhost:8025).
+# `just demo-shop` bootstraps a shop on domain localhost.
 services:
   db:
     image: postgres:17
@@ -19,5 +20,19 @@ services:
     ports: ["127.0.0.1:8080:8080"]
     depends_on:
       db: {condition: service_healthy}
+  # outbox relay + email jobs (apalis on Postgres); mail lands in Mailpit
+  worker:
+    build: .
+    command: ["worker"]
+    environment:
+      CRK_DATABASE_URL: postgres://postgres:${PGPASSWORD:-commercerack}@db:5432/commercerack
+      CRK_SMTP_URL: smtp://mailpit:1025
+      CRK_MAIL_FROM: ${CRK_MAIL_FROM:-orders@localhost}
+    depends_on:
+      db: {condition: service_healthy}
+      mailpit: {condition: service_started}
+  mailpit:
+    image: axllent/mailpit:latest
+    ports: ["127.0.0.1:8025:8025", "127.0.0.1:1025:1025"]
 volumes:
   pgdata:

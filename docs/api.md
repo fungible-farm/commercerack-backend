@@ -18,8 +18,11 @@ Headless Shopify-alternative backend. No Perl/legacy compatibility; the Perl tre
 | cart | carts + lines priced server-side; selected shipping rate + tax in `totals` |
 | order | checkout → order snapshot, financial state machine, cancel, fulfill |
 | payments | Stripe PaymentIntents (card, Apple Pay, Google Pay), signed webhooks → `order::record_payment` (`docs/payments.md`) |
+| events | transactional outbox (`outbox_events`): `publish` in the state-change tx, relay `drain` (SKIP LOCKED) |
+| notify | minijinja email templates per topic + lettre transports (SMTP / file / stub) |
+| jobs | outbox relay → apalis-postgres queue `crk.notify` → email worker |
 | api | axum routers + utoipa OpenAPI |
-| server | `commercerack serve | migrate | bootstrap | openapi` |
+| server | `commercerack serve | worker | migrate | bootstrap | openapi` |
 
 ## Tenancy
 
@@ -82,6 +85,21 @@ Financial states: `pending → authorized → partially_paid → paid → partia
 (`crates/order/src/state.rs`, cases in `tests/fixtures/financial_transitions.json`). A capture that would make
 `paid > total` is rejected. Verification layers (proptest, mutants): `docs/verification.md`.
 
+### Events + email
+
+Order checkout / payment-to-`paid` / fulfill / cancel each append one row to `outbox_events`
+(`order.created|paid|fulfilled|cancelled`, payload = the Order JSON) **in the same tx**, so an event exists
+iff the change committed. `commercerack worker` relays them (role `crk_relay`, the only cross-tenant policy,
+`FOR UPDATE SKIP LOCKED`) into apalis' Postgres queue in the same tx (idempotency key = event id), and the
+apalis worker renders + sends: created → order confirmation, paid → payment received, fulfilled → shipped
+(with tracking). Delivery is at-least-once; `Message-ID: <event id@commercerack>`.
+Config: `CRK_SMTP_URL` (`smtp://localhost:1025`, `smtps://…`, `file:///dir`, `stub:`), `CRK_MAIL_FROM`,
+`CRK_WORKER_POLL_MS`. The login role must be a member of `crk_app` and `crk_relay` (superuser in dev).
+apalis keeps its own schema `apalis` (created by the worker; separate from `crates/db/migrations`).
+
+Demo: `just up` (API + worker + Mailpit) → `CRK_OWNER_PASSWORD=… just demo-shop` → place an order →
+open http://localhost:8025. Without Docker: `just mailpit` (or `CRK_SMTP_URL=file:///tmp/mail`), `just serve`, `just worker`.
+
 ## Run
 
 ```sh
@@ -94,5 +112,5 @@ just openapi                            # openapi.json for frontend client gener
 
 ## Not yet (see plan §3/§7)
 
-Discounts/gift cards, carrier-calculated rates + handling fees, tax-inclusive pricing/exemptions, partial fulfillments + refunds tables, media, search ranking/facets, outbox/webhooks,
-email, staff user management endpoints, multi-location allocation (checkout commits at the default location).
+Discounts/gift cards, carrier-calculated rates + handling fees, tax-inclusive pricing/exemptions, partial fulfillments + refunds tables, media, search ranking/facets, outgoing webhooks (outbox is in place),
+cancellation email, mail retry backoff, staff user management endpoints, multi-location allocation (checkout commits at the default location).
