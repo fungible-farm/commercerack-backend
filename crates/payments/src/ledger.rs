@@ -8,7 +8,7 @@ use serde::Serialize;
 use sqlx::PgPool;
 use utoipa::ToSchema;
 
-use crate::status::{IntentStatus, Transition, Txn, order_event};
+use crate::status::{IntentStatus, Transition, Txn, TxnKind, order_event};
 
 #[derive(Debug, Clone)]
 pub struct NewIntent {
@@ -135,6 +135,14 @@ pub async fn apply_event(
                 prev.filter(|(s, _)| *s == x.status).map_or(0, |(_, a)| a),
             ),
         };
+        let ev = match ev {
+            Some(PaymentEvent::Refunded { amount_minor }) if x.kind == TxnKind::Refund => {
+                settle_auto_refund(&mut tx, shop_id, intent_id, order_id, amount_minor, t)
+                    .await?
+                    .map(|rest| PaymentEvent::Refunded { amount_minor: rest })
+            }
+            ev => ev,
+        };
         if let Some(ev) = ev {
             let out = commercerack_order::record_payment(
                 &mut tx,
@@ -160,6 +168,49 @@ pub async fn apply_event(
         Applied::Stale
     };
     Ok(res)
+}
+
+/// A refund of `amount_minor` (increment) reported for an intent: the part still covered by the
+/// intent's `refund_due_minor` is our own auto-refund of money the order never took (review round 2
+/// F1). It is counted in `auto_refunded_minor` and noted on the timeline; only the rest (if any) is the
+/// order's. Returns that rest, `None` when nothing is left for the order.
+async fn settle_auto_refund(
+    tx: &mut Tx,
+    shop_id: Id,
+    intent_id: Id,
+    order_id: Id,
+    amount_minor: i64,
+    t: &Transition,
+) -> Result<Option<i64>, Error> {
+    // the intent row is locked (FOR UPDATE) by `apply_event`
+    let open: i64 = sqlx::query_scalar(
+        "SELECT refund_due_minor - auto_refunded_minor FROM payment_intents WHERE id = $1",
+    )
+    .bind(intent_id)
+    .fetch_one(&mut **tx)
+    .await
+    .db()?;
+    let ours = amount_minor.min(open);
+    if ours > 0 {
+        sqlx::query(
+            "UPDATE payment_intents SET auto_refunded_minor = auto_refunded_minor + $2 WHERE id = $1",
+        )
+        .bind(intent_id)
+        .bind(ours)
+        .execute(&mut **tx)
+        .await
+        .db()?;
+        commercerack_order::annotate(
+            tx,
+            shop_id,
+            order_id,
+            "auto_refund_settled",
+            serde_json::json!({ "reference": t.stripe_intent_id, "amount_minor": ours }),
+        )
+        .await?;
+    }
+    let rest = amount_minor - ours;
+    Ok((rest > 0).then_some(rest))
 }
 
 /// Upsert on `(stripe_object_id, kind)`; returns the previous `(status, amount)` if the row existed.
