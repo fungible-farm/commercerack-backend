@@ -2323,7 +2323,7 @@ async fn login_and_code_guessing_is_rate_limited(pool: PgPool) {
             rate_login_account_per_min: 3,
             rate_login_ip_per_min: 5,
             rate_codes_per_min: 3,
-            trust_forwarded_for: true,
+            trusted_proxy_hops: 1,
             ..mem_cfg()
         },
     )
