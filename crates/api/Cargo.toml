@@ -36,6 +36,7 @@ uuid.workspace = true
 validator.workspace = true
 chrono.workspace = true
 governor.workspace = true
+hashlink.workspace = true
 
 [dev-dependencies]
 commercerack-jobs.workspace = true

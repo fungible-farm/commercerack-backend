@@ -628,6 +628,7 @@ dependencies = [
  "commercerack-shipping",
  "commercerack-tax",
  "governor",
+ "hashlink",
  "http-body-util",
  "image",
  "serde",
