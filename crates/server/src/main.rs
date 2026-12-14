@@ -4,6 +4,7 @@
 //! commercerack migrate
 //! commercerack bootstrap --handle demo --name "Demo" --domain localhost --owner-email me@x.test   # CRK_OWNER_PASSWORD
 //! commercerack serve
+//! commercerack worker    # outbox relay + email jobs (CRK_SMTP_URL, CRK_MAIL_FROM)
 //! commercerack openapi > openapi.json
 //! ```
 
@@ -28,6 +29,8 @@ struct Cli {
 enum Cmd {
     /// Apply database migrations, then serve HTTP.
     Serve,
+    /// Apply database migrations, then run the background worker (outbox relay + emails).
+    Worker,
     /// Apply database migrations and exit.
     Migrate,
     /// Create a shop with owner account, primary domain and default location.
@@ -93,6 +96,19 @@ async fn main() -> anyhow::Result<()> {
             println!("{id}");
             Ok(())
         }
+        Cmd::Worker => {
+            let mailer = commercerack_notify::Mailer::from_url(&cfg.smtp_url, &cfg.mail_from)
+                .context("mail config (CRK_SMTP_URL, CRK_MAIL_FROM)")?;
+            tracing::info!(poll_ms = cfg.worker_poll_ms, "worker started");
+            commercerack_jobs::run(
+                pool,
+                mailer,
+                std::time::Duration::from_millis(cfg.worker_poll_ms),
+                shutdown(),
+            )
+            .await?;
+            Ok(())
+        }
         Cmd::Serve => {
             let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
             tracing::info!(addr = %cfg.bind, "listening");
@@ -102,9 +118,7 @@ async fn main() -> anyhow::Result<()> {
                 cfg: Arc::new(cfg),
             };
             axum::serve(listener, app_with(state, payments))
-                .with_graceful_shutdown(async {
-                    let _ = tokio::signal::ctrl_c().await;
-                })
+                .with_graceful_shutdown(shutdown())
                 .await?;
             Ok(())
         }
@@ -125,4 +139,21 @@ fn payments(pool: &sqlx::PgPool) -> anyhow::Result<Option<commercerack_payments:
         pool.clone(),
         cfg,
     )?))
+}
+
+/// Ctrl-C or SIGTERM (`docker stop`).
+async fn shutdown() {
+    let term = async {
+        #[cfg(unix)]
+        if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            s.recv().await;
+            return;
+        }
+        std::future::pending::<()>().await;
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        () = term => {}
+    }
 }

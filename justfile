@@ -42,11 +42,19 @@ migrate:
 serve:
     cargo run -p commercerack-server -- serve
 
+# outbox relay + email worker (CRK_SMTP_URL, default smtp://localhost:1025 = `just mailpit`)
+worker:
+    cargo run -p commercerack-server -- worker
+
+# local Mailpit: SMTP :1025, inbox UI http://localhost:8025 (or `just up`, which includes it)
+mailpit:
+    docker run -d --rm --name crk-mailpit -p 127.0.0.1:1025:1025 -p 127.0.0.1:8025:8025 axllent/mailpit:latest
+
 # write the OpenAPI spec (frontend client generation input)
 openapi out="openapi.json":
     cargo run -q -p commercerack-server -- openapi > {{out}}
 
-# compose: Postgres + API
+# compose: Postgres + API + worker + Mailpit
 up:
     docker compose up -d --build
 

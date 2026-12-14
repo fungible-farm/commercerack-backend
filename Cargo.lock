@@ -857,6 +857,8 @@ dependencies = [
  "commercerack-auth",
  "commercerack-core",
  "commercerack-db",
+ "commercerack-jobs",
+ "commercerack-notify",
  "commercerack-payments",
  "http-body-util",
  "serde_json",
