@@ -1,0 +1,7 @@
+{% for l in order.lines %}{{ l.quantity }} x {{ l.title }}{% if l.variant_title %} ({{ l.variant_title }}){% endif %}  {{ l.total|money }}
+{% endfor %}
+Subtotal  {{ order.subtotal|money }}
+{% if order.discount.amount_minor %}Discount  -{{ order.discount|money }}
+{% endif %}Shipping  {{ order.shipping|money }}
+Tax       {{ order.tax|money }}
+Total     {{ order.total|money }}

@@ -1,0 +1,26 @@
+{
+  "zones": [
+    {"id": "00000000-0000-0000-0000-0000000000a1", "name": "UK", "countries": ["GB"], "provinces": []},
+    {"id": "00000000-0000-0000-0000-0000000000a2", "name": "North America", "countries": ["US", "CA"], "provinces": []},
+    {"id": "00000000-0000-0000-0000-0000000000a3", "name": "Hawaii + Alaska", "countries": ["US"], "provinces": ["HI", "AK"]}
+  ],
+  "rates": [
+    {"id": "00000000-0000-0000-0000-0000000000b1", "zone_id": "00000000-0000-0000-0000-0000000000a1", "name": "Royal Mail", "kind": "flat", "min_value": 0, "max_value": null, "price_minor": 500, "free_over_minor": 10000},
+    {"id": "00000000-0000-0000-0000-0000000000b2", "zone_id": "00000000-0000-0000-0000-0000000000a1", "name": "Courier", "kind": "flat", "min_value": 0, "max_value": null, "price_minor": 1200, "free_over_minor": null},
+    {"id": "00000000-0000-0000-0000-0000000000b3", "zone_id": "00000000-0000-0000-0000-0000000000a2", "name": "Light", "kind": "weight", "min_value": 0, "max_value": 1000, "price_minor": 700, "free_over_minor": null},
+    {"id": "00000000-0000-0000-0000-0000000000b4", "zone_id": "00000000-0000-0000-0000-0000000000a2", "name": "Heavy", "kind": "weight", "min_value": 1000, "max_value": null, "price_minor": 1500, "free_over_minor": null},
+    {"id": "00000000-0000-0000-0000-0000000000b5", "zone_id": "00000000-0000-0000-0000-0000000000a2", "name": "Small order", "kind": "price", "min_value": 0, "max_value": 5000, "price_minor": 900, "free_over_minor": null},
+    {"id": "00000000-0000-0000-0000-0000000000b6", "zone_id": "00000000-0000-0000-0000-0000000000a3", "name": "Island", "kind": "flat", "min_value": 0, "max_value": null, "price_minor": 2500, "free_over_minor": null}
+  ],
+  "cases": [
+    {"name": "no zone for country -> empty", "subtotal_minor": 3000, "weight_g": 100, "country": "FR", "province": "", "want": []},
+    {"name": "flat rates sorted by price", "subtotal_minor": 3000, "weight_g": 100, "country": "GB", "province": "", "want": [["Royal Mail", 500], ["Courier", 1200]]},
+    {"name": "country compare is case-insensitive", "subtotal_minor": 3000, "weight_g": 100, "country": "gb", "province": "", "want": [["Royal Mail", 500], ["Courier", 1200]]},
+    {"name": "free threshold reached exactly (inclusive)", "subtotal_minor": 10000, "weight_g": 100, "country": "GB", "province": "", "want": [["Royal Mail", 0], ["Courier", 1200]]},
+    {"name": "just under free threshold", "subtotal_minor": 9999, "weight_g": 100, "country": "GB", "province": "", "want": [["Royal Mail", 500], ["Courier", 1200]]},
+    {"name": "weight lower tier, price tier", "subtotal_minor": 4999, "weight_g": 999, "country": "US", "province": "NY", "want": [["Light", 700], ["Small order", 900]]},
+    {"name": "weight max is exclusive, min inclusive", "subtotal_minor": 4999, "weight_g": 1000, "country": "US", "province": "NY", "want": [["Small order", 900], ["Heavy", 1500]]},
+    {"name": "price max is exclusive", "subtotal_minor": 5000, "weight_g": 0, "country": "CA", "province": "ON", "want": [["Light", 700]]},
+    {"name": "province zone overrides country zone", "subtotal_minor": 3000, "weight_g": 100, "country": "US", "province": "hi", "want": [["Island", 2500]]}
+  ]
+}

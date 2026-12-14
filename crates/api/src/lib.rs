@@ -8,8 +8,12 @@
 //! `GET /openapi.json` serves the generated spec; `GET /docs` serves Scalar.
 
 pub mod admin;
+pub mod admin_media;
+pub mod admin_promo;
+pub mod admin_shipping;
 pub mod bootstrap;
 pub mod extract;
+pub mod limit;
 pub mod storefront;
 
 use std::sync::Arc;
@@ -27,6 +31,24 @@ use utoipa_scalar::{Scalar, Servable};
 pub struct AppState {
     pub pool: PgPool,
     pub cfg: Arc<Config>,
+    pub media: commercerack_media::Store,
+    pub limits: Arc<limit::Limits>,
+}
+
+impl AppState {
+    /// Builds the media store from `cfg.media_store`.
+    ///
+    /// # Errors
+    /// Bad media store URL or unusable directory.
+    pub fn new(pool: PgPool, cfg: Config) -> Result<Self, commercerack_media::store::StoreError> {
+        let media = commercerack_media::Store::from_url(&cfg.media_store)?;
+        Ok(Self {
+            pool,
+            limits: Arc::new(limit::Limits::new(&cfg)),
+            cfg: Arc::new(cfg),
+            media,
+        })
+    }
 }
 
 impl FromRef<AppState> for PgPool {
@@ -59,11 +81,27 @@ impl utoipa::Modify for BearerAuth {
 
 /// Router + OpenAPI document (before state is applied).
 pub fn api() -> (Router<AppState>, utoipa::openapi::OpenApi) {
-    OpenApiRouter::with_openapi(ApiDoc::openapi())
-        .nest("/admin/api/v1", admin::routes())
+    let (router, spec) = OpenApiRouter::with_openapi(ApiDoc::openapi())
+        .nest(
+            "/admin/api/v1",
+            admin::routes()
+                .merge(admin_shipping::routes())
+                .merge(admin_media::routes())
+                .merge(admin_promo::routes()),
+        )
         .nest("/storefront/api/v1", storefront::routes())
-        .split_for_parts()
+        .split_for_parts();
+    // payments routes carry their own state; the spec is static so `openapi` needs no Stripe keys
+    (
+        router,
+        spec.nest(
+            PAYMENTS_PREFIX,
+            commercerack_payments::PaymentsApi::openapi(),
+        ),
+    )
 }
+
+const PAYMENTS_PREFIX: &str = "/storefront/api/v1/payments";
 
 #[must_use]
 pub fn openapi() -> utoipa::openapi::OpenApi {
@@ -71,7 +109,21 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
 }
 
 pub fn app(state: AppState) -> Router {
-    let (router, spec) = api();
+    app_with(state, None)
+}
+
+/// `app` plus Stripe payments (`PAYMENTS_PREFIX` + `/webhooks/stripe`) when `payments` is set.
+pub fn app_with(state: AppState, payments: Option<commercerack_payments::PaymentsState>) -> Router {
+    let (mut router, spec) = api();
+    if let Some(p) = payments {
+        let (pay, _) = commercerack_payments::storefront_routes(p.clone()).split_for_parts();
+        router = router
+            .nest(PAYMENTS_PREFIX, pay)
+            .merge(commercerack_payments::webhook_routes(p));
+    }
+    if state.media.local {
+        router = router.route("/media/{*key}", get(admin_media::serve));
+    }
     let cors = cors(&state.cfg.cors_origins);
     let spec_json = spec.clone();
     router

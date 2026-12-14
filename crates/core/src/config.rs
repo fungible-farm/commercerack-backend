@@ -12,6 +12,35 @@ pub struct Config {
     pub session_ttl_hours: i64,
     /// Comma-separated CORS origins for the storefront; empty → none.
     pub cors_origins: String,
+    /// Mail transport for `commercerack worker`: `smtp://host:port`, `smtps://…`, `file:///dir`, `stub:`.
+    pub smtp_url: String,
+    /// Envelope sender; the display name is the shop name.
+    pub mail_from: String,
+    /// Worker idle poll interval (outbox relay + job fetch), milliseconds.
+    pub worker_poll_ms: u64,
+    /// Product media storage: `file://<dir>` (served at `/media/*`), `s3://bucket[/prefix]` (AWS_* env), `memory:`.
+    pub media_store: String,
+    /// Public URL prefix for stored media keys (CDN / bucket URL for S3).
+    pub media_public_url: String,
+    /// Upload size limit in bytes.
+    pub media_max_bytes: usize,
+    /// Thumbnail bounding box, pixels.
+    pub media_thumb_px: u32,
+    /// `commercerack worker` cancels open orders still unpaid after this long, releasing their stock,
+    /// discount use and gift card debits (`1800`, `45s`, `30m`, `2h`; `0` disables).
+    pub order_pending_ttl: String,
+    /// Login attempts (staff + customer, incl. registration) per client IP per minute; 0 = unlimited.
+    pub rate_login_ip_per_min: u32,
+    /// Login attempts per account (shop + email) from one client IP (IPv6: /64) per minute; 0 = unlimited.
+    pub rate_login_account_per_min: u32,
+    /// Login attempts per account from all clients together per minute (distributed guessing); clients
+    /// that logged in to the account successfully before are exempt. 0 = unlimited.
+    pub rate_login_account_global_per_min: u32,
+    /// Discount / gift card code attempts per client IP per minute; 0 = unlimited.
+    pub rate_codes_per_min: u32,
+    /// Reverse proxies in front of the API that append to `X-Forwarded-For`. The rate-limit client IP
+    /// is the N-th entry from the right (what the outermost trusted proxy saw); `0` = the TCP peer.
+    pub trusted_proxy_hops: usize,
 }
 
 impl Default for Config {
@@ -21,6 +50,19 @@ impl Default for Config {
             bind: SocketAddr::from(([0, 0, 0, 0], 8080)),
             session_ttl_hours: 24 * 30,
             cors_origins: String::new(),
+            smtp_url: "smtp://localhost:1025".into(),
+            mail_from: "orders@localhost".into(),
+            worker_poll_ms: 1000,
+            media_store: "file://./var/media".into(),
+            media_public_url: "/media".into(),
+            media_max_bytes: 10 * 1024 * 1024,
+            media_thumb_px: 400,
+            order_pending_ttl: "30m".into(),
+            rate_login_ip_per_min: 30,
+            rate_login_account_per_min: 10,
+            rate_login_account_global_per_min: 100,
+            rate_codes_per_min: 20,
+            trusted_proxy_hops: 0,
         }
     }
 }
@@ -28,6 +70,14 @@ impl Default for Config {
 impl Config {
     pub fn load() -> Result<Self, Box<figment::Error>> {
         use figment::providers::{Env, Serialized};
+        if std::env::var_os("CRK_TRUST_FORWARDED_FOR").is_some() {
+            // removed (review round 2 F2): leftmost X-Forwarded-For is client-controlled
+            return Err(Box::new(figment::Error::from(
+                "CRK_TRUST_FORWARDED_FOR was removed: set CRK_TRUSTED_PROXY_HOPS (number of proxies \
+                 in front of the API that append to X-Forwarded-For, e.g. 1 behind one nginx)"
+                    .to_owned(),
+            )));
+        }
         figment::Figment::from(Serialized::defaults(Self::default()))
             .merge(Env::prefixed("CRK_"))
             .extract()

@@ -3,16 +3,16 @@
 //! ```text
 //! commercerack migrate
 //! commercerack bootstrap --handle demo --name "Demo" --domain localhost --owner-email me@x.test   # CRK_OWNER_PASSWORD
+//! commercerack bootstrap … --if-missing   # idempotent: existing handle → its id, no changes
 //! commercerack serve
+//! commercerack worker    # outbox relay + email jobs (CRK_SMTP_URL, CRK_MAIL_FROM) + unpaid-order expiry (CRK_ORDER_PENDING_TTL)
 //! commercerack openapi > openapi.json
 //! ```
 
-use std::sync::Arc;
-
 use anyhow::Context;
 use clap::{Parser, Subcommand};
-use commercerack_api::bootstrap::{NewShop, create_shop};
-use commercerack_api::{AppState, app};
+use commercerack_api::bootstrap::{NewShop, create_shop, ensure_shop};
+use commercerack_api::{AppState, app_with};
 use commercerack_core::config::Config;
 use commercerack_core::money::parse_currency;
 use tracing_subscriber::EnvFilter;
@@ -28,6 +28,8 @@ struct Cli {
 enum Cmd {
     /// Apply database migrations, then serve HTTP.
     Serve,
+    /// Apply database migrations, then run the background worker (outbox relay + emails).
+    Worker,
     /// Apply database migrations and exit.
     Migrate,
     /// Create a shop with owner account, primary domain and default location.
@@ -44,6 +46,9 @@ enum Cmd {
         owner_password: String,
         #[arg(long, default_value = "USD")]
         currency: String,
+        /// Succeed without changes when a shop with this handle exists (prints its id).
+        #[arg(long)]
+        if_missing: bool,
     },
     /// Print the OpenAPI document (no database needed).
     Openapi,
@@ -77,35 +82,107 @@ async fn main() -> anyhow::Result<()> {
             owner_email,
             owner_password,
             currency,
+            if_missing,
         } => {
-            let id = create_shop(
-                &pool,
-                &NewShop {
-                    handle: &handle,
-                    name: &name,
-                    currency: parse_currency(&currency)?,
-                    domain: &domain,
-                    owner_email: &owner_email,
-                    owner_password: &owner_password,
+            let shop = NewShop {
+                handle: &handle,
+                name: &name,
+                currency: parse_currency(&currency)?,
+                domain: &domain,
+                owner_email: &owner_email,
+                owner_password: &owner_password,
+            };
+            let id = if if_missing {
+                let (id, created) = ensure_shop(&pool, &shop).await?;
+                if !created {
+                    tracing::info!(%id, handle, "shop exists; bootstrap skipped");
+                }
+                id
+            } else {
+                create_shop(&pool, &shop).await?
+            };
+            println!("{id}");
+            Ok(())
+        }
+        Cmd::Worker => {
+            let mailer = commercerack_notify::Mailer::from_url(&cfg.smtp_url, &cfg.mail_from)
+                .context("mail config (CRK_SMTP_URL, CRK_MAIL_FROM)")?;
+            let ttl = commercerack_core::duration::parse_duration(&cfg.order_pending_ttl)
+                .map_err(anyhow::Error::msg)
+                .context("CRK_ORDER_PENDING_TTL")?;
+            tracing::info!(
+                poll_ms = cfg.worker_poll_ms,
+                order_pending_ttl_s = ttl.as_secs(),
+                "worker started"
+            );
+            commercerack_jobs::run(
+                pool,
+                mailer,
+                std::time::Duration::from_millis(cfg.worker_poll_ms),
+                commercerack_jobs::Sweeps {
+                    pending_ttl: Some(ttl),
+                    stripe: payments_config()?,
                 },
+                shutdown(),
             )
             .await?;
-            println!("{id}");
             Ok(())
         }
         Cmd::Serve => {
             let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
             tracing::info!(addr = %cfg.bind, "listening");
-            let state = AppState {
-                pool,
-                cfg: Arc::new(cfg),
-            };
-            axum::serve(listener, app(state))
-                .with_graceful_shutdown(async {
-                    let _ = tokio::signal::ctrl_c().await;
-                })
-                .await?;
+            let payments = payments(&pool)?;
+            let state = AppState::new(pool, cfg).context("media store (CRK_MEDIA_STORE)")?;
+            // ConnectInfo: client IP for rate limits (or X-Forwarded-For with CRK_TRUSTED_PROXY_HOPS)
+            axum::serve(
+                listener,
+                app_with(state, payments)
+                    .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(shutdown())
+            .await?;
             Ok(())
         }
+    }
+}
+
+/// Stripe settings when `STRIPE_SECRET_KEY` is set (payments are optional).
+fn payments_config() -> anyhow::Result<Option<commercerack_payments::Config>> {
+    let cfg = commercerack_payments::Config::from_env().context("payments config")?;
+    if cfg.stripe_secret_key.is_empty() {
+        tracing::warn!("STRIPE_SECRET_KEY unset: Stripe payments disabled");
+        return Ok(None);
+    }
+    Ok(Some(cfg))
+}
+
+/// Stripe payments are optional: without `STRIPE_SECRET_KEY` the server runs without them.
+fn payments(pool: &sqlx::PgPool) -> anyhow::Result<Option<commercerack_payments::PaymentsState>> {
+    let Some(cfg) = payments_config()? else {
+        return Ok(None);
+    };
+    if cfg.stripe_webhook_secret.is_empty() {
+        anyhow::bail!("STRIPE_WEBHOOK_SECRET is required when STRIPE_SECRET_KEY is set");
+    }
+    Ok(Some(commercerack_payments::PaymentsState::new(
+        pool.clone(),
+        cfg,
+    )?))
+}
+
+/// Ctrl-C or SIGTERM (`docker stop`).
+async fn shutdown() {
+    let term = async {
+        #[cfg(unix)]
+        if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            s.recv().await;
+            return;
+        }
+        std::future::pending::<()>().await;
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        () = term => {}
     }
 }

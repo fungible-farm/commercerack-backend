@@ -1,0 +1,1 @@
+{{ shop.name }}: payment received for order #{{ order.number }}

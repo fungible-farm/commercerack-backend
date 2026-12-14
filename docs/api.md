@@ -1,6 +1,6 @@
 # CommerceRack API (Rust, greenfield)
 
-Headless Shopify-alternative backend. No Perl/legacy compatibility; the Perl tree is reference only
+Headless Shopify-alternative backend. No Perl/legacy compatibility; the Perl tree was removed (history: `89969e0`, reference only)
 (plan: `port-map/00-rust-port-plan.md`).
 
 ## Crates (`crates/<dir>` → package `commercerack-<dir>`)
@@ -12,17 +12,28 @@ Headless Shopify-alternative backend. No Perl/legacy compatibility; the Perl tre
 | auth | argon2id passwords, opaque bearer tokens (sha256 at rest), staff RBAC, API keys, `Shop`/`Staff`/`Customer` extractors |
 | catalog | products, options, variants, collections |
 | inventory | locations, items, levels (available/committed/incoming), append-only ledger |
-| customer | customers (guest or registered), addresses |
-| cart | carts + lines priced server-side |
+| customer | customers (guest or registered, separate rows), addresses |
+| shipping | zones (countries, optional provinces) + rates (flat / weight / price tiers, free-over threshold); pure `quote()` |
+| tax | destination tax rates (country + province stack), half-even rounding; pure `compute()` |
+| discount | discount codes: pure `amount` (percentage bps / fixed, min subtotal, window, usage limit) + repo with atomic `redeem` |
+| giftcard | gift cards: hashed codes, ledger + cached balance, row-locked `redeem`, `refund_order` |
+| cart | carts + lines priced server-side; discount → shipping → tax in `totals`, gift card tender in `totals.due` |
 | order | checkout → order snapshot, financial state machine, cancel, fulfill |
+| payments | Stripe PaymentIntents (card, Apple Pay, Google Pay), signed webhooks → `order::record_payment` (`docs/payments.md`) |
+| media | upload checks (magic bytes vs declared type, size), bounded thumbnails (`image`), object_store (fs / S3 / memory) |
+| events | transactional outbox (`outbox_events`): `publish` in the state-change tx, relay `drain` (SKIP LOCKED) |
+| notify | minijinja email templates per topic + lettre transports (SMTP / file / stub) |
+| jobs | outbox relay → apalis-postgres queue `crk.notify` → email worker; unpaid-order expiry + Stripe reconciliation sweeps |
 | api | axum routers + utoipa OpenAPI |
-| server | `commercerack serve | migrate | bootstrap | openapi` |
+| server | `commercerack serve | worker | migrate | bootstrap [--if-missing] | openapi` |
 
 ## Tenancy
 
 One database; every tenant table has `shop_id` and **forced RLS** (`crk_enable_tenant_rls`).
 Requests run in `tenant_tx`: `SET LOCAL ROLE crk_app` + `app.shop_id`, so RLS applies even to the table owner.
 Unset tenant → zero rows (fail closed). `tests/rls.rs` asserts every `shop_id` table has forced RLS.
+Production should log in as a non-superuser member of `crk_app` + `crk_relay`; `non_superuser_login_role_serves_admin_and_checkout`
+runs admin auth and a checkout that way (superuser test pools bypass RLS and once hid a staff-auth bug).
 Composite FKs `(shop_id, id)` stop child rows pointing across tenants.
 
 ## HTTP
@@ -30,7 +41,37 @@ Composite FKs `(shop_id, id)` stop child rows pointing across tenants.
 - `/admin/api/v1/*` — `Authorization: Bearer <staff session | API key>`; tenant from the token. Roles: staff < admin < owner (reads: staff, writes: admin).
 - `/storefront/api/v1/*` — tenant from `X-Shop-Domain`, else `Host`. Optional customer bearer; a token from another shop is rejected.
 - `/openapi.json`, `/docs` (Scalar), `/healthz`.
-- Errors: `{"error": {"code": "not_found|invalid|conflict|unauthorized|forbidden|internal", "message": "…"}}`.
+- Errors: `{"error": {"code": "not_found|invalid|conflict|unauthorized|forbidden|rate_limited|internal", "message": "…"}}`.
+- Rate limits (in process, per replica; 429 `rate_limited`): staff + customer login and registration, discount +
+  gift card code attempts. Config below (`0` disables a limit).
+- Staff login runs exactly one argon2 verify whether the email exists or not (no timing oracle).
+- Customers: `POST /customers` creates a **new registered** customer; a guest record with the same email (from
+  guest checkouts) stays separate and its orders are **not** adopted, and later anonymous checkouts never attach
+  to a registered account (only a logged-in checkout does). Linking guest orders to an account needs a
+  verified-email flow (not yet).
+
+### Rate limits and client IP
+
+| env | default | meaning |
+|---|---|---|
+| `CRK_RATE_LOGIN_IP_PER_MIN` | 30 | staff + customer login and registration attempts per client IP |
+| `CRK_RATE_LOGIN_ACCOUNT_PER_MIN` | 10 | attempts per account (shop + email, trimmed and case-folded exactly as login matches it) **from one client IP**: one source guessing at an account does not touch the owner's budget |
+| `CRK_RATE_LOGIN_ACCOUNT_GLOBAL_PER_MIN` | 100 | attempts per account from all clients together (distributed guessing). A client IP that logged in to (or registered) that account successfully in the last 30 days is exempt, so others cannot lock the owner out of the addresses they use |
+| `CRK_RATE_CODES_PER_MIN` | 20 | discount + gift card code attempts per client IP |
+| `CRK_TRUSTED_PROXY_HOPS` | 0 | reverse proxies in front of the API that append to `X-Forwarded-For`. The client IP is the N-th entry **from the right** (the address the outermost trusted proxy saw); entries further left are client-controlled and ignored. `0`, too few entries, or a non-IP entry: the TCP peer |
+
+Behind a proxy keep `CRK_TRUSTED_PROXY_HOPS` equal to the number of proxies, otherwise every client shares the
+proxy's budget (`0`) or picks its own key (too high). The anycommerce storefront nginx sets
+`X-Forwarded-For $remote_addr` (overwrites whatever the client sent) and its demo compose runs the API with
+`CRK_TRUSTED_PROXY_HOPS=1`; `$proxy_add_x_forwarded_for` (append) is equally safe with 1 hop. Do not expose the
+API port directly when hops > 0, or a client can supply the "proxy" entry itself.
+`CRK_TRUST_FORWARDED_FOR` (leftmost entry, spoofable) was removed; the server refuses to start while it is set.
+
+A client IP is the IPv4 address or the IPv6 **/64** (IPv4-mapped IPv6 counts as IPv4), so one IPv6 subscriber
+prefix is one client. Each limiter drops idle keys once a minute (`retain_recent` + `shrink_to_fit`); remembered
+successful (account, client) pairs are capped at 100k per process. Residual: during a sustained distributed attack
+on one account (≥ global quota / per-IP quota addresses), the owner logging in from a never-used address is
+refused until it stops.
 
 ### Checkout flow
 
@@ -42,27 +83,119 @@ sequenceDiagram
   SF->>API: POST /carts
   SF->>API: POST /carts/{id}/lines {variant_id, quantity}
   SF->>API: PATCH /carts/{id} {email, shipping_address}
+  SF->>API: GET /carts/{id}/shipping_rates
+  SF->>API: PATCH /carts/{id} {shipping_rate_id}
   SF->>API: POST /carts/{id}/checkout
-  API->>DB: lock cart, reprice, inventory available→committed, insert order (one tx)
-  API-->>SF: 201 Order (financial_status=pending)
-  SF->>API: POST /payments/intents {order_id}  (commercerack-payments, PR 5)
+  API->>DB: lock cart, reprice, inventory available→committed, insert order, take order number last (one tx)
+  API-->>SF: 201 Order (financial_status=pending, or paid when the total is 0)
+  SF->>API: POST /payments/intents {order_id}  (amount = order total − paid)
   Note over API: Stripe webhook → order::record_payment → paid
 ```
 
+Totals: `total = (subtotal − discount) + shipping + tax`; the order snapshots them.
+If the shop has any shipping rate, checkout requires a `shipping_rate_id` that still quotes for the address (422 otherwise);
+shops with no rates ship free. Cart JSON adds `weight_g`, `shipping_rate`, `tax_lines`.
+
+- **Zero total** (100 % discount + free shipping, no tax): the order is `paid` at checkout (timeline entry
+  `payment` / `zero_total`) and `order.paid` fires; there is no PaymentIntent.
+- **Reservation expiry**: stock is committed at checkout, before payment. `commercerack worker` cancels open,
+  unfulfilled orders older than `CRK_ORDER_PENDING_TTL` (default `30m`; `1800`, `45s`, `2h`; `0` disables) that took
+  no card/wallet money and have no intent `processing|requires_capture|succeeded`: stock, the discount use and gift
+  card debits are released, `order.cancelled` fires, and the payments sweep cancels the open intent
+  (`docs/payments.md`). The shopper must pay within the TTL.
+- **Order numbers** stay gapless per shop, but are taken as the checkout tx's last lock (the order is inserted
+  with a negative placeholder from a lock-free sequence), so checkouts in one shop no longer queue on the `shops`
+  row while waiting for stock/discount/gift card rows. Concurrent anonymous checkouts with the *same* email still
+  serialise briefly on their guest customer row.
+
+### Discounts + gift cards
+
+- Storefront: `POST /carts/{id}/discount_codes {code}` (one per cart, replaces; case-insensitive) and
+  `DELETE /carts/{id}/discount_codes/{code}`; `POST /carts/{id}/gift_cards {code}` (dashes/spaces/case ignored)
+  and `DELETE /carts/{id}/gift_cards/{gift_card_id}`. Unknown or ineligible → 422 with the reason.
+- Admin: `/discount_codes` (GET, POST, `GET|PUT|DELETE /{id}`); `/gift_cards` (GET, POST → `code` shown once,
+  `GET /{id}` with ledger, `PATCH /{id} {active}`, `POST /{id}/adjustments {amount_minor, note}`).
+- Pricing order **discount → shipping → tax**: shipping tiers / free-over and tax use `subtotal − discount`.
+  Percentage = basis points, rounded down; fixed is capped at the subtotal. Cases:
+  `crates/discount/tests/fixtures/amount_cases.json`, `crates/api/tests/fixtures/promo.json`.
+- Cart JSON (additive): `discount_codes: [{code, kind, amount, applicable, message}]`,
+  `gift_cards: [{id, last4, balance, amount, message}]`, `totals.gift_cards`, `totals.due` (= total − gift cards).
+- Checkout (one tx): a code that no longer applies → 409; `UPDATE … usage_count + 1 WHERE usage_count < usage_limit`
+  row-locks the code so concurrent checkouts never exceed the limit (loser 409); once-per-customer = unique
+  `(discount_id, customer email)`. Gift cards are debited under row lock (a card spent concurrently covers less;
+  never overspent) and recorded as one `captured` payment (`gift_card:<last4>`), so Stripe `amount_due` is the rest.
+  Cancelling (or expiring) an order credits gift card debits back (ledger `refund`) and records the refund, and
+  gives the discount use back (redemption deleted, `usage_count − 1`, once-per-customer slot freed).
+  Code attempts are rate-limited per IP (see HTTP).
+
+### Shipping + tax rules
+
+- Admin: `/shipping_zones`, `/shipping_rates`, `/tax_rates` (GET list, POST, `PUT|DELETE /{id}`; writes need admin).
+- Zone matches on country (ISO 3166-1 alpha-2); a zone with `provinces` matches only those and beats country-wide zones.
+- Rate `kind`: `flat` always; `weight` (grams) / `price` (subtotal minor units) when `min_value <= x < max_value`.
+  Subtotal ≥ `free_over_minor` → 0. Cases: `crates/shipping/tests/fixtures/quote_cases.json`.
+- Tax: country-wide (`province: null`) and matching province rates **stack**; base = subtotal (+ shipping if
+  `shipping_taxable`); each line rounded half-even. Cases: `crates/tax/tests/fixtures/tax_cases.json`.
+
+### Catalog browse + search
+
+- `GET /products?collection={handle}` orders and keyset-pages by the collection's admin-set position
+  (`PUT /admin/api/v1/collections/{id}/products`), then id; otherwise by id (creation order).
+- `GET /collections/{handle}` returns the collection plus `products` (first page, same shape as `/products` items,
+  `?limit=` 1–250, default 50) and `products_next` (pass as `after` to `/products?collection=`).
+- `q`: Postgres full-text (`english`, `websearch_to_tsquery`: `"phrase"`, `-word`, `or`) over title (weight A),
+  tags (B), description (C) via a GIN-indexed generated `products.search`; plus case-insensitive substring of
+  title or variant SKU (`%`/`_` literal). Cases: `crates/api/tests/fixtures/search_catalog.json`.
+
 Checkout is idempotent per cart. Oversell → 409 (row locks in variant-id order; concurrent last-unit test).
 Financial states: `pending → authorized → partially_paid → paid → partially_refunded → refunded`, `voided`
-(`crates/order/src/state.rs`, cases in `tests/fixtures/financial_transitions.json`).
+(`crates/order/src/state.rs`, cases in `tests/fixtures/financial_transitions.json`). A capture that would make
+`paid > total` is rejected. Verification layers (proptest, mutants): `docs/verification.md`.
+
+### Product media
+
+- `POST /admin/api/v1/products/{id}/media` (admin, `multipart/form-data`: `file` + optional `alt`) → 201 `Media`;
+  `DELETE /admin/api/v1/products/{id}/media/{media_id}` → 204. Deleting a product removes its objects too.
+- Accepted: jpeg, png, gif, webp. The part's `Content-Type` must match the magic bytes (SVG/HTML rejected),
+  ≤ `CRK_MEDIA_MAX_BYTES` (default 10 MiB, streamed; 422), ≤ 12000 px per side, decoder allocation capped.
+  Request bodies over 64 MiB → 413. Cases: `crates/media/tests/fixtures/check_cases.json`.
+- Product JSON (admin + storefront) gains additive `media: [{id, url, alt, width, height, thumbnail_url}]`
+  in upload order; thumbnails fit a `CRK_MEDIA_THUMB_PX` (400) box, PNG if alpha else JPEG.
+- Storage `CRK_MEDIA_STORE`: `file://<dir>` (default `./var/media`, served at `GET /media/{key}`, immutable cache
+  headers, `nosniff`), `s3://bucket[/prefix]` (AWS_* env; MinIO: `docker compose --profile s3 up`), `memory:`.
+  URLs are `CRK_MEDIA_PUBLIC_URL` + key, stored at upload time (changing the CDN base needs a backfill).
+
+### Events + email
+
+Order checkout / payment-to-`paid` / fulfill / cancel each append one row to `outbox_events`
+(`order.created|paid|fulfilled|cancelled`, payload = the Order JSON) **in the same tx**, so an event exists
+iff the change committed. `commercerack worker` relays them (role `crk_relay`, the only cross-tenant policy,
+`FOR UPDATE SKIP LOCKED`) into apalis' Postgres queue in the same tx (idempotency key = event id), and the
+apalis worker renders + sends: created → order confirmation, paid → payment received, fulfilled → shipped
+(with tracking). Delivery is at-least-once; `Message-ID: <event id@commercerack>`.
+Config: `CRK_SMTP_URL` (`smtp://localhost:1025`, `smtps://…`, `file:///dir`, `stub:`), `CRK_MAIL_FROM`,
+`CRK_WORKER_POLL_MS`, `CRK_ORDER_PENDING_TTL`. The login role must be a member of `crk_app` and `crk_relay` (superuser in dev).
+The worker also runs the unpaid-order expiry sweep and, with `STRIPE_SECRET_KEY`, the payments sweep (cancel intents
+of cancelled orders, refund captures an order did not take; `docs/payments.md`).
+apalis keeps its own schema `apalis` (created by the worker; separate from `crates/db/migrations`).
+
+Demo: `just up` (API + worker + Mailpit) → `CRK_OWNER_PASSWORD=… just demo-shop` → place an order →
+open http://localhost:8025. Without Docker: `just mailpit` (or `CRK_SMTP_URL=file:///tmp/mail`), `just serve`, `just worker`.
 
 ## Run
 
 ```sh
 just test-db && export DATABASE_URL=…   # or any Postgres ≥ 15
 just rust-ci api-test
-just up && CRK_OWNER_PASSWORD=… just demo-shop   # compose: Postgres 17 + API :8080
+just mutants                            # cargo-mutants on pure crates (cargo install cargo-mutants --locked)
+just up && CRK_OWNER_PASSWORD=… just demo-shop   # compose: Postgres 17 + API :8080; demo-shop is idempotent
+commercerack bootstrap --if-missing --handle demo --name Demo --domain localhost --owner-email o@x.test  # existing handle → its id, no changes
+just review-council base=origin/master; just gauntlet base=origin/master   # adversarial review (Claude Code headless) → reviews/
 just openapi                            # openapi.json for frontend client generation
 ```
 
 ## Not yet (see plan §3/§7)
 
-Shipping rates, tax, discounts/gift cards, partial fulfillments + refunds tables, media, search, outbox/webhooks,
-email, staff user management endpoints, multi-location allocation (checkout commits at the default location).
+Automatic/BOGO/product-scoped discounts, stacking, gift card purchase as a product, claiming guest orders after email verification,
+a shared (cross-replica) rate limiter, carrier-calculated rates + handling fees, tax-inclusive pricing/exemptions, partial fulfillments + refunds tables, media reorder/alt edit + orphan sweep, search ranking/facets, outgoing webhooks (outbox is in place),
+cancellation email, mail retry backoff, staff user management endpoints, multi-location allocation (checkout commits at the default location).

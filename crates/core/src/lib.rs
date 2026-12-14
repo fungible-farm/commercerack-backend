@@ -2,11 +2,14 @@
 
 pub mod address;
 pub mod config;
+pub mod duration;
+pub mod email;
 pub mod error;
 pub mod id;
 pub mod money;
 
-pub use address::Address;
+pub use address::{Address, normalize_country, normalize_region};
+pub use email::normalize_email;
 pub use error::{Error, Result};
 pub use id::{Id, new_id};
 pub use money::{Currency, Money};

@@ -69,8 +69,14 @@ pub struct TokenResponse {
 }
 
 #[utoipa::path(post, path = "/auth/login", tag = "admin", request_body = StaffLogin,
-    responses((status = 200, body = TokenResponse), (status = 401)))]
-async fn login(State(st): State<AppState>, Body(b): Body<StaffLogin>) -> R<TokenResponse> {
+    responses((status = 200, body = TokenResponse), (status = 401), (status = 429)))]
+async fn login(
+    State(st): State<AppState>,
+    ip: crate::limit::ClientIp,
+    Body(b): Body<StaffLogin>,
+) -> R<TokenResponse> {
+    let scope = format!("staff:{}", b.shop.trim().to_lowercase());
+    st.limits.login(&ip, &scope, &b.email)?;
     let shop_id: Option<Uuid> =
         sqlx::query_scalar("SELECT id FROM shops WHERE handle = $1::citext")
             .bind(&b.shop)
@@ -84,14 +90,13 @@ async fn login(State(st): State<AppState>, Body(b): Body<StaffLogin>) -> R<Token
     let mut t = tx(&st, shop_id).await?;
     let row: Option<(Uuid, String)> =
         sqlx::query_as("SELECT id, password_hash FROM staff_users WHERE email = $1::citext")
-            .bind(&b.email)
+            .bind(commercerack_core::normalize_email(&b.email))
             .fetch_optional(&mut *t)
             .await
             .db()?;
     commit(t).await?;
-    let (uid, hash) = row.map_or((None, None), |(i, h)| (Some(i), Some(h)));
-    match uid {
-        Some(uid) if commercerack_auth::password::verify(&b.password, hash.as_deref()) => {
+    match staff_password_check(row, &b.password, commercerack_auth::password::verify) {
+        Some(uid) => {
             let token = token::create_session(
                 &st.pool,
                 shop_id,
@@ -100,11 +105,47 @@ async fn login(State(st): State<AppState>, Body(b): Body<StaffLogin>) -> R<Token
                 st.cfg.session_ttl_hours,
             )
             .await?;
+            st.limits.login_succeeded(&ip, &scope, &b.email);
             Ok(Json(TokenResponse { token }))
         }
-        _ => {
-            let _ = commercerack_auth::password::verify(&b.password, None);
-            Err(Error::Unauthorized)
+        None => Err(Error::Unauthorized),
+    }
+}
+
+/// Staff id when `password` matches the row's hash. Exactly one `verify` on every path (unknown email
+/// verifies against the dummy hash), so response time does not reveal which emails exist (review B4).
+fn staff_password_check(
+    row: Option<(Uuid, String)>,
+    password: &str,
+    verify: impl FnOnce(&str, Option<&str>) -> bool,
+) -> Option<Uuid> {
+    let (uid, hash) = row.map_or((None, None), |(i, h)| (Some(i), Some(h)));
+    let ok = verify(password, hash.as_deref());
+    uid.filter(|_| ok)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::staff_password_check;
+    use uuid::Uuid;
+
+    /// Review B4: unknown email, wrong password and right password each cost exactly one verify.
+    #[test]
+    fn staff_login_verifies_exactly_once() {
+        let id = Uuid::now_v7();
+        let row = || Some((id, "hash".to_owned()));
+        for (row, pw, want) in [
+            (None, "x", None),
+            (row(), "wrong", None),
+            (row(), "right", Some(id)),
+        ] {
+            let mut calls = 0;
+            let got = staff_password_check(row, pw, |p, h| {
+                calls += 1;
+                h == Some("hash") && p == "right"
+            });
+            assert_eq!(got, want, "{pw}");
+            assert_eq!(calls, 1, "{pw}: verify calls");
         }
     }
 }
@@ -241,8 +282,14 @@ async fn delete_product(
 ) -> Result<StatusCode, Error> {
     s.require(Role::Admin)?;
     let mut t = tx(&st, s.shop_id).await?;
+    let keys = repo::media_keys(&mut t, id).await?;
     repo::delete_product(&mut t, id).await?;
     commit(t).await?;
+    for k in keys {
+        if let Err(e) = st.media.delete(&k).await {
+            tracing::warn!(key = k, error = %e, "media object left behind");
+        }
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

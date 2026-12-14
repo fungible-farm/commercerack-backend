@@ -1,0 +1,17 @@
+{
+  "zones": [
+    {"name": "UK", "countries": ["gb"]},
+    {"name": "US", "countries": ["US"], "provinces": []}
+  ],
+  "rates": [
+    {"zone": "UK", "name": "Standard", "kind": "flat", "price_minor": 500, "free_over_minor": 10000},
+    {"zone": "UK", "name": "Express", "kind": "flat", "price_minor": 1500},
+    {"zone": "UK", "name": "Heavy freight", "kind": "weight", "min_value": 5000, "price_minor": 3000},
+    {"zone": "UK", "name": "Big order", "kind": "price", "min_value": 20000, "price_minor": 0},
+    {"zone": "US", "name": "Ground", "kind": "flat", "price_minor": 800}
+  ],
+  "tax_rates": [
+    {"country": "GB", "rate_bps": 2000, "name": "VAT", "shipping_taxable": true},
+    {"country": "US", "province": "NY", "rate_bps": 400, "name": "NY State"}
+  ]
+}

@@ -1,2 +1,8 @@
 /target
 .env
+/mutants.out*
+/mutants.diff
+/var
+/.code-gauntlet
+/reviews/*.log
+__pycache__/

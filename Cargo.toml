@@ -23,18 +23,28 @@ commercerack-auth = { path = "crates/auth" }
 commercerack-catalog = { path = "crates/catalog" }
 commercerack-inventory = { path = "crates/inventory" }
 commercerack-customer = { path = "crates/customer" }
+commercerack-discount = { path = "crates/discount" }
+commercerack-giftcard = { path = "crates/giftcard" }
 commercerack-cart = { path = "crates/cart" }
 commercerack-order = { path = "crates/order" }
+commercerack-shipping = { path = "crates/shipping" }
+commercerack-tax = { path = "crates/tax" }
+commercerack-payments = { path = "crates/payments" }
+commercerack-events = { path = "crates/events" }
+commercerack-notify = { path = "crates/notify" }
+commercerack-jobs = { path = "crates/jobs" }
+commercerack-media = { path = "crates/media" }
 commercerack-api = { path = "crates/api" }
 anyhow = "1"
 argon2 = { version = "0.5", features = ["std"] }
-axum = "0.8"
+axum = { version = "0.8", features = ["multipart"] }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 clap = { version = "4", features = ["derive", "env"] }
 figment = { version = "0.10.19", features = ["env"] }
 http-body-util = "0.1"
 iso_currency = { version = "0.7", features = ["with-serde"] }
+iso_country = "0.1"
 rand = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -52,3 +62,17 @@ utoipa-scalar = { version = "0.3", features = ["axum"] }
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 validator = { version = "0.20", features = ["derive"] }
 slug = "0.1"
+proptest = "1.12"
+wiremock = "0.6"
+apalis = "1.4"
+apalis-postgres = { version = "1.2", default-features = false, features = ["migrate", "tokio-comp"] }
+lettre = { version = "0.11.26", default-features = false, features = ["builder", "smtp-transport", "pool", "hostname", "tokio1-rustls-tls", "file-transport"] }
+object_store = { version = "0.14", default-features = false, features = ["fs", "aws-base", "reqwest", "ring"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+bytes = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] } # TLS for object_store S3; ring provider (no aws-lc)
+minijinja = { version = "3", features = ["serde"] }
+form_urlencoded = "1"
+proptest-state-machine = "0.9"
+hashlink = "0.11"
+governor = { version = "0.10", default-features = false, features = ["std", "dashmap", "quanta"] }
