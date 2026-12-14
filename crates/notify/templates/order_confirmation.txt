@@ -1,0 +1,4 @@
+Thanks for your order #{{ order.number }}.
+
+{% include "lines.txt" %}
+We'll email you again when it ships.

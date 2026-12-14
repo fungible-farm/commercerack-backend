@@ -1,0 +1,9 @@
+[
+  {"topic": "order.created", "subject": "Demo & Co: order #1001 confirmed",
+   "text_has": ["Thanks for your order #1001", "2 x Tee", "Shipping  5.00 USD", "Tax       11.00 USD", "Total     66.00 USD"]},
+  {"topic": "order.paid", "subject": "Demo & Co: payment received for order #1001",
+   "text_has": ["payment of 66.00 USD", "Total     66.00 USD"]},
+  {"topic": "order.fulfilled", "subject": "Demo & Co: order #1001 has shipped",
+   "text_has": ["is on its way", "Tracking: 1Z999AA10123456784"]},
+  {"topic": "order.cancelled", "subject": null, "text_has": []}
+]

@@ -1,0 +1,4 @@
+Order #{{ order.number }} is on its way.
+{% if tracking %}Tracking: {{ tracking }}
+{% endif %}
+{% include "lines.txt" %}

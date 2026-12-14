@@ -1,0 +1,3 @@
+We received your payment of {{ order.paid|money }} for order #{{ order.number }}.
+
+{% include "lines.txt" %}

@@ -1,0 +1,13 @@
+<!doctype html>
+<html><body style="font-family:system-ui,sans-serif;max-width:560px;margin:auto;color:#222">
+<h2>{{ shop.name }}</h2>
+{% block body %}{% endblock %}
+<table style="width:100%;border-collapse:collapse;margin-top:16px">
+{% for l in order.lines %}<tr><td>{{ l.quantity }} × {{ l.title }}{% if l.variant_title %} ({{ l.variant_title }}){% endif %}</td><td style="text-align:right">{{ l.total|money }}</td></tr>
+{% endfor %}<tr><td>Subtotal</td><td style="text-align:right">{{ order.subtotal|money }}</td></tr>
+{% if order.discount.amount_minor %}<tr><td>Discount</td><td style="text-align:right">-{{ order.discount|money }}</td></tr>{% endif %}
+<tr><td>Shipping</td><td style="text-align:right">{{ order.shipping|money }}</td></tr>
+<tr><td>Tax</td><td style="text-align:right">{{ order.tax|money }}</td></tr>
+<tr><td><b>Total</b></td><td style="text-align:right"><b>{{ order.total|money }}</b></td></tr>
+</table>
+</body></html>
