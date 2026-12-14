@@ -2341,7 +2341,7 @@ async fn login_and_code_guessing_is_rate_limited(pool: PgPool) {
             t.raw(req).await.0
         }
     };
-    // per account: 3 attempts, then even the right password is refused for a while
+    // per (account, client): 3 attempts, then even the right password is refused for a while
     for _ in 0..3 {
         assert_eq!(
             staff("owner@x.test", "wrong-password", "10.0.0.1").await,
@@ -2349,16 +2349,14 @@ async fn login_and_code_guessing_is_rate_limited(pool: PgPool) {
         );
     }
     assert_eq!(
-        staff("owner@x.test", PW, "10.0.0.2").await,
+        staff("owner@x.test", PW, "10.0.0.1").await,
         StatusCode::TOO_MANY_REQUESTS
     );
-    // per IP: 5 attempts across accounts (10.0.0.1 used 3)
-    for e in ["a@x.test", "b@x.test"] {
-        assert_eq!(
-            staff(e, "wrong-password", "10.0.0.1").await,
-            StatusCode::UNAUTHORIZED
-        );
-    }
+    // per IP: 5 attempts across accounts (10.0.0.1 used 4)
+    assert_eq!(
+        staff("a@x.test", "wrong-password", "10.0.0.1").await,
+        StatusCode::UNAUTHORIZED
+    );
     assert_eq!(
         staff("c@x.test", "wrong-password", "10.0.0.1").await,
         StatusCode::TOO_MANY_REQUESTS
@@ -2459,5 +2457,56 @@ async fn account_limit_key_normalises_email_like_login(pool: PgPool) {
         login("   Ada@X.test ", PW).await,
         StatusCode::TOO_MANY_REQUESTS,
         "same account, budget spent"
+    );
+}
+
+/// Review round 2 F4: a third party guessing at an account from its own addresses spends its own
+/// (account, IP) budget, not the victim's; IPv6 clients are keyed by /64 so one prefix is one client.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn third_party_cannot_lock_out_account_and_ipv6_keyed_by_64(pool: PgPool) {
+    let t = T::with_cfg(
+        pool,
+        Config {
+            rate_login_account_per_min: 3,
+            rate_login_ip_per_min: 3,
+            trusted_proxy_hops: 1,
+            ..mem_cfg()
+        },
+    )
+    .await;
+    let staff = |pw: &'static str, ip: &'static str| {
+        let t = &t;
+        async move {
+            let req = Request::post("/admin/api/v1/auth/login")
+                .header("content-type", "application/json")
+                .header("x-forwarded-for", ip)
+                .body(Body::from(
+                    json!({"shop": "shop-a", "email": "owner@x.test", "password": pw}).to_string(),
+                ))
+                .expect("req");
+            t.raw(req).await.0
+        }
+    };
+    for ip in ["10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"] {
+        assert_eq!(staff("wrong-password", ip).await, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(
+        staff(PW, "10.9.9.9").await,
+        StatusCode::OK,
+        "the owner's own address still gets in"
+    );
+    // one /64: three addresses share the per-IP budget of 3
+    for ip in ["2001:db8:1:2::1", "2001:db8:1:2::2", "2001:db8:1:2:ffff::3"] {
+        assert_eq!(staff("wrong-password", ip).await, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(
+        staff("wrong-password", "2001:db8:1:2:abcd::4").await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        staff("wrong-password", "2001:db8:1:3::1").await,
+        StatusCode::UNAUTHORIZED,
+        "next /64 is another client"
     );
 }

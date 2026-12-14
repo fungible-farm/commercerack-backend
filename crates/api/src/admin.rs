@@ -75,11 +75,8 @@ async fn login(
     ip: crate::limit::ClientIp,
     Body(b): Body<StaffLogin>,
 ) -> R<TokenResponse> {
-    st.limits.login(
-        &ip,
-        &format!("staff:{}", b.shop.trim().to_lowercase()),
-        &b.email,
-    )?;
+    let scope = format!("staff:{}", b.shop.trim().to_lowercase());
+    st.limits.login(&ip, &scope, &b.email)?;
     let shop_id: Option<Uuid> =
         sqlx::query_scalar("SELECT id FROM shops WHERE handle = $1::citext")
             .bind(&b.shop)
@@ -108,6 +105,7 @@ async fn login(
                 st.cfg.session_ttl_hours,
             )
             .await?;
+            st.limits.login_succeeded(&ip, &scope, &b.email);
             Ok(Json(TokenResponse { token }))
         }
         None => Err(Error::Unauthorized),

@@ -55,7 +55,8 @@ Composite FKs `(shop_id, id)` stop child rows pointing across tenants.
 | env | default | meaning |
 |---|---|---|
 | `CRK_RATE_LOGIN_IP_PER_MIN` | 30 | staff + customer login and registration attempts per client IP |
-| `CRK_RATE_LOGIN_ACCOUNT_PER_MIN` | 10 | attempts per account (shop + email, trimmed and case-folded exactly as login matches it) |
+| `CRK_RATE_LOGIN_ACCOUNT_PER_MIN` | 10 | attempts per account (shop + email, trimmed and case-folded exactly as login matches it) **from one client IP**: one source guessing at an account does not touch the owner's budget |
+| `CRK_RATE_LOGIN_ACCOUNT_GLOBAL_PER_MIN` | 100 | attempts per account from all clients together (distributed guessing). A client IP that logged in to (or registered) that account successfully in the last 30 days is exempt, so others cannot lock the owner out of the addresses they use |
 | `CRK_RATE_CODES_PER_MIN` | 20 | discount + gift card code attempts per client IP |
 | `CRK_TRUSTED_PROXY_HOPS` | 0 | reverse proxies in front of the API that append to `X-Forwarded-For`. The client IP is the N-th entry **from the right** (the address the outermost trusted proxy saw); entries further left are client-controlled and ignored. `0`, too few entries, or a non-IP entry: the TCP peer |
 
@@ -65,6 +66,12 @@ proxy's budget (`0`) or picks its own key (too high). The anycommerce storefront
 `CRK_TRUSTED_PROXY_HOPS=1`; `$proxy_add_x_forwarded_for` (append) is equally safe with 1 hop. Do not expose the
 API port directly when hops > 0, or a client can supply the "proxy" entry itself.
 `CRK_TRUST_FORWARDED_FOR` (leftmost entry, spoofable) was removed; the server refuses to start while it is set.
+
+A client IP is the IPv4 address or the IPv6 **/64** (IPv4-mapped IPv6 counts as IPv4), so one IPv6 subscriber
+prefix is one client. Each limiter drops idle keys once a minute (`retain_recent` + `shrink_to_fit`); remembered
+successful (account, client) pairs are capped at 100k per process. Residual: during a sustained distributed attack
+on one account (≥ global quota / per-IP quota addresses), the owner logging in from a never-used address is
+refused until it stops.
 
 ### Checkout flow
 

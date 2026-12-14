@@ -31,8 +31,11 @@ pub struct Config {
     pub order_pending_ttl: String,
     /// Login attempts (staff + customer, incl. registration) per client IP per minute; 0 = unlimited.
     pub rate_login_ip_per_min: u32,
-    /// Login attempts per account (shop + email) per minute; 0 = unlimited.
+    /// Login attempts per account (shop + email) from one client IP (IPv6: /64) per minute; 0 = unlimited.
     pub rate_login_account_per_min: u32,
+    /// Login attempts per account from all clients together per minute (distributed guessing); clients
+    /// that logged in to the account successfully before are exempt. 0 = unlimited.
+    pub rate_login_account_global_per_min: u32,
     /// Discount / gift card code attempts per client IP per minute; 0 = unlimited.
     pub rate_codes_per_min: u32,
     /// Reverse proxies in front of the API that append to `X-Forwarded-For`. The rate-limit client IP
@@ -57,6 +60,7 @@ impl Default for Config {
             order_pending_ttl: "30m".into(),
             rate_login_ip_per_min: 30,
             rate_login_account_per_min: 10,
+            rate_login_account_global_per_min: 100,
             rate_codes_per_min: 20,
             trusted_proxy_hops: 0,
         }

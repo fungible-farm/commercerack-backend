@@ -1,9 +1,12 @@
-//! In-process rate limits (governor GCRA, keyed): login / registration per client IP and per account,
-//! discount + gift card code attempts per client IP. Exceeded → 429 `rate_limited`.
+//! In-process rate limits (governor GCRA, keyed): login / registration per client IP, per (account,
+//! client IP) and per account; discount + gift card code attempts per client IP. Exceeded → 429 `rate_limited`.
 //! Per process: several API replicas each allow the quota (put a shared limiter in front for more).
 
-use std::net::{IpAddr, SocketAddr};
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroU32;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use axum::extract::{ConnectInfo, FromRequestParts};
 use axum::http::request::Parts;
@@ -13,49 +16,127 @@ use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
 
 use crate::AppState;
 
-/// Forget idle keys once a limiter tracks this many.
-const RETAIN_ABOVE: usize = 10_000;
+/// How often a limiter forgets idle keys (`retain_recent` + `shrink_to_fit`), amortised over checks.
+const GC_EVERY: Duration = Duration::from_secs(60);
+/// An (account, client) pair that logged in successfully skips the per-account cap for this long.
+const KNOWN_TTL: Duration = Duration::from_hours(30 * 24);
+/// At most this many remembered (account, client) pairs per process.
+const KNOWN_MAX: usize = 100_000;
 
-type Keyed = DefaultKeyedRateLimiter<String>;
-
-pub struct Limits {
-    login_ip: Option<Keyed>,
-    login_account: Option<Keyed>,
-    codes_ip: Option<Keyed>,
+/// Keyed GCRA limiter that periodically drops idle keys, so memory follows the active clients.
+struct Limiter {
+    rl: DefaultKeyedRateLimiter<String>,
+    next_gc: Mutex<Instant>,
 }
 
-fn keyed(per_min: u32) -> Option<Keyed> {
-    NonZeroU32::new(per_min).map(|n| RateLimiter::keyed(Quota::per_minute(n)))
-}
-
-fn check(l: Option<&Keyed>, key: &str) -> Result<(), Error> {
-    let Some(l) = l else { return Ok(()) };
-    if l.len() > RETAIN_ABOVE {
-        l.retain_recent();
+impl Limiter {
+    fn per_minute(per_min: u32) -> Option<Self> {
+        NonZeroU32::new(per_min).map(|n| Self::new(Quota::per_minute(n)))
     }
-    l.check_key(&key.to_owned()).map_err(|_| Error::RateLimited)
+
+    fn new(q: Quota) -> Self {
+        Self {
+            rl: RateLimiter::keyed(q),
+            next_gc: Mutex::new(Instant::now() + GC_EVERY),
+        }
+    }
+
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "callers build the key; governor borrows it as &String"
+    )]
+    fn check(&self, key: String) -> Result<(), Error> {
+        self.maybe_gc(Instant::now());
+        self.rl.check_key(&key).map_err(|_| Error::RateLimited)
+    }
+
+    /// At most once per `GC_EVERY`; a check never waits for another thread's gc.
+    fn maybe_gc(&self, now: Instant) -> bool {
+        let Ok(mut next) = self.next_gc.try_lock() else {
+            return false;
+        };
+        if now < *next {
+            return false;
+        }
+        *next = now + GC_EVERY;
+        drop(next);
+        self.rl.retain_recent();
+        self.rl.shrink_to_fit();
+        true
+    }
+}
+
+fn check(l: Option<&Limiter>, key: String) -> Result<(), Error> {
+    l.map_or(Ok(()), |l| l.check(key))
+}
+
+/// (account, client) pairs with a recent successful login.
+#[derive(Default)]
+struct Known(Mutex<HashMap<String, Instant>>);
+
+impl Known {
+    fn contains(&self, key: &str, now: Instant) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|m| m.get(key).is_some_and(|until| now < *until))
+    }
+
+    fn insert(&self, key: String, now: Instant) {
+        let Ok(mut m) = self.0.lock() else { return };
+        if m.len() >= KNOWN_MAX {
+            m.retain(|_, until| now < *until);
+        }
+        if m.len() < KNOWN_MAX || m.contains_key(&key) {
+            m.insert(key, now + KNOWN_TTL);
+        }
+    }
+}
+
+/// Login: per client IP; per (account, client), the budget a single source has for one account; per
+/// account across all clients (distributed guessing), which pairs with a recent successful login skip,
+/// so a third party cannot lock the owner out of the addresses they use (review round 2 F4).
+pub struct Limits {
+    login_ip: Option<Limiter>,
+    login_pair: Option<Limiter>,
+    login_account: Option<Limiter>,
+    codes_ip: Option<Limiter>,
+    known: Known,
 }
 
 impl Limits {
     #[must_use]
     pub fn new(cfg: &Config) -> Self {
         Self {
-            login_ip: keyed(cfg.rate_login_ip_per_min),
-            login_account: keyed(cfg.rate_login_account_per_min),
-            codes_ip: keyed(cfg.rate_codes_per_min),
+            login_ip: Limiter::per_minute(cfg.rate_login_ip_per_min),
+            login_pair: Limiter::per_minute(cfg.rate_login_account_per_min),
+            login_account: Limiter::per_minute(cfg.rate_login_account_global_per_min),
+            codes_ip: Limiter::per_minute(cfg.rate_codes_per_min),
+            known: Known::default(),
         }
     }
 
     /// Staff/customer login and registration: one attempt from `ip` for the account `email` in `scope`
     /// (`"<kind>:<shop>"`). The email is keyed exactly as login matches it (`normalize_email`).
     pub fn login(&self, ip: &ClientIp, scope: &str, email: &str) -> Result<(), Error> {
-        check(self.login_ip.as_ref(), &ip.0)?;
-        check(self.login_account.as_ref(), &account_key(scope, email))
+        let account = account_key(scope, email);
+        let pair = pair_key(&account, ip);
+        check(self.login_ip.as_ref(), ip.0.clone())?;
+        check(self.login_pair.as_ref(), pair.clone())?;
+        if self.known.contains(&pair, Instant::now()) {
+            return Ok(());
+        }
+        check(self.login_account.as_ref(), account)
+    }
+
+    /// The login (or registration) from `ip` succeeded: this pair skips the per-account cap from now on.
+    pub fn login_succeeded(&self, ip: &ClientIp, scope: &str, email: &str) {
+        self.known
+            .insert(pair_key(&account_key(scope, email), ip), Instant::now());
     }
 
     /// One discount / gift card code attempt from `ip`.
     pub fn code(&self, ip: &ClientIp) -> Result<(), Error> {
-        check(self.codes_ip.as_ref(), &ip.0)
+        check(self.codes_ip.as_ref(), ip.0.clone())
     }
 }
 
@@ -63,12 +144,33 @@ fn account_key(scope: &str, email: &str) -> String {
     format!("{scope}:{}", commercerack_core::normalize_email(email))
 }
 
+fn pair_key(account: &str, ip: &ClientIp) -> String {
+    format!("{account}|{}", ip.0)
+}
+
 /// Client IP for rate limiting. `CRK_TRUSTED_PROXY_HOPS = N > 0`: the N-th `X-Forwarded-For` entry
 /// from the right, i.e. the address the outermost of N trusted proxies appended (entries left of it are
 /// client-controlled). With `0`, too few entries or an entry that is not an IP: the TCP peer
 /// (`ConnectInfo`), else `"unknown"` (in-process callers, tests).
+/// The key is the IPv4 address, or the IPv6 /64 (one subscriber's prefix; IPv4-mapped → IPv4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientIp(pub String);
+
+impl From<IpAddr> for ClientIp {
+    fn from(ip: IpAddr) -> Self {
+        match ip {
+            IpAddr::V4(v4) => Self(v4.to_string()),
+            IpAddr::V6(v6) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    return Self(v4.to_string());
+                }
+                let s = v6.segments();
+                let net = Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0);
+                Self(format!("{net}/64"))
+            }
+        }
+    }
+}
 
 impl FromRequestParts<AppState> for ClientIp {
     type Rejection = Error;
@@ -104,15 +206,14 @@ fn client_ip(parts: &Parts, hops: usize) -> ClientIp {
                 .get::<ConnectInfo<SocketAddr>>()
                 .map(|c| c.0.ip())
         })
-        .map_or_else(
-            || ClientIp("unknown".to_owned()),
-            |ip| ClientIp(ip.to_string()),
-        )
+        .map_or_else(|| ClientIp("unknown".to_owned()), ClientIp::from)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ClientIp, Limits, client_ip};
+    use std::time::{Duration, Instant};
+
+    use super::{ClientIp, GC_EVERY, KNOWN_MAX, KNOWN_TTL, Known, Limiter, Limits, client_ip};
     use axum::extract::ConnectInfo;
     use axum::http::Request;
     use commercerack_core::Error;
@@ -191,5 +292,108 @@ mod tests {
         for _ in 0..100 {
             assert!(l.code(&ip).is_ok(), "0 = unlimited");
         }
+    }
+
+    /// Review round 2 F4: others guessing from other addresses cannot lock the owner out of an address
+    /// they logged in from before; a brand-new address is still under the per-account cap.
+    #[test]
+    fn known_pair_skips_account_cap_and_pairs_are_per_client() {
+        let l = Limits::new(&Config {
+            rate_login_ip_per_min: 0,
+            rate_login_account_per_min: 2,
+            rate_login_account_global_per_min: 3,
+            ..Config::default()
+        });
+        let ip = |s: &str| ClientIp(s.to_owned());
+        let owner = ip("9.9.9.9");
+        assert!(l.login(&owner, "staff:s", "a@x").is_ok());
+        l.login_succeeded(&owner, "staff:s", "A@x ");
+        assert!(l.login(&ip("1.0.0.1"), "staff:s", "a@x").is_ok());
+        assert!(l.login(&ip("1.0.0.1"), "staff:s", "a@x").is_ok());
+        assert!(
+            matches!(
+                l.login(&ip("1.0.0.1"), "staff:s", "a@x"),
+                Err(Error::RateLimited)
+            ),
+            "per (account, client)"
+        );
+        assert!(
+            matches!(
+                l.login(&ip("1.0.0.2"), "staff:s", "a@x"),
+                Err(Error::RateLimited)
+            ),
+            "account cap across clients spent"
+        );
+        assert!(l.login(&owner, "staff:s", "a@x").is_ok(), "known pair");
+        assert!(
+            matches!(l.login(&owner, "staff:s", "a@x"), Err(Error::RateLimited)),
+            "known pair keeps its own (account, client) budget"
+        );
+        assert!(
+            l.login(&ip("1.0.0.3"), "staff:s", "b@x").is_ok(),
+            "other account"
+        );
+    }
+
+    #[test]
+    fn ipv6_is_keyed_by_64_and_mapped_ipv4_by_address() {
+        let k = |s: &str| ClientIp::from(s.parse::<std::net::IpAddr>().expect("ip")).0;
+        assert_eq!(k("2001:db8:1:2:aaaa::1"), "2001:db8:1:2::/64");
+        assert_eq!(k("2001:db8:1:2:ffff:ffff:ffff:ffff"), "2001:db8:1:2::/64");
+        assert_eq!(k("2001:db8:1:3::1"), "2001:db8:1:3::/64");
+        assert_eq!(k("::ffff:1.2.3.4"), "1.2.3.4");
+        assert_eq!(k("1.2.3.4"), "1.2.3.4");
+        let p = parts(Some("2001:db8::7"), Some("[2001:db8:0:0:1::9]:443"));
+        assert_eq!(client_ip(&p, 0).0, "2001:db8::/64");
+        assert_eq!(client_ip(&p, 1).0, "2001:db8::/64");
+    }
+
+    /// Idle keys are dropped periodically (not only above a size), so memory follows active clients.
+    #[test]
+    fn limiter_forgets_idle_keys_once_per_interval() {
+        let l =
+            Limiter::new(governor::Quota::with_period(Duration::from_millis(1)).expect("quota"));
+        for i in 0..50 {
+            l.check(format!("k{i}")).expect("ok");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        let start = Instant::now();
+        assert!(!l.maybe_gc(start), "not due yet");
+        assert_eq!(l.rl.len(), 50);
+        let due = start + GC_EVERY;
+        assert!(l.maybe_gc(due));
+        assert_eq!(l.rl.len(), 0, "idle keys forgotten");
+        l.check("k".into()).expect("ok");
+        assert!(!l.maybe_gc(due + GC_EVERY / 2));
+        assert!(l.maybe_gc(due + GC_EVERY));
+    }
+
+    #[test]
+    fn known_pairs_expire_and_are_bounded() {
+        let k = Known::default();
+        let t0 = Instant::now();
+        k.insert("a".into(), t0);
+        assert!(k.contains("a", t0));
+        assert!(!k.contains("b", t0));
+        assert!(!k.contains("a", t0 + KNOWN_TTL), "expired");
+        {
+            let mut m = k.0.lock().expect("lock");
+            for i in 1..KNOWN_MAX {
+                m.insert(format!("x{i}"), t0 + KNOWN_TTL);
+            }
+        }
+        k.insert("full".into(), t0);
+        assert!(!k.contains("full", t0), "full: not remembered");
+        k.insert("a".into(), t0 + Duration::from_secs(1));
+        assert!(
+            k.contains("a", t0 + KNOWN_TTL),
+            "refresh of a remembered pair"
+        );
+        k.insert("later".into(), t0 + KNOWN_TTL);
+        assert!(
+            k.contains("later", t0 + KNOWN_TTL),
+            "expired entries pruned when full"
+        );
+        assert!(k.0.lock().expect("lock").len() <= KNOWN_MAX);
     }
 }
