@@ -1903,3 +1903,49 @@ async fn non_superuser_login_role_serves_admin_and_checkout(pool: PgPool) {
     assert_eq!(s, StatusCode::CREATED, "{o}");
     let _ = su;
 }
+
+/// Review: a 100 % discount (or gift cards covering everything) leaves nothing to collect; the order is
+/// paid at checkout and `order.paid` fires (it used to stay `pending` forever).
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn zero_total_order_is_paid_at_checkout(pool: PgPool) {
+    let t = T::new(pool).await;
+    let tok = t.admin("shop-a").await;
+    let p = t.product(&tok).await;
+    let small = p["variants"][0]["id"].as_str().expect("v").to_owned();
+    let (s, d) = t
+        .call(
+            "POST",
+            "/admin/api/v1/discount_codes",
+            None,
+            Some(&tok),
+            Some(json!({"code": "FREE", "kind": "percentage", "value": 10000})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{d}");
+    let cart = t.cart("a.test", None, &small, 1).await;
+    let (s, c) = t
+        .call(
+            "POST",
+            &format!("/storefront/api/v1/carts/{cart}/discount_codes"),
+            Some("a.test"),
+            None,
+            Some(json!({"code": "free"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{c}");
+    assert_eq!(c["totals"]["total"]["amount_minor"], 0, "{c}");
+    let (s, o) = t
+        .call(
+            "POST",
+            &format!("/storefront/api/v1/carts/{cart}/checkout"),
+            Some("a.test"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{o}");
+    assert_eq!(o["financial_status"], "paid", "{o}");
+    let oid = o["id"].as_str().expect("id");
+    assert_eq!(t.outbox(oid).await, ["order.created", "order.paid"]);
+}
