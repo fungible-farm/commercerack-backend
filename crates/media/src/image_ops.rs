@@ -42,15 +42,10 @@ fn decode_err(e: &image::ImageError) -> MediaError {
     MediaError::Decode(e.to_string())
 }
 
-/// Width and height from the header (no full decode).
+/// Width and height from the header (no full decode). The reader's `Limits` reject sides over
+/// `MAX_DIM` here, before any pixel allocation; decoders reject zero-sized images.
 pub fn dimensions(b: &[u8], k: ImageKind) -> Result<(u32, u32), MediaError> {
-    let (w, h) = reader(b, k).into_dimensions().map_err(|e| decode_err(&e))?;
-    if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM {
-        return Err(MediaError::Decode(format!(
-            "dimensions {w}x{h} out of range"
-        )));
-    }
-    Ok((w, h))
+    reader(b, k).into_dimensions().map_err(|e| decode_err(&e))
 }
 
 /// Size that fits `(w, h)` inside `max`×`max`, keeping aspect ratio, never upscaling, min 1 px.

@@ -83,6 +83,17 @@ fn thumbnail_keeps_aspect_and_alpha() {
 
 #[test]
 fn oversized_and_corrupt_images_rejected() {
+    let edge = DynamicImage::ImageLuma8(image::GrayImage::new(MAX_DIM, 1));
+    assert_eq!(
+        dimensions(&encode(&edge, ImageFormat::Png), ImageKind::Png),
+        Ok((MAX_DIM, 1)),
+        "limit is inclusive"
+    );
+    let tall = DynamicImage::ImageLuma8(image::GrayImage::new(1, MAX_DIM + 1));
+    assert!(
+        dimensions(&encode(&tall, ImageFormat::Png), ImageKind::Png).is_err(),
+        "height limited too"
+    );
     let huge = DynamicImage::ImageLuma8(image::GrayImage::new(MAX_DIM + 1, 1));
     let b = encode(&huge, ImageFormat::Png);
     assert!(matches!(
