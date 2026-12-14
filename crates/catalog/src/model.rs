@@ -174,6 +174,23 @@ pub struct Collection {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Storefront collection page: the collection plus its first page of products.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct CollectionDetail {
+    #[serde(flatten)]
+    pub collection: Collection,
+    /// First page of active products in admin-set position order (same shape as `/products` items).
+    pub products: Vec<Product>,
+    /// Pass as `after` to `/products?collection={handle}` for the next page; `null` at the end.
+    pub products_next: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, utoipa::IntoParams)]
+pub struct CollectionDetailQuery {
+    /// Products to embed (1–250, default 50).
+    pub limit: Option<i64>,
+}
+
 #[derive(Debug, Clone, Deserialize, Validate, ToSchema)]
 pub struct CollectionInput {
     #[validate(length(min = 1, max = 255))]
@@ -186,15 +203,17 @@ pub struct CollectionInput {
     pub published: bool,
 }
 
-/// Keyset page: `after` = last seen id (uuid v7 → creation order).
+/// Keyset page: `after` = last seen id. Order: id (uuid v7 → creation order), or collection position
+/// when `collection` is set.
 #[derive(Debug, Clone, Default, Deserialize, utoipa::IntoParams)]
 pub struct ProductQuery {
     pub limit: Option<i64>,
     pub after: Option<Uuid>,
     pub status: Option<ProductStatus>,
-    /// Case-insensitive title substring.
+    /// Search: full-text (English stemming, websearch syntax: `"exact phrase"`, `-not`, `or`) over
+    /// title, tags and description, plus case-insensitive substring of title or variant SKU.
     pub q: Option<String>,
-    /// Collection handle.
+    /// Collection handle; results then follow the collection's admin-set position.
     pub collection: Option<String>,
 }
 

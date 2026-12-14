@@ -99,16 +99,33 @@ async fn list_collections(State(st): State<AppState>, s: Shop) -> R<Vec<catalog:
     Ok(Json(c))
 }
 
-#[utoipa::path(get, path = "/collections/{handle}", tag = "storefront", responses((status = 200, body = catalog::Collection), (status = 404)))]
+#[utoipa::path(get, path = "/collections/{handle}", tag = "storefront", params(catalog::CollectionDetailQuery),
+    responses((status = 200, body = catalog::CollectionDetail), (status = 404)))]
 async fn get_collection(
     State(st): State<AppState>,
     s: Shop,
     Path(handle): Path<String>,
-) -> R<catalog::Collection> {
+    Query(q): Query<catalog::CollectionDetailQuery>,
+) -> R<catalog::CollectionDetail> {
     let mut t = tx(&st, s.id).await?;
-    let c = repo::get_collection_by_handle(&mut t, &handle, true).await?;
+    let collection = repo::get_collection_by_handle(&mut t, &handle, true).await?;
+    let page = repo::list_products(
+        &mut t,
+        s.currency,
+        &catalog::ProductQuery {
+            limit: q.limit,
+            collection: Some(collection.handle.clone()),
+            ..catalog::ProductQuery::default()
+        },
+        true,
+    )
+    .await?;
     commit(t).await?;
-    Ok(Json(c))
+    Ok(Json(catalog::CollectionDetail {
+        collection,
+        products: page.items,
+        products_next: page.next,
+    }))
 }
 
 // ------------------------------------------------------------------ customers
