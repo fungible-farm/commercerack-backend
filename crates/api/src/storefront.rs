@@ -38,6 +38,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(get_cart, update_cart))
         .routes(routes!(add_line))
         .routes(routes!(set_line, remove_line))
+        .routes(routes!(shipping_rates))
         .routes(routes!(checkout))
         .routes(routes!(cart_order))
 }
@@ -340,6 +341,21 @@ async fn remove_line(
     .await?;
     commit(t).await?;
     Ok(Json(c))
+}
+
+/// Rates for the cart's lines + shipping address (422 without an address), cheapest first.
+/// Pick one with `PATCH /carts/{id} {"shipping_rate_id": …}`.
+#[utoipa::path(get, path = "/carts/{id}/shipping_rates", tag = "storefront",
+    responses((status = 200, body = Vec<commercerack_shipping::RateQuote>), (status = 404), (status = 422)))]
+async fn shipping_rates(
+    State(st): State<AppState>,
+    m: MaybeCustomer,
+    Path(id): Path<Uuid>,
+) -> R<Vec<commercerack_shipping::RateQuote>> {
+    let mut t = tx(&st, m.shop.id).await?;
+    let r = cart::shipping_rates(&mut t, id, m.customer_id).await?;
+    commit(t).await?;
+    Ok(Json(r))
 }
 
 /// Place the order. Idempotent: repeating it for the same cart returns the same order.
