@@ -23,6 +23,8 @@ commercerack-auth = { path = "crates/auth" }
 commercerack-catalog = { path = "crates/catalog" }
 commercerack-inventory = { path = "crates/inventory" }
 commercerack-customer = { path = "crates/customer" }
+commercerack-discount = { path = "crates/discount" }
+commercerack-giftcard = { path = "crates/giftcard" }
 commercerack-cart = { path = "crates/cart" }
 commercerack-order = { path = "crates/order" }
 commercerack-shipping = { path = "crates/shipping" }

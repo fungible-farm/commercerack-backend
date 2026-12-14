@@ -757,6 +757,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "commercerack-discount"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "commercerack-core",
+ "commercerack-db",
+ "proptest",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "utoipa",
+ "uuid",
+ "validator",
+]
+
+[[package]]
 name = "commercerack-events"
 version = "0.1.0"
 dependencies = [
@@ -767,6 +783,22 @@ dependencies = [
  "serde_json",
  "sqlx",
  "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "commercerack-giftcard"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "commercerack-core",
+ "commercerack-db",
+ "proptest",
+ "rand 0.9.5",
+ "serde",
+ "sha2 0.10.9",
+ "sqlx",
+ "utoipa",
  "uuid",
 ]
 
