@@ -1,7 +1,7 @@
 //! Discount amount rules: fixture cases + properties.
 
 use chrono::{DateTime, Duration, Utc};
-use commercerack_discount::{Ineligible, Kind, Rule, amount, normalize};
+use commercerack_discount::{Ineligible, Kind, Rule, amount, eligible_subtotal, normalize};
 use proptest::prelude::*;
 use serde_json::Value;
 
@@ -19,6 +19,7 @@ fn rule(kind: Kind, value: i64) -> Rule {
         starts_at: None,
         ends_at: None,
         active: true,
+        product_scoped: false,
     }
 }
 
@@ -33,6 +34,7 @@ fn cases() {
         );
         r.min_subtotal_minor = c["min"].as_i64().unwrap_or(0);
         r.active = c["active"].as_bool().unwrap_or(true);
+        r.product_scoped = c["scoped"].as_bool().unwrap_or(false);
         r.usage_limit = c["limit"].as_i64().map(|l| i32::try_from(l).expect("i32"));
         r.usage_count = c["used"]
             .as_i64()
@@ -58,6 +60,37 @@ fn cases() {
     }
 }
 
+/// Product-scoped codes price only the entitled products' lines (fixture ids are stable per letter).
+#[test]
+fn eligible_cases() {
+    let id = |v: &Value| {
+        let c = v.as_str().expect("letter").as_bytes()[0];
+        uuid::Uuid::from_bytes([c; 16])
+    };
+    let cases: Vec<Value> =
+        serde_json::from_str(include_str!("fixtures/eligible_cases.json")).expect("cases");
+    for c in cases {
+        let products: Vec<_> = c["products"]
+            .as_array()
+            .expect("p")
+            .iter()
+            .map(id)
+            .collect();
+        let lines: Vec<_> = c["lines"]
+            .as_array()
+            .expect("l")
+            .iter()
+            .map(|l| (id(&l[0]), l[1].as_i64().expect("minor")))
+            .collect();
+        assert_eq!(
+            eligible_subtotal(&products, &lines),
+            c["want"].as_i64().expect("want"),
+            "{}",
+            c["why"]
+        );
+    }
+}
+
 #[test]
 fn messages_and_codes() {
     assert_eq!(
@@ -74,6 +107,10 @@ fn messages_and_codes() {
         (
             Ineligible::UsageLimitReached,
             "discount code usage limit reached",
+        ),
+        (
+            Ineligible::NoEligibleItems,
+            "discount code applies to no item in the cart",
         ),
         (
             Ineligible::AlreadyUsed,
