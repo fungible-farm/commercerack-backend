@@ -9,6 +9,7 @@ use commercerack_core::{Address, Currency, Error, Money, money::parse_currency, 
 use commercerack_customer as customer;
 use commercerack_db::{DbResultExt, Tx};
 use commercerack_inventory as inventory;
+use commercerack_shipping as shipping;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -128,6 +129,15 @@ pub async fn checkout(
         .shipping_address
         .clone()
         .ok_or_else(|| Error::invalid("shipping_address is required"))?;
+    // Shops with no rates configured ship free; otherwise a rate valid for the address is required.
+    if c.shipping_rate.is_none() && shipping::repo::any_rates(tx).await? {
+        let available = cart::shipping_rates(tx, cart_id, who).await?;
+        return Err(Error::invalid(if available.is_empty() {
+            "no shipping rates for this address"
+        } else {
+            "shipping_rate_id is required (see GET /carts/{id}/shipping_rates)"
+        }));
+    }
     let inactive: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM cart_lines l JOIN variants v ON v.id = l.variant_id JOIN products p ON p.id = v.product_id \
          WHERE l.cart_id = $1 AND p.status <> 'active'",
@@ -181,7 +191,7 @@ pub async fn checkout(
         shop_id,
         id,
         "placed",
-        serde_json::json!({ "cart_id": cart_id }),
+        serde_json::json!({ "cart_id": cart_id, "shipping_rate": c.shipping_rate, "tax_lines": c.tax_lines }),
     )
     .await?;
     cart::mark_completed(tx, cart_id).await?;
