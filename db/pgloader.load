@@ -1,0 +1,19 @@
+-- one-shot MySQL(schema.sql) -> Postgres schema conversion via pgloader (no hand-written DDL).
+-- {{VARS}} are pgloader-native mustache templates rendered from the container env.
+-- run: just db-migrate   (compose profile "migrate")
+LOAD DATABASE
+     FROM {{MYSQL_URL}}
+     INTO {{PG_URL}}
+
+ WITH include drop, create tables, create indexes, reset sequences,
+      foreign keys, downcase identifiers, schema only
+
+ -- legacy dump stores epoch ints as int unsigned; keep them numeric (bigint) rather than guess timestamps
+ -- enum->text: legacy enums carry duplicate labels (SYNDICATION_SUMMARY.FEEDTYPE has INVENTORY x2) which PG rejects
+ CAST type enum to text drop typemod,
+      type set to text drop typemod,
+      type int when unsigned to bigint drop typemod,
+      type datetime to timestamptz drop default drop not null using zero-dates-to-null,
+      type date drop not null drop default using zero-dates-to-null
+
+ ALTER SCHEMA '{{MYSQL_DB}}' RENAME TO 'public';

@@ -1,0 +1,90 @@
+# CommerceRack backend: app + Postgres (+ redis, memcached).
+# `just up` | `just db-migrate` (one-shot MySQL->PG schema port via pgloader)
+name: commercerack
+
+x-pg-env: &pg-env
+  POSTGRES_DB: ${PG_DB:-commercerack}
+  POSTGRES_USER: ${PG_USER:-commercerack}
+  POSTGRES_PASSWORD: ${PG_PASSWORD:?set PG_PASSWORD in .env}
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment: *pg-env
+    volumes:
+      - pgdata:/var/lib/postgresql
+      # committed pgloader output (regen: just db-migrate db-dump); applied on empty volume only
+      - ./db/postgres:/docker-entrypoint-initdb.d:ro
+    ports: ["127.0.0.1:${PG_PORT:-5432}:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      retries: 20
+
+  redis:
+    image: redis:8-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+
+  memcached:
+    image: memcached:1.6-alpine
+
+  backend:
+    build:
+      context: .
+      secrets: [ca_bundle]
+    image: commercerack-backend:dev
+    environment:
+      DB_TYPE: pg
+      DB_HOST: postgres
+      DB_NAME: ${PG_DB:-commercerack}
+      DB_USER: ${PG_USER:-commercerack}
+      DB_PASS: ${PG_PASSWORD}
+      REDIS_HOST: redis
+      MEMCACHED_HOST: memcached:11211
+    ports: ["127.0.0.1:${APP_PORT:-9000}:9000"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      memcached: { condition: service_started }
+
+  # --- profile: migrate -------------------------------------------------
+  # legacy MySQL seeded from schema.sql, read by pgloader, then discarded.
+  mysql-legacy:
+    profiles: [migrate]
+    # mariadb (not mysql 8.x): pgloader's qmynd lacks caching_sha2_password auth
+    image: mariadb:11.4
+    environment:
+      MARIADB_ROOT_PASSWORD: legacy
+      MARIADB_DATABASE: commercerack
+    command: ["--sql-mode=NO_AUTO_VALUE_ON_ZERO"]
+    volumes:
+      - ./schema.sql:/docker-entrypoint-initdb.d/00-schema.sql:ro
+    healthcheck:
+      # --connect = TCP; initdb runs on a socket-only server, so TCP ok => schema loaded
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      retries: 60
+
+  pgloader:
+    profiles: [migrate]
+    image: dimitri/pgloader:latest
+    environment:
+      MYSQL_URL: mysql://root:legacy@mysql-legacy/commercerack
+      PG_URL: postgresql://${PG_USER:-commercerack}:${PG_PASSWORD}@postgres/${PG_DB:-commercerack}
+      MYSQL_DB: commercerack
+    volumes:
+      - ./db:/db:ro
+    command: ["pgloader", "--on-error-stop", "/db/pgloader.load"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      mysql-legacy: { condition: service_healthy }
+
+volumes:
+  pgdata:
+
+secrets:
+  # optional corporate/egress-proxy CA for build-time apt/cpanm; empty file = no-op
+  ca_bundle:
+    file: ${CA_BUNDLE:-/dev/null}

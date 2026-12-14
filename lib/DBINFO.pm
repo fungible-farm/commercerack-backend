@@ -10,6 +10,7 @@ use lib "/backend/lib";
 require ZOOVY;
 require ZWEBSITE;
 require CFG;
+require DBINFO::DSN;
 
 $DBINFO::HAS_SOCKET = undef;
 if (-S "/var/run/mysql/mysql.sock") {
@@ -263,9 +264,15 @@ sub db_user_connect {
 	else {
 		my $ref = &ZOOVY::platformify($USERNAME) || {};
 		## print STDERR Dumper($ref);
-		my $dbtype = $CFG->get('db','type') || "mysql";
+		my $dbtype = &DBINFO::DSN::dbtype($CFG->get('db','type'));
 
-		if ($dbtype eq 'mysql') {
+		if ($dbtype eq 'pg') {
+			## GUESS: single shared PG database for all tenants (schema is already MID/USERNAME keyed).
+			## ADMIN option is a no-op here: DB_USER/DB_PASS env already are the credentials.
+			($dbdsn,$dbuser,$dbpass) = &DBINFO::DSN::pg();
+			$DBINFO::CREDENTIAL_CACHE{$USERNAME} = [ $dbuser, $dbpass, $dbdsn, '', '' ];
+			}
+		elsif ($dbtype eq 'mysql') {
 			my $THISHOST = lc(&ZOOVY::servername());
 			$dbuser = $ref->{sprintf('%s.dbuser',$THISHOST)} || $ref->{'dbuser'};
 			$dbpass = $ref->{sprintf('%s.dbpass',$THISHOST)} || $ref->{'dbpass'};
@@ -358,7 +365,7 @@ sub db_user_connect {
 		$HANDLEREF->[0] = DBI->connect_cached($dbdsn,$dbuser,$dbpass) || eval { $failed++; warn "failed to connect to database $@ ($dbdsn)"; };
 		if (not $failed) {
 			## SUCCESS
-			$HANDLEREF->[0]->{'mysql_auto_reconnect'} = 1;
+			if ($dbdsn =~ /^DBI:mysql:/i) { $HANDLEREF->[0]->{'mysql_auto_reconnect'} = 1; }	## DBD::Pg rejects mysql_* attrs
 			$HANDLEREF->[1]++;	## increment the counter so we know we got a connection!
 			$HANDLEREF->[2]=$USERNAME;
 			$HANDLEREF->[3]=time();	# record the time we created the handle.
