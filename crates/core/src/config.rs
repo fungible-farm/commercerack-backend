@@ -18,6 +18,14 @@ pub struct Config {
     pub mail_from: String,
     /// Worker idle poll interval (outbox relay + job fetch), milliseconds.
     pub worker_poll_ms: u64,
+    /// Product media storage: `file://<dir>` (served at `/media/*`), `s3://bucket[/prefix]` (AWS_* env), `memory:`.
+    pub media_store: String,
+    /// Public URL prefix for stored media keys (CDN / bucket URL for S3).
+    pub media_public_url: String,
+    /// Upload size limit in bytes.
+    pub media_max_bytes: usize,
+    /// Thumbnail bounding box, pixels.
+    pub media_thumb_px: u32,
 }
 
 impl Default for Config {
@@ -30,6 +38,10 @@ impl Default for Config {
             smtp_url: "smtp://localhost:1025".into(),
             mail_from: "orders@localhost".into(),
             worker_poll_ms: 1000,
+            media_store: "file://./var/media".into(),
+            media_public_url: "/media".into(),
+            media_max_bytes: 10 * 1024 * 1024,
+            media_thumb_px: 400,
         }
     }
 }

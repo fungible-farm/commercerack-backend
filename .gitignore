@@ -2,3 +2,4 @@
 .env
 /mutants.out*
 /mutants.diff
+/var
