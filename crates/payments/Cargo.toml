@@ -28,6 +28,7 @@ utoipa-axum.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+figment = { workspace = true, features = ["test"] }
 wiremock.workspace = true
 form_urlencoded.workspace = true
 http-body-util.workspace = true

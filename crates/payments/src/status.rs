@@ -316,6 +316,112 @@ mod tests {
     }
 
     #[test]
+    fn only_refunds_and_disputes_are_cumulative() {
+        use TxnKind as K;
+        for k in [K::Authorization, K::Sale, K::Capture, K::Void] {
+            assert!(!k.is_cumulative(), "{k:?}");
+        }
+        assert!(K::Refund.is_cumulative() && K::Dispute.is_cumulative());
+    }
+
+    #[test]
+    fn ledger_rows_map_to_order_events() {
+        use PaymentEvent as P;
+        use TxnKind as K;
+        use TxnStatus as S;
+        let row = |kind, status| Txn {
+            kind,
+            status,
+            amount_minor: 700,
+            currency: "USD".into(),
+            stripe_object_id: "x".into(),
+            failure_code: None,
+        };
+        let auth = Some(P::Authorized { amount_minor: 700 });
+        let cap = Some(P::Captured { amount_minor: 700 });
+        for (kind, status, want) in [
+            (K::Authorization, S::Success, auth),
+            (K::Sale, S::Success, cap),
+            (K::Capture, S::Success, cap),
+            (K::Sale, S::Failure, Some(P::Failed)),
+            (K::Capture, S::Failure, Some(P::Failed)),
+            (K::Authorization, S::Failure, Some(P::Failed)),
+            (K::Void, S::Success, Some(P::Voided)),
+            (K::Void, S::Failure, None),
+            (K::Sale, S::Pending, None),
+            (K::Refund, S::Failure, None),
+            (K::Dispute, S::Success, None),
+            (
+                K::Dispute,
+                S::Failure,
+                Some(P::Refunded { amount_minor: 700 }),
+            ),
+        ] {
+            assert_eq!(
+                order_event(&row(kind, status), 0),
+                want,
+                "{kind:?}/{status:?}"
+            );
+        }
+    }
+
+    /// A signed event built from a captured fixture object, parsed like the webhook handler does.
+    fn parsed(kind: &str, obj: &serde_json::Value) -> stripe_webhook::EventObject {
+        let payload = serde_json::json!({
+            "id": "evt_1", "object": "event", "api_version": "2025-01-27.acacia",
+            "created": 1_765_000_000, "data": { "object": obj }, "livemode": false,
+            "pending_webhooks": 0, "request": null, "type": kind
+        })
+        .to_string();
+        let sig = stripe_webhook::Webhook::generate_test_header(&payload, "whsec_x", None);
+        stripe_webhook::Webhook::construct_event(&payload, &sig, "whsec_x")
+            .expect("event")
+            .data
+            .object
+    }
+
+    #[test]
+    fn disputes_map_to_ledger_rows_by_outcome() {
+        let mut d: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/objects/dispute.json"))
+                .expect("fixture");
+        d["payment_intent"] = serde_json::json!("pi_1");
+        for (status, want) in [
+            ("lost", TxnStatus::Failure),
+            ("won", TxnStatus::Success),
+            ("warning_closed", TxnStatus::Success),
+            ("needs_response", TxnStatus::Pending),
+        ] {
+            d["status"] = serde_json::json!(status);
+            for kind in [
+                "charge.dispute.created",
+                "charge.dispute.updated",
+                "charge.dispute.closed",
+            ] {
+                let t = from_event(&parsed(kind, &d)).expect(kind);
+                assert_eq!(t.stripe_intent_id, "pi_1");
+                assert_eq!(t.shop_id, None);
+                let x = t.txn.expect("txn");
+                assert_eq!(
+                    (x.kind, x.status, x.amount_minor, x.currency.as_str()),
+                    (TxnKind::Dispute, want, 1000, "USD"),
+                    "{kind} {status}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn refund_currency_is_uppercased() {
+        let mut c: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/objects/charge.json"))
+                .expect("fixture");
+        c["payment_intent"] = serde_json::json!("pi_1");
+        let t = from_event(&parsed("charge.refunded", &c)).expect("refund");
+        assert_eq!(t.txn.expect("txn").currency, "USD");
+    }
+
+    #[test]
     fn every_known_stripe_status_maps() {
         for s in [
             "requires_payment_method",
