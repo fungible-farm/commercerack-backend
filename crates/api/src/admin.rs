@@ -69,8 +69,16 @@ pub struct TokenResponse {
 }
 
 #[utoipa::path(post, path = "/auth/login", tag = "admin", request_body = StaffLogin,
-    responses((status = 200, body = TokenResponse), (status = 401)))]
-async fn login(State(st): State<AppState>, Body(b): Body<StaffLogin>) -> R<TokenResponse> {
+    responses((status = 200, body = TokenResponse), (status = 401), (status = 429)))]
+async fn login(
+    State(st): State<AppState>,
+    ip: crate::limit::ClientIp,
+    Body(b): Body<StaffLogin>,
+) -> R<TokenResponse> {
+    st.limits.login(
+        &ip,
+        &format!("staff:{}:{}", b.shop.trim().to_lowercase(), b.email),
+    )?;
     let shop_id: Option<Uuid> =
         sqlx::query_scalar("SELECT id FROM shops WHERE handle = $1::citext")
             .bind(&b.shop)

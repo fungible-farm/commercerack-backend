@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::extract::{Body, commit, tx};
+use crate::limit::ClientIp;
 
 type R<T> = Result<Json<T>, Error>;
 
@@ -141,12 +142,15 @@ pub struct Session {
 }
 
 #[utoipa::path(post, path = "/customers", tag = "storefront", request_body = customer::Register,
-    responses((status = 201, body = Session), (status = 409), (status = 422)))]
+    responses((status = 201, body = Session), (status = 409), (status = 422), (status = 429)))]
 async fn register(
     State(st): State<AppState>,
     s: Shop,
+    ip: ClientIp,
     Body(b): Body<customer::Register>,
 ) -> Result<(StatusCode, Json<Session>), Error> {
+    st.limits
+        .login(&ip, &format!("customer:{}:{}", s.id, b.email))?;
     let mut t = tx(&st, s.id).await?;
     let c = customer::register(&mut t, s.id, b).await?;
     commit(t).await?;
@@ -168,8 +172,15 @@ pub struct Login {
 }
 
 #[utoipa::path(post, path = "/auth/login", tag = "storefront", request_body = Login,
-    responses((status = 200, body = Session), (status = 401)))]
-async fn login(State(st): State<AppState>, s: Shop, Body(b): Body<Login>) -> R<Session> {
+    responses((status = 200, body = Session), (status = 401), (status = 429)))]
+async fn login(
+    State(st): State<AppState>,
+    s: Shop,
+    ip: ClientIp,
+    Body(b): Body<Login>,
+) -> R<Session> {
+    st.limits
+        .login(&ip, &format!("customer:{}:{}", s.id, b.email))?;
     let mut t = tx(&st, s.id).await?;
     let id = customer::authenticate(&mut t, &b.email, &b.password)
         .await?
@@ -325,13 +336,15 @@ pub struct CodeBody {
 
 /// Apply a discount code (one per cart; replaces the previous). 422 with the reason when it does not apply.
 #[utoipa::path(post, path = "/carts/{id}/discount_codes", tag = "storefront", request_body = CodeBody,
-    responses((status = 200, body = cart::Cart), (status = 404), (status = 422)))]
+    responses((status = 200, body = cart::Cart), (status = 404), (status = 422), (status = 429)))]
 async fn apply_discount(
     State(st): State<AppState>,
     m: MaybeCustomer,
+    ip: ClientIp,
     Path(id): Path<Uuid>,
     Body(b): Body<CodeBody>,
 ) -> R<cart::Cart> {
+    st.limits.code(&ip)?;
     let mut t = tx(&st, m.shop.id).await?;
     let c = cart::apply_discount(&mut t, id, m.customer_id, &b.code).await?;
     commit(t).await?;
@@ -353,13 +366,15 @@ async fn remove_discount(
 
 /// Apply a gift card by code (tender: reduces `totals.due`, debited at checkout).
 #[utoipa::path(post, path = "/carts/{id}/gift_cards", tag = "storefront", request_body = CodeBody,
-    responses((status = 200, body = cart::Cart), (status = 404), (status = 422)))]
+    responses((status = 200, body = cart::Cart), (status = 404), (status = 422), (status = 429)))]
 async fn add_gift_card(
     State(st): State<AppState>,
     m: MaybeCustomer,
+    ip: ClientIp,
     Path(id): Path<Uuid>,
     Body(b): Body<CodeBody>,
 ) -> R<cart::Cart> {
+    st.limits.code(&ip)?;
     let mut t = tx(&st, m.shop.id).await?;
     let c = cart::add_gift_card(&mut t, m.shop.id, id, m.customer_id, &b.code).await?;
     commit(t).await?;

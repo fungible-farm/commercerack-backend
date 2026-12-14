@@ -13,6 +13,7 @@ pub mod admin_promo;
 pub mod admin_shipping;
 pub mod bootstrap;
 pub mod extract;
+pub mod limit;
 pub mod storefront;
 
 use std::sync::Arc;
@@ -31,6 +32,7 @@ pub struct AppState {
     pub pool: PgPool,
     pub cfg: Arc<Config>,
     pub media: commercerack_media::Store,
+    pub limits: Arc<limit::Limits>,
 }
 
 impl AppState {
@@ -42,6 +44,7 @@ impl AppState {
         let media = commercerack_media::Store::from_url(&cfg.media_store)?;
         Ok(Self {
             pool,
+            limits: Arc::new(limit::Limits::new(&cfg)),
             cfg: Arc::new(cfg),
             media,
         })
