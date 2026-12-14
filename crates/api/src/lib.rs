@@ -8,6 +8,7 @@
 //! `GET /openapi.json` serves the generated spec; `GET /docs` serves Scalar.
 
 pub mod admin;
+pub mod admin_shipping;
 pub mod bootstrap;
 pub mod extract;
 pub mod storefront;
@@ -60,7 +61,10 @@ impl utoipa::Modify for BearerAuth {
 /// Router + OpenAPI document (before state is applied).
 pub fn api() -> (Router<AppState>, utoipa::openapi::OpenApi) {
     OpenApiRouter::with_openapi(ApiDoc::openapi())
-        .nest("/admin/api/v1", admin::routes())
+        .nest(
+            "/admin/api/v1",
+            admin::routes().merge(admin_shipping::routes()),
+        )
         .nest("/storefront/api/v1", storefront::routes())
         .split_for_parts()
 }

@@ -645,8 +645,231 @@ async fn openapi_served(pool: PgPool) {
         "/admin/api/v1/products",
         "/storefront/api/v1/carts/{id}/checkout",
         "/storefront/api/v1/products/{handle}",
+        "/storefront/api/v1/carts/{id}/shipping_rates",
+        "/admin/api/v1/shipping_zones/{id}",
+        "/admin/api/v1/shipping_rates",
+        "/admin/api/v1/tax_rates/{id}",
     ] {
         assert!(paths.contains_key(p), "missing {p}");
     }
     assert!(spec["components"]["schemas"]["Money"].is_object());
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn shipping_and_tax_flow_into_checkout(pool: PgPool) {
+    let t = T::new(pool).await;
+    let tok = t.admin("shop-a").await;
+    let p = t.product(&tok).await;
+    let small = p["variants"][0]["id"].as_str().expect("v").to_owned();
+    let (s, v) = t
+        .call(
+            "PATCH",
+            &format!("/admin/api/v1/variants/{small}"),
+            None,
+            Some(&tok),
+            Some(json!({"weight_g": 3000})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    // admin setup from fixture
+    let f: Value = serde_json::from_str(include_str!("fixtures/shipping_tax.json")).expect("fx");
+    let mut zones = std::collections::HashMap::new();
+    for z in f["zones"].as_array().expect("zones") {
+        let (s, v) = t
+            .call(
+                "POST",
+                "/admin/api/v1/shipping_zones",
+                None,
+                Some(&tok),
+                Some(z.clone()),
+            )
+            .await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+        zones.insert(v["name"].as_str().expect("n").to_owned(), v["id"].clone());
+    }
+    assert_eq!(zones.len(), 2);
+    let mut rates = std::collections::HashMap::new();
+    for r in f["rates"].as_array().expect("rates") {
+        let mut body = r.clone();
+        body["zone_id"] = zones[r["zone"].as_str().expect("zone")].clone();
+        let (s, v) = t
+            .call(
+                "POST",
+                "/admin/api/v1/shipping_rates",
+                None,
+                Some(&tok),
+                Some(body),
+            )
+            .await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+        rates.insert(v["name"].as_str().expect("n").to_owned(), v["id"].clone());
+    }
+    for r in f["tax_rates"].as_array().expect("tax") {
+        let (s, v) = t
+            .call(
+                "POST",
+                "/admin/api/v1/tax_rates",
+                None,
+                Some(&tok),
+                Some(r.clone()),
+            )
+            .await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+    }
+    let (s, _) = t
+        .call(
+            "POST",
+            "/admin/api/v1/tax_rates",
+            None,
+            Some(&tok),
+            Some(f["tax_rates"][0].clone()),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT, "one rate per country/province");
+    let (s, e) = t
+        .call(
+            "POST",
+            "/admin/api/v1/shipping_zones",
+            None,
+            Some(&tok),
+            Some(json!({"name": "Nowhere", "countries": ["ZZ"]})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{e}");
+
+    // staff key reads, cannot write; shop B sees nothing
+    let (_, k) = t
+        .call(
+            "POST",
+            "/admin/api/v1/api-keys",
+            None,
+            Some(&tok),
+            Some(json!({"name": "s", "role": "staff"})),
+        )
+        .await;
+    let key = k["token"].as_str().expect("key");
+    let (s, list) = t
+        .call("GET", "/admin/api/v1/shipping_rates", None, Some(key), None)
+        .await;
+    assert_eq!(
+        (s, list.as_array().map(Vec::len)),
+        (StatusCode::OK, Some(5))
+    );
+    let (s, _) = t
+        .call(
+            "POST",
+            "/admin/api/v1/tax_rates",
+            None,
+            Some(key),
+            Some(json!({"country": "FR", "rate_bps": 2000, "name": "TVA"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let b = t.admin("shop-b").await;
+    let (_, other) = t
+        .call("GET", "/admin/api/v1/shipping_zones", None, Some(&b), None)
+        .await;
+    assert_eq!(other, json!([]));
+
+    // storefront: no address → 422
+    let (_, c) = t
+        .call(
+            "POST",
+            "/storefront/api/v1/carts",
+            Some("a.test"),
+            None,
+            None,
+        )
+        .await;
+    let bare = c["id"].as_str().expect("id");
+    let (s, _) = t
+        .call(
+            "GET",
+            &format!("/storefront/api/v1/carts/{bare}/shipping_rates"),
+            Some("a.test"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // GB cart: 2 × 2500, 6000 g
+    let cart = t.cart("a.test", None, &small, 2).await;
+    let (s, q) = t
+        .call(
+            "GET",
+            &format!("/storefront/api/v1/carts/{cart}/shipping_rates"),
+            Some("a.test"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{q}");
+    let quoted: Vec<(&str, i64)> = q
+        .as_array()
+        .expect("quotes")
+        .iter()
+        .map(|r| {
+            (
+                r["name"].as_str().expect("n"),
+                r["price"]["amount_minor"].as_i64().expect("p"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        quoted,
+        [
+            ("Standard", 500),
+            ("Express", 1500),
+            ("Heavy freight", 3000)
+        ]
+    );
+
+    let checkout = format!("/storefront/api/v1/carts/{cart}/checkout");
+    let (s, e) = t.call("POST", &checkout, Some("a.test"), None, None).await;
+    assert_eq!(
+        s,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "rate required once rates exist: {e}"
+    );
+    let patch = format!("/storefront/api/v1/carts/{cart}");
+    let (s, _) = t
+        .call(
+            "PATCH",
+            &patch,
+            Some("a.test"),
+            None,
+            Some(json!({"shipping_rate_id": rates["Ground"]})),
+        )
+        .await;
+    assert_eq!(
+        s,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "US rate not valid for a GB address"
+    );
+    let (s, c) = t
+        .call(
+            "PATCH",
+            &patch,
+            Some("a.test"),
+            None,
+            Some(json!({"shipping_rate_id": rates["Standard"]})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{c}");
+    assert_eq!(c["shipping_rate"]["name"], "Standard");
+    assert_eq!(c["weight_g"], 6000);
+    assert_eq!(c["tax_lines"][0]["name"], "VAT");
+    let amounts = |v: &Value| {
+        ["subtotal", "shipping", "tax", "total"].map(|k| v[k]["amount_minor"].as_i64().expect(k))
+    };
+    // VAT 20% on 5000 + 500 shipping = 1100
+    assert_eq!(amounts(&c["totals"]), [5000, 500, 1100, 6600]);
+
+    let (s, o) = t.call("POST", &checkout, Some("a.test"), None, None).await;
+    assert_eq!(s, StatusCode::CREATED, "{o}");
+    assert_eq!(amounts(&o), [5000, 500, 1100, 6600]);
+    assert_eq!(o["events"][0]["data"]["shipping_rate"]["name"], "Standard");
 }
