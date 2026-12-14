@@ -104,6 +104,21 @@ test: `config.rs` re-run 4/4 caught); `order`/`cart` functions above (`debit_gif
 reached the lock hung it; the poll is now capped at 30 s and the re-run caught all 13. No `#[mutants::skip]` or
 new excludes were needed. Diff-wide: CI after this change (not re-run locally in full).
 
+Fourth run (CI `mutants` on 7e9291c, same base): 14 MISSED. The 8 in `order`/`payments` were the third run's
+survivors already killed above (re-checked at HEAD, see below). The 6 in `crates/jobs` (background loops `run`
+spawns, never exercised by a test) and their resolution:
+
+| survivor(s) | resolution |
+|---|---|
+| `run` `.filter(\|t\| !t.is_zero())` delete `!`, `expire_loop → ()` | DB test `jobs/tests/sweeps.rs::worker_expires_pending_orders`: `run` with a zero TTL leaves an hour-old unpaid order open; with a 60 s TTL the loop cancels it |
+| `payments_loop → ()` | DB test `worker_sweeps_payments`: `run` with Stripe configured (wiremock) cancels the open intent of a cancelled order (`POST /v1/payment_intents/{id}/cancel`, intent `canceled`) |
+| `payments_loop` guard `r != SweepReport::default()` → true/false, `!=`→`==` (logging only) | the guard moved into `payments_tick` (one sweep, `Some(report)` only when it cancelled/refunded, which the loop logs); same test: idle sweep `None`, acting sweep `Some{cancelled: 1}`, next idle `None` |
+
+Verification (local, `--in-place --test-workspace=true`, DB tests included): `crates/jobs/src/lib.rs` whole file —
+24 mutants: 23 caught, 1 unviable, 0 missed. HEAD re-check of the other 8 (`-F` over `debit_gift_cards`,
+`preflight`, `manual_capture`, `apply_event`, `upper`, `from_event`; 39 mutants incl. all 8 listed): 37 caught,
+2 unviable, 0 missed.
+
 Survivors killed by new tests (first run): zero `Authorized` amount, zero/negative `Refunded` amount, duplicate `Voided`
 (fixture cases), and the "multiple variants require options" message (unit test). No accepted survivors.
 
