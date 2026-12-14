@@ -67,8 +67,11 @@ pub struct ClientIp(pub String);
 impl FromRequestParts<AppState> for ClientIp {
     type Rejection = Error;
 
-    async fn from_request_parts(parts: &mut Parts, st: &AppState) -> Result<Self, Self::Rejection> {
-        Ok(client_ip(parts, st.cfg.trust_forwarded_for))
+    fn from_request_parts(
+        parts: &mut Parts,
+        st: &AppState,
+    ) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
+        std::future::ready(Ok(client_ip(parts, st.cfg.trust_forwarded_for)))
     }
 }
 

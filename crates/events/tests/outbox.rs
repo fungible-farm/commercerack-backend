@@ -84,5 +84,5 @@ async fn drain_is_cross_tenant_once_and_skip_locked(pool: PgPool) {
     assert_eq!(shops.len(), 2, "relay sees every tenant");
     t3.commit().await.expect("c3");
     let mut t4 = pool.begin().await.expect("t4");
-    assert!(drain(&mut t4, 10).await.expect("d4").is_empty());
+    assert_eq!(drain(&mut t4, 10).await.expect("d4"), vec![]);
 }
