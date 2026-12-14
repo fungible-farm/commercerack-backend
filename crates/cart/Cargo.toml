@@ -18,6 +18,8 @@ uuid.workspace = true
 chrono.workspace = true
 validator.workspace = true
 commercerack-inventory.workspace = true
+commercerack-shipping.workspace = true
+commercerack-tax.workspace = true
 
 [dev-dependencies]
 http-body-util.workspace = true

@@ -1,11 +1,14 @@
 //! commercerack-cart: carts and lines, priced live from the catalog (server-side; the client never sends prices).
-//! 🤓 pricing order (legacy CART2 checklist): subtotal → discounts → shipping → tax. Only subtotal is MVP;
-//! discounts/shipping/tax plug into `Totals` without changing the API shape.
+//! 🤓 pricing order (legacy CART2 checklist): subtotal → discounts → shipping → tax. Discounts are not yet
+//! implemented (always 0). Shipping = the selected rate if it still quotes for the address (commercerack-shipping);
+//! tax = destination rates on subtotal (+ shipping where taxable) (commercerack-tax). No address → both 0.
 
 use chrono::{DateTime, Utc};
 use commercerack_core::{Address, Currency, Error, Money, money::parse_currency};
 use commercerack_db::{DbResultExt, Tx};
 use commercerack_inventory as inventory;
+use commercerack_shipping as shipping;
+use commercerack_tax as tax;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -47,6 +50,12 @@ pub struct Cart {
     pub status: String,
     pub lines: Vec<CartLine>,
     pub item_count: i64,
+    /// Sum of variant weight × quantity, grams.
+    pub weight_g: i64,
+    /// Selected rate (`PATCH {shipping_rate_id}`), re-quoted live; `null` if none or no longer available.
+    pub shipping_rate: Option<shipping::RateQuote>,
+    /// Breakdown of `totals.tax`.
+    pub tax_lines: Vec<tax::TaxLine>,
     pub totals: Totals,
     pub updated_at: DateTime<Utc>,
 }
@@ -71,20 +80,25 @@ pub struct CartPatch {
     pub email: Option<String>,
     #[validate(nested)]
     pub shipping_address: Option<Address>,
+    /// A `rate_id` from `GET /carts/{id}/shipping_rates`; must quote for the cart's address.
+    pub shipping_rate_id: Option<Uuid>,
 }
 
-/// Sum line totals with overflow checks. Empty → zero.
-pub fn totals(currency: Currency, lines: &[CartLine]) -> Result<Totals, Error> {
-    let subtotal = lines.iter().try_fold(Money::zero(currency), |acc, l| {
+/// Sum of line totals with overflow checks. Empty → zero.
+pub fn subtotal(currency: Currency, lines: &[CartLine]) -> Result<Money, Error> {
+    lines.iter().try_fold(Money::zero(currency), |acc, l| {
         acc.checked_add(l.line_total)
-    })?;
-    let zero = Money::zero(currency);
+    })
+}
+
+/// total = subtotal + shipping + tax (discount not yet implemented → 0).
+pub fn totals(subtotal: Money, shipping: Money, tax: Money) -> Result<Totals, Error> {
     Ok(Totals {
+        total: subtotal.checked_add(shipping)?.checked_add(tax)?,
         subtotal,
-        discount: zero,
-        shipping: zero,
-        tax: zero,
-        total: subtotal,
+        discount: Money::zero(subtotal.currency),
+        shipping,
+        tax,
     })
 }
 
@@ -95,6 +109,7 @@ struct CartRow {
     email: Option<String>,
     currency: String,
     shipping_address: Option<sqlx::types::Json<Address>>,
+    shipping_rate_id: Option<Uuid>,
     status: String,
     updated_at: DateTime<Utc>,
 }
@@ -131,9 +146,9 @@ pub async fn create(
 /// Load a cart. A cart bound to a customer is only visible to that customer.
 async fn row(tx: &mut Tx, id: Uuid, who: Option<Uuid>, lock: bool) -> Result<CartRow, Error> {
     let sql = if lock {
-        "SELECT id, customer_id, email::text AS email, currency, shipping_address, status, updated_at FROM carts WHERE id = $1 FOR UPDATE"
+        "SELECT id, customer_id, email::text AS email, currency, shipping_address, shipping_rate_id, status, updated_at FROM carts WHERE id = $1 FOR UPDATE"
     } else {
-        "SELECT id, customer_id, email::text AS email, currency, shipping_address, status, updated_at FROM carts WHERE id = $1"
+        "SELECT id, customer_id, email::text AS email, currency, shipping_address, shipping_rate_id, status, updated_at FROM carts WHERE id = $1"
     };
     let r: CartRow = sqlx::query_as(sql)
         .bind(id)
@@ -170,8 +185,8 @@ pub async fn get_for_checkout(tx: &mut Tx, id: Uuid, who: Option<Uuid>) -> Resul
 async fn build(tx: &mut Tx, r: CartRow) -> Result<Cart, Error> {
     let currency = parse_currency(&r.currency)?;
     #[allow(clippy::type_complexity)]
-    let lines: Vec<(Uuid, Uuid, String, String, String, Option<String>, i32, i64)> = sqlx::query_as(
-        "SELECT l.variant_id, p.id, p.title, p.handle::text, v.title, v.sku, l.quantity, v.price_minor \
+    let rows: Vec<(Uuid, Uuid, String, String, String, Option<String>, i32, i64, i32)> = sqlx::query_as(
+        "SELECT l.variant_id, p.id, p.title, p.handle::text, v.title, v.sku, l.quantity, v.price_minor, v.weight_g \
          FROM cart_lines l JOIN variants v ON v.id = l.variant_id JOIN products p ON p.id = v.product_id \
          WHERE l.cart_id = $1 ORDER BY l.created_at, l.variant_id",
     )
@@ -179,8 +194,12 @@ async fn build(tx: &mut Tx, r: CartRow) -> Result<Cart, Error> {
     .fetch_all(&mut **tx)
     .await
     .db()?;
-    let stock = inventory::sellable(tx, &lines.iter().map(|l| l.0).collect::<Vec<_>>()).await?;
-    let lines = lines
+    let stock = inventory::sellable(tx, &rows.iter().map(|l| l.0).collect::<Vec<_>>()).await?;
+    let weight_g = rows
+        .iter()
+        .map(|l| i64::from(l.8) * i64::from(l.6))
+        .sum::<i64>();
+    let lines = rows
         .into_iter()
         .map(
             |(
@@ -192,6 +211,7 @@ async fn build(tx: &mut Tx, r: CartRow) -> Result<Cart, Error> {
                 sku,
                 quantity,
                 price,
+                _weight,
             )| {
                 let unit_price = Money::new(price, currency);
                 Ok(CartLine {
@@ -209,14 +229,46 @@ async fn build(tx: &mut Tx, r: CartRow) -> Result<Cart, Error> {
             },
         )
         .collect::<Result<Vec<_>, Error>>()?;
+    let subtotal = subtotal(currency, &lines)?;
+    let address = r.shipping_address.map(|j| j.0);
+    let (shipping_rate, tax) = match &address {
+        Some(a) => {
+            let rate = match r.shipping_rate_id {
+                Some(sel) => quotes(tx, a, subtotal, weight_g)
+                    .await?
+                    .into_iter()
+                    .find(|q| q.rate_id == sel),
+                None => None,
+            };
+            let ship = rate.as_ref().map_or(Money::zero(currency), |q| q.price);
+            let rates = tax::repo::for_country(tx, &a.country).await?;
+            (
+                rate,
+                tax::compute(subtotal, ship, &a.country, &a.region, &rates)?,
+            )
+        }
+        None => (
+            None,
+            tax::Tax {
+                lines: vec![],
+                total: Money::zero(currency),
+            },
+        ),
+    };
+    let ship = shipping_rate
+        .as_ref()
+        .map_or(Money::zero(currency), |q| q.price);
     Ok(Cart {
         item_count: lines.iter().map(|l| i64::from(l.quantity)).sum(),
-        totals: totals(currency, &lines)?,
+        totals: totals(subtotal, ship, tax.total)?,
+        weight_g,
+        shipping_rate,
+        tax_lines: tax.lines,
         id: r.id,
         customer_id: r.customer_id,
         email: r.email,
         currency: r.currency,
-        shipping_address: r.shipping_address.map(|j| j.0),
+        shipping_address: address,
         status: r.status,
         lines,
         updated_at: r.updated_at,
@@ -291,18 +343,62 @@ pub async fn set_quantity(
     get(tx, id, who).await
 }
 
+async fn quotes(
+    tx: &mut Tx,
+    a: &Address,
+    subtotal: Money,
+    weight_g: i64,
+) -> Result<Vec<shipping::RateQuote>, Error> {
+    shipping::repo::quote_for(
+        tx,
+        &shipping::CartSummary {
+            subtotal,
+            weight_g,
+            country: a.country.clone(),
+            province: a.region.clone(),
+        },
+    )
+    .await
+}
+
+/// Rates available for the cart's current lines + shipping address, cheapest first.
+pub async fn shipping_rates(
+    tx: &mut Tx,
+    id: Uuid,
+    who: Option<Uuid>,
+) -> Result<Vec<shipping::RateQuote>, Error> {
+    let c = get(tx, id, who).await?;
+    let a = c
+        .shipping_address
+        .as_ref()
+        .ok_or_else(|| Error::invalid("shipping_address is required"))?;
+    quotes(tx, a, c.totals.subtotal, c.weight_g).await
+}
+
 pub async fn update(tx: &mut Tx, id: Uuid, who: Option<Uuid>, p: CartPatch) -> Result<Cart, Error> {
     p.validate()
         .map_err(|e| Error::invalid(e.to_string().replace('\n', "; ")))?;
     open_row(tx, id, who).await?;
-    sqlx::query("UPDATE carts SET email = coalesce($2, email), shipping_address = coalesce($3, shipping_address) WHERE id = $1")
-        .bind(id)
-        .bind(p.email.map(|e| e.trim().to_owned()))
-        .bind(p.shipping_address.map(sqlx::types::Json))
-        .execute(&mut **tx)
-        .await
-        .db()?;
-    get(tx, id, who).await
+    sqlx::query(
+        "UPDATE carts SET email = coalesce($2, email), shipping_address = coalesce($3, shipping_address), \
+         shipping_rate_id = coalesce($4, shipping_rate_id) WHERE id = $1",
+    )
+    .bind(id)
+    .bind(p.email.map(|e| e.trim().to_owned()))
+    .bind(p.shipping_address.map(sqlx::types::Json))
+    .bind(p.shipping_rate_id)
+    .execute(&mut **tx)
+    .await
+    .db()?;
+    let c = get(tx, id, who).await?;
+    if let Some(sel) = p.shipping_rate_id
+        && c.shipping_rate.as_ref().map(|q| q.rate_id) != Some(sel)
+    {
+        return Err(Error::invalid(
+            "shipping_rate_id is not available for this cart (needs shipping_address; see shipping_rates)",
+        ));
+    }
+    Ok(c)
 }
 
 pub async fn mark_completed(tx: &mut Tx, id: Uuid) -> Result<(), Error> {
@@ -344,16 +440,20 @@ mod tests {
     }
 
     #[test]
-    fn totals_sum_lines() {
-        let t = totals(Currency::USD, &[line(1999, 2), line(500, 1)]).expect("totals");
-        assert_eq!(t.subtotal.amount_minor, 4498);
-        assert_eq!(t.total.amount_minor, 4498);
+    fn totals_sum_lines_shipping_tax() {
+        let sub = subtotal(Currency::USD, &[line(1999, 2), line(500, 1)]).expect("subtotal");
+        assert_eq!(sub.amount_minor, 4498);
+        let usd = |m| Money::new(m, Currency::USD);
+        let t = totals(sub, usd(500), usd(999)).expect("totals");
         assert_eq!(
-            totals(Currency::USD, &[])
-                .expect("empty")
-                .total
-                .amount_minor,
-            0
+            (
+                t.shipping.amount_minor,
+                t.tax.amount_minor,
+                t.total.amount_minor
+            ),
+            (500, 999, 5997)
         );
+        assert_eq!(subtotal(Currency::USD, &[]).expect("empty").amount_minor, 0);
+        assert!(totals(sub, usd(i64::MAX), usd(0)).is_err());
     }
 }

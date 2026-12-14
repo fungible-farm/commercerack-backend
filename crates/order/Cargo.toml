@@ -19,6 +19,7 @@ chrono.workspace = true
 validator.workspace = true
 commercerack-cart.workspace = true
 commercerack-inventory.workspace = true
+commercerack-shipping.workspace = true
 commercerack-customer.workspace = true
 
 [dev-dependencies]
