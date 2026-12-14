@@ -17,6 +17,7 @@ Headless Shopify-alternative backend. No Perl/legacy compatibility; the Perl tre
 | tax | destination tax rates (country + province stack), half-even rounding; pure `compute()` |
 | cart | carts + lines priced server-side; selected shipping rate + tax in `totals` |
 | order | checkout → order snapshot, financial state machine, cancel, fulfill |
+| payments | Stripe PaymentIntents (card, Apple Pay, Google Pay), signed webhooks → `order::record_payment` (`docs/payments.md`) |
 | api | axum routers + utoipa OpenAPI |
 | server | `commercerack serve | migrate | bootstrap | openapi` |
 
@@ -49,7 +50,7 @@ sequenceDiagram
   SF->>API: POST /carts/{id}/checkout
   API->>DB: lock cart, reprice, inventory available→committed, insert order (one tx)
   API-->>SF: 201 Order (financial_status=pending)
-  SF->>API: POST /payments/intents {order_id}  (commercerack-payments, PR 5)
+  SF->>API: POST /payments/intents {order_id}  (amount = order total − paid)
   Note over API: Stripe webhook → order::record_payment → paid
 ```
 

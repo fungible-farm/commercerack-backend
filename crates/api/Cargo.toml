@@ -17,6 +17,7 @@ commercerack-tax.workspace = true
 commercerack-customer.workspace = true
 commercerack-cart.workspace = true
 commercerack-order.workspace = true
+commercerack-payments.workspace = true
 axum.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -32,6 +33,7 @@ validator.workspace = true
 chrono.workspace = true
 
 [dev-dependencies]
+wiremock.workspace = true
 http-body-util.workspace = true
 tower.workspace = true
 tokio.workspace = true
