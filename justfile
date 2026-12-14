@@ -59,3 +59,16 @@ demo-shop email="owner@example.com":
 
 docker-build:
     docker build -t commercerack:dev .
+
+# demo: forward Stripe test-mode webhooks to the local API (stripe CLI, `stripe login` once);
+# export the printed whsec_ as STRIPE_WEBHOOK_SECRET before `just serve`
+stripe-listen port="8080":
+    stripe listen --forward-to localhost:{{port}}/webhooks/stripe
+
+# demo: trigger a test-mode event through the listener (e.g. payment_intent.succeeded)
+stripe-trigger event="payment_intent.succeeded":
+    stripe trigger {{event}}
+
+# register a storefront domain for Apple Pay / Google Pay / Link (test key → sandbox; live key → both)
+payments-register-domain domain:
+    curl -sS https://api.stripe.com/v1/payment_method_domains -u "$STRIPE_SECRET_KEY:" -d "domain_name={{domain}}"

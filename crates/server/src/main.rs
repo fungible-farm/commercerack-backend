@@ -12,7 +12,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use commercerack_api::bootstrap::{NewShop, create_shop};
-use commercerack_api::{AppState, app};
+use commercerack_api::{AppState, app_with};
 use commercerack_core::config::Config;
 use commercerack_core::money::parse_currency;
 use tracing_subscriber::EnvFilter;
@@ -96,11 +96,12 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Serve => {
             let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
             tracing::info!(addr = %cfg.bind, "listening");
+            let payments = payments(&pool)?;
             let state = AppState {
                 pool,
                 cfg: Arc::new(cfg),
             };
-            axum::serve(listener, app(state))
+            axum::serve(listener, app_with(state, payments))
                 .with_graceful_shutdown(async {
                     let _ = tokio::signal::ctrl_c().await;
                 })
@@ -108,4 +109,20 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
     }
+}
+
+/// Stripe payments are optional: without `STRIPE_SECRET_KEY` the server runs without them.
+fn payments(pool: &sqlx::PgPool) -> anyhow::Result<Option<commercerack_payments::PaymentsState>> {
+    let cfg = commercerack_payments::Config::from_env().context("payments config")?;
+    if cfg.stripe_secret_key.is_empty() {
+        tracing::warn!("STRIPE_SECRET_KEY unset: payments routes not mounted");
+        return Ok(None);
+    }
+    if cfg.stripe_webhook_secret.is_empty() {
+        anyhow::bail!("STRIPE_WEBHOOK_SECRET is required when STRIPE_SECRET_KEY is set");
+    }
+    Ok(Some(commercerack_payments::PaymentsState::new(
+        pool.clone(),
+        cfg,
+    )?))
 }

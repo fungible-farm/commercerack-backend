@@ -649,6 +649,8 @@ async fn openapi_served(pool: PgPool) {
         "/admin/api/v1/shipping_zones/{id}",
         "/admin/api/v1/shipping_rates",
         "/admin/api/v1/tax_rates/{id}",
+        "/storefront/api/v1/payments/intents",
+        "/storefront/api/v1/payments/config",
     ] {
         assert!(paths.contains_key(p), "missing {p}");
     }
@@ -872,6 +874,52 @@ async fn shipping_and_tax_flow_into_checkout(pool: PgPool) {
     assert_eq!(s, StatusCode::CREATED, "{o}");
     assert_eq!(amounts(&o), [5000, 500, 1100, 6600]);
     assert_eq!(o["events"][0]["data"]["shipping_rate"]["name"], "Standard");
+
+    // payment: amount due = order total incl. shipping + tax (Stripe stubbed by wiremock)
+    let order_id = o["id"].as_str().expect("order id");
+    let stripe = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::path("/v1/payment_intents"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+            "id": "pi_e2e", "object": "payment_intent", "amount": 6600, "currency": "usd",
+            "client_secret": "pi_e2e_secret_x", "livemode": false, "status": "requires_payment_method",
+            "capture_method": "automatic", "confirmation_method": "automatic", "created": 1,
+            "metadata": {}, "payment_method_types": ["card"], "amount_capturable": 0, "amount_received": 0
+        })))
+        .mount(&stripe)
+        .await;
+    let pay = commercerack_payments::PaymentsState::new(
+        t.pool.clone(),
+        commercerack_payments::Config {
+            stripe_secret_key: "sk_test_x".into(),
+            stripe_publishable_key: "pk_test_x".into(),
+            stripe_webhook_secret: "whsec_x".into(),
+            stripe_api_base: Some(stripe.uri()),
+            payments_capture: None,
+        },
+    )
+    .expect("payments");
+    let app = commercerack_api::app_with(
+        AppState {
+            pool: t.pool.clone(),
+            cfg: Arc::new(Config::default()),
+        },
+        Some(pay),
+    );
+    let req = Request::post("/storefront/api/v1/payments/intents")
+        .header("x-shop-domain", "a.test")
+        .header("content-type", "application/json")
+        .body(Body::from(json!({ "order_id": order_id }).to_string()))
+        .expect("req");
+    let res = app.oneshot(req).await.expect("resp");
+    let st = res.status();
+    let body: Value =
+        serde_json::from_slice(&res.into_body().collect().await.expect("b").to_bytes())
+            .unwrap_or(Value::Null);
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["amount_minor"], 6600);
+    let sent = stripe.received_requests().await.expect("rec");
+    let form = String::from_utf8_lossy(&sent[0].body).into_owned();
+    assert!(form.split('&').any(|kv| kv == "amount=6600"), "{form}");
 }
 
 fn strs(v: &Value) -> Vec<String> {
@@ -1014,4 +1062,37 @@ async fn collection_order_and_search(pool: PgPool) {
         )
         .await;
     assert_eq!(b["items"], json!([]));
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn payments_mounted_only_when_configured(pool: PgPool) {
+    let state = AppState {
+        pool: pool.clone(),
+        cfg: Arc::new(Config::default()),
+    };
+    let get = |app: Router| async move {
+        let req = Request::get("/storefront/api/v1/payments/config")
+            .body(Body::empty())
+            .expect("req");
+        app.oneshot(req).await.expect("resp").status()
+    };
+    assert_eq!(get(app(state.clone())).await, StatusCode::NOT_FOUND);
+    let cfg = commercerack_payments::Config {
+        stripe_secret_key: "sk_test_123".into(),
+        stripe_publishable_key: "pk_test_123".into(),
+        stripe_webhook_secret: "whsec_x".into(),
+        ..Default::default()
+    };
+    let p = commercerack_payments::PaymentsState::new(pool, cfg).expect("payments");
+    let mounted = commercerack_api::app_with(state, Some(p));
+    assert_eq!(get(mounted.clone()).await, StatusCode::OK);
+    let hook = Request::post("/webhooks/stripe")
+        .header("stripe-signature", "t=1,v1=00")
+        .body(Body::from("{}"))
+        .expect("req");
+    assert_eq!(
+        mounted.oneshot(hook).await.expect("resp").status(),
+        StatusCode::BAD_REQUEST
+    );
 }
