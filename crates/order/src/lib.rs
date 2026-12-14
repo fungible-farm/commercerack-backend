@@ -544,6 +544,7 @@ pub async fn cancel(tx: &mut Tx, shop_id: Uuid, id: Uuid, reason: &str) -> Resul
     }
     let qty = open_qty(tx, id).await?;
     inventory::release(tx, shop_id, &qty, &format!("order:{id}")).await?;
+    discount::repo::release_order(tx, id).await?;
     // gift card tender goes back to the cards; card/wallet money is refunded via the provider
     let credited = giftcard::repo::refund_order(tx, shop_id, id).await?;
     let fin = if credited > 0 {

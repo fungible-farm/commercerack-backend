@@ -279,3 +279,25 @@ pub async fn redeem(
         Err(e) => Err(commercerack_db::map_err(e)),
     }
 }
+
+/// Cancel: give the order's uses back (usage count and the once-per-customer slot). Returns how many
+/// redemptions were released. Idempotent (a second call finds none).
+pub async fn release_order(tx: &mut Tx, order_id: Uuid) -> Result<u64, Error> {
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "DELETE FROM discount_redemptions WHERE order_id = $1 RETURNING discount_id",
+    )
+    .bind(order_id)
+    .fetch_all(&mut **tx)
+    .await
+    .db()?;
+    for id in &ids {
+        sqlx::query(
+            "UPDATE discount_codes SET usage_count = usage_count - 1 WHERE id = $1 AND usage_count > 0",
+        )
+        .bind(id)
+        .execute(&mut **tx)
+        .await
+        .db()?;
+    }
+    Ok(ids.len() as u64)
+}

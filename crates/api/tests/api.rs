@@ -1949,3 +1949,83 @@ async fn zero_total_order_is_paid_at_checkout(pool: PgPool) {
     let oid = o["id"].as_str().expect("id");
     assert_eq!(t.outbox(oid).await, ["order.created", "order.paid"]);
 }
+
+/// Review (left-over K6): cancelling an order gives its discount use back (usage count and the
+/// once-per-customer slot), so a cancelled or expired order does not burn a limited code.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn cancel_gives_discount_use_back(pool: PgPool) {
+    let t = T::new(pool).await;
+    let tok = t.admin("shop-a").await;
+    let p = t.product(&tok).await;
+    let small = p["variants"][0]["id"].as_str().expect("v").to_owned();
+    let (s, d) = t
+        .call(
+            "POST",
+            "/admin/api/v1/discount_codes",
+            None,
+            Some(&tok),
+            Some(json!({"code": "ONE", "kind": "fixed", "value": 100, "usage_limit": 1, "once_per_customer": true})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{d}");
+    let order_with_code = || {
+        let t = &t;
+        let small = small.clone();
+        async move {
+            let cart = t.cart("a.test", None, &small, 1).await;
+            let (s, c) = t
+                .call(
+                    "POST",
+                    &format!("/storefront/api/v1/carts/{cart}/discount_codes"),
+                    Some("a.test"),
+                    None,
+                    Some(json!({"code": "ONE"})),
+                )
+                .await;
+            assert_eq!(s, StatusCode::OK, "{c}");
+            t.call(
+                "POST",
+                &format!("/storefront/api/v1/carts/{cart}/checkout"),
+                Some("a.test"),
+                None,
+                None,
+            )
+            .await
+        }
+    };
+    let (s, o) = order_with_code().await;
+    assert_eq!(s, StatusCode::CREATED, "{o}");
+    let (s, c) = t
+        .call(
+            "POST",
+            &format!(
+                "/admin/api/v1/orders/{}/cancel",
+                o["id"].as_str().expect("id")
+            ),
+            None,
+            Some(&tok),
+            Some(json!({"reason": "test"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{c}");
+    let (_, d) = t
+        .call(
+            "GET",
+            &format!(
+                "/admin/api/v1/discount_codes/{}",
+                d["id"].as_str().expect("id")
+            ),
+            None,
+            Some(&tok),
+            None,
+        )
+        .await;
+    assert_eq!(d["usage_count"], 0, "{d}");
+    let (s, o2) = order_with_code().await;
+    assert_eq!(
+        s,
+        StatusCode::CREATED,
+        "same email may use the code again: {o2}"
+    );
+}
