@@ -10,7 +10,9 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use commercerack_core::new_id;
 use commercerack_db::MIGRATOR;
+use commercerack_order::PaymentEvent;
 use commercerack_payments::ledger::{self, NewIntent};
+use commercerack_payments::status::{Transition, Txn, TxnKind, TxnStatus};
 use commercerack_payments::{Config, PaymentsState, storefront_routes, webhook_routes};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -147,9 +149,10 @@ fn object(name: &str) -> Value {
     serde_json::from_str(&std::fs::read_to_string(p).expect("fixture")).expect("json")
 }
 
-fn pi(status: &str) -> Value {
+fn pi(t: &T, status: &str) -> Value {
     let mut o = object("payment_intent");
     o["id"] = json!(PI);
+    o["metadata"] = json!({ "shop_id": t.shop, "order_id": t.order });
     o["status"] = json!(status);
     o["amount"] = json!(1999);
     o["amount_received"] = json!(if status == "succeeded" { 1999 } else { 0 });
@@ -183,7 +186,7 @@ fn intent_req(order: Uuid) -> Request<Body> {
 #[ignore = "needs DATABASE_URL"]
 async fn bad_signature_is_rejected(pool: PgPool) {
     let t = setup(pool).await;
-    let p = event("evt_1", "payment_intent.succeeded", pi("succeeded"));
+    let p = event("evt_1", "payment_intent.succeeded", pi(&t, "succeeded"));
     let (code, _) = t.hook(&p, "whsec_wrong").await;
     assert_eq!(code, StatusCode::BAD_REQUEST);
     assert_eq!(t.order_fin().await.0, "pending");
@@ -193,7 +196,7 @@ async fn bad_signature_is_rejected(pool: PgPool) {
 #[ignore = "needs DATABASE_URL"]
 async fn succeeded_pays_order_and_replay_is_duplicate(pool: PgPool) {
     let t = setup(pool).await;
-    let p = event("evt_1", "payment_intent.succeeded", pi("succeeded"));
+    let p = event("evt_1", "payment_intent.succeeded", pi(&t, "succeeded"));
     let (code, body) = t.hook(&p, WHSEC).await;
     assert_eq!(code, StatusCode::OK, "{body}");
     assert_eq!(body["result"]["applied"], "updated");
@@ -213,13 +216,13 @@ async fn succeeded_pays_order_and_replay_is_duplicate(pool: PgPool) {
 async fn late_processing_does_not_leave_succeeded(pool: PgPool) {
     let t = setup(pool).await;
     t.hook(
-        &event("evt_1", "payment_intent.succeeded", pi("succeeded")),
+        &event("evt_1", "payment_intent.succeeded", pi(&t, "succeeded")),
         WHSEC,
     )
     .await;
     let (_, body) = t
         .hook(
-            &event("evt_2", "payment_intent.processing", pi("processing")),
+            &event("evt_2", "payment_intent.processing", pi(&t, "processing")),
             WHSEC,
         )
         .await;
@@ -231,7 +234,7 @@ async fn late_processing_does_not_leave_succeeded(pool: PgPool) {
 #[ignore = "needs DATABASE_URL"]
 async fn decline_is_ledgered_and_order_stays_pending(pool: PgPool) {
     let t = setup(pool).await;
-    let mut o = pi("requires_payment_method");
+    let mut o = pi(&t, "requires_payment_method");
     o["last_payment_error"] = json!({"type": "card_error", "code": "card_declined", "decline_code": "insufficient_funds"});
     t.hook(&event("evt_1", "payment_intent.payment_failed", o), WHSEC)
         .await;
@@ -248,12 +251,13 @@ async fn decline_is_ledgered_and_order_stays_pending(pool: PgPool) {
 async fn cumulative_refunds_become_order_increments(pool: PgPool) {
     let t = setup(pool).await;
     t.hook(
-        &event("evt_1", "payment_intent.succeeded", pi("succeeded")),
+        &event("evt_1", "payment_intent.succeeded", pi(&t, "succeeded")),
         WHSEC,
     )
     .await;
     let mut c = object("charge");
     c["payment_intent"] = json!(PI);
+    c["metadata"] = json!({ "shop_id": t.shop }); // Stripe copies PI metadata to its Charge
     c["amount_refunded"] = json!(500);
     t.hook(&event("evt_2", "charge.refunded", c.clone()), WHSEC)
         .await;
@@ -275,25 +279,54 @@ async fn cumulative_refunds_become_order_increments(pool: PgPool) {
 #[sqlx::test(migrator = "MIGRATOR")]
 #[ignore = "needs DATABASE_URL"]
 async fn lost_dispute_refunds_order(pool: PgPool) {
+    // Disputes carry no metadata; the handler resolves the shop via Stripe, so drive the ledger directly.
     let t = setup(pool).await;
     t.hook(
-        &event("evt_1", "payment_intent.succeeded", pi("succeeded")),
+        &event("evt_1", "payment_intent.succeeded", pi(&t, "succeeded")),
         WHSEC,
     )
     .await;
-    let mut d = object("dispute");
-    d["payment_intent"] = json!(PI);
-    d["amount"] = json!(1999);
-    t.hook(&event("evt_2", "charge.dispute.created", d.clone()), WHSEC)
-        .await;
+    let dispute = |n: &str, status: TxnStatus| Transition {
+        stripe_intent_id: PI.into(),
+        shop_id: None,
+        status: None,
+        txn: Some(Txn {
+            kind: TxnKind::Dispute,
+            status,
+            amount_minor: 1999,
+            currency: "USD".into(),
+            stripe_object_id: format!("dp_{n}"),
+            failure_code: None,
+        }),
+    };
+    let r = ledger::apply_event(
+        &t.pool,
+        t.shop,
+        "evt_2",
+        "charge.dispute.created",
+        &dispute("1", TxnStatus::Pending),
+    )
+    .await
+    .expect("apply");
+    assert_eq!(r.order_event, None);
     assert_eq!(
         t.order_fin().await.0,
         "paid",
         "open dispute changes nothing yet"
     );
-    d["status"] = json!("lost");
-    t.hook(&event("evt_3", "charge.dispute.closed", d), WHSEC)
-        .await;
+    let r = ledger::apply_event(
+        &t.pool,
+        t.shop,
+        "evt_3",
+        "charge.dispute.closed",
+        &dispute("1", TxnStatus::Failure),
+    )
+    .await
+    .expect("apply");
+    assert_eq!(
+        r.order_event,
+        Some(PaymentEvent::Refunded { amount_minor: 1999 })
+    );
     assert_eq!(t.order_fin().await, ("refunded".into(), 1999, 1999));
 }
 
@@ -301,15 +334,25 @@ async fn lost_dispute_refunds_order(pool: PgPool) {
 #[ignore = "needs DATABASE_URL"]
 async fn unknown_intent_and_unrelated_events_are_ignored(pool: PgPool) {
     let t = setup(pool).await;
-    let mut o = pi("succeeded");
+    let mut o = pi(&t, "succeeded");
     o["id"] = json!("pi_not_ours");
     let (code, body) = t
         .hook(&event("evt_1", "payment_intent.succeeded", o), WHSEC)
         .await;
-    assert_eq!(code, StatusCode::OK);
+    assert_eq!(code, StatusCode::OK, "{body}");
     assert_eq!(body["result"]["applied"], "unknown_intent");
+    // metadata naming another shop cannot reach this shop's intent (RLS)
+    let other = new_id();
+    add_shop(&t.pool, other, "other").await;
+    let mut o = pi(&t, "succeeded");
+    o["metadata"] = json!({ "shop_id": other });
     let (_, body) = t
-        .hook(&event("evt_2", "charge.succeeded", object("charge")), WHSEC)
+        .hook(&event("evt_2", "payment_intent.succeeded", o), WHSEC)
+        .await;
+    assert_eq!(body["result"]["applied"], "unknown_intent");
+    assert_eq!(t.order_fin().await.0, "pending");
+    let (_, body) = t
+        .hook(&event("evt_3", "charge.succeeded", object("charge")), WHSEC)
         .await;
     assert_eq!(body["result"], Value::Null);
 }
@@ -370,7 +413,7 @@ async fn create_intent_against_stripe_mock(pool: PgPool) {
     assert_eq!(body["currency"], "USD");
     // paid orders are not payable
     t.hook(
-        &event("evt_9", "payment_intent.succeeded", pi("succeeded")),
+        &event("evt_9", "payment_intent.succeeded", pi(&t, "succeeded")),
         WHSEC,
     )
     .await;

@@ -96,6 +96,9 @@ pub struct Txn {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Transition {
     pub stripe_intent_id: String,
+    /// Tenant from `metadata.shop_id` (set at intent creation; Stripe copies it to the Charge).
+    /// `None` for disputes: resolve by retrieving the PaymentIntent.
+    pub shop_id: Option<uuid::Uuid>,
     /// New intent status when the event carries the intent itself.
     pub status: Option<IntentStatus>,
     pub txn: Option<Txn>,
@@ -125,6 +128,10 @@ pub fn order_event(x: &Txn, prev_amount_minor: i64) -> Option<PaymentEvent> {
         }
         _ => None,
     }
+}
+
+fn shop(meta: &std::collections::HashMap<String, String>) -> Option<uuid::Uuid> {
+    meta.get("shop_id").and_then(|s| s.parse().ok())
 }
 
 fn upper(c: &impl ToString) -> String {
@@ -201,6 +208,7 @@ pub fn from_intent(pi: &PaymentIntent) -> Option<Transition> {
     };
     Some(Transition {
         stripe_intent_id: obj,
+        shop_id: shop(&pi.metadata),
         status: Some(status),
         txn: t,
     })
@@ -219,6 +227,7 @@ pub fn from_event(obj: &stripe_webhook::EventObject) -> Option<Transition> {
         | E::PaymentIntentAmountCapturableUpdated(p) => from_intent(p),
         E::ChargeRefunded(c) => Some(Transition {
             stripe_intent_id: c.payment_intent.as_ref()?.id().to_string(),
+            shop_id: shop(&c.metadata),
             status: None,
             txn: Some(Txn {
                 kind: TxnKind::Refund,
@@ -232,6 +241,7 @@ pub fn from_event(obj: &stripe_webhook::EventObject) -> Option<Transition> {
         E::ChargeDisputeCreated(d) | E::ChargeDisputeUpdated(d) | E::ChargeDisputeClosed(d) => {
             Some(Transition {
                 stripe_intent_id: d.payment_intent.as_ref()?.id().to_string(),
+                shop_id: None, // disputes carry no PI metadata: resolved by retrieving the intent
                 status: None,
                 txn: Some(Txn {
                     kind: TxnKind::Dispute,

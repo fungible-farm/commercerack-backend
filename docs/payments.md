@@ -23,11 +23,11 @@ sequenceDiagram
     B->>A: POST /storefront/api/v1/payments/intents {order_id} (X-Shop-Domain / Host)
     A->>O: amount_due(tx, order_id)
     A->>S: create PaymentIntent (idempotency key crk-order-amount-currency)
-    A->>DB: payment_intents + stripe_intent_routes
+    A->>DB: payment_intents (metadata.shop_id/order_id set on the intent)
     A-->>B: client_secret
     B->>S: stripe.confirmPayment (card / Apple Pay / Google Pay)
     S->>A: POST /webhooks/stripe (signed)
-    A->>DB: route → shop, tenant_tx: stripe_events de-dup, intent status, payment_transactions
+    A->>DB: tenant_tx(metadata.shop_id): stripe_events de-dup, intent (RLS-checked), payment_transactions
     A->>O: record_payment(tx, PaymentEvent) → orders.financial_status
 ```
 
@@ -59,8 +59,11 @@ The tenant comes from the `commercerack_auth::Shop` extractor (`X-Shop-Domain`, 
 |---|---|---|
 | `payment_intents` | yes | One row per Stripe intent: `order_id` (FK orders), amount, currency, `status` enum, livemode |
 | `payment_transactions` | yes | Ledger rows: `kind` ∈ authorization/sale/capture/void/refund/dispute, `status` ∈ pending/success/failure. Unique on `(stripe_object_id, kind)`, so cumulative refunds and disputes upsert |
-| `stripe_intent_routes` | no | `pi_…` → `shop_id`. Webhooks resolve the tenant here before opening `tenant_tx` |
 | `stripe_events` | no | Webhook idempotency (`evt_…`) |
+
+Tenant resolution for webhooks: `metadata.shop_id` is set on every intent, and Stripe copies it to the
+Charge. Disputes carry no metadata, so the handler retrieves the PaymentIntent. The intent must then exist
+under that shop's RLS. If it doesn't, the event is ignored as `unknown_intent`. No table crosses tenants.
 
 ## Status rules (`src/status.rs`)
 

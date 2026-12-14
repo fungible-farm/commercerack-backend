@@ -645,8 +645,43 @@ async fn openapi_served(pool: PgPool) {
         "/admin/api/v1/products",
         "/storefront/api/v1/carts/{id}/checkout",
         "/storefront/api/v1/products/{handle}",
+        "/storefront/api/v1/payments/intents",
+        "/storefront/api/v1/payments/config",
     ] {
         assert!(paths.contains_key(p), "missing {p}");
     }
     assert!(spec["components"]["schemas"]["Money"].is_object());
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn payments_mounted_only_when_configured(pool: PgPool) {
+    let state = AppState {
+        pool: pool.clone(),
+        cfg: Arc::new(Config::default()),
+    };
+    let get = |app: Router| async move {
+        let req = Request::get("/storefront/api/v1/payments/config")
+            .body(Body::empty())
+            .expect("req");
+        app.oneshot(req).await.expect("resp").status()
+    };
+    assert_eq!(get(app(state.clone())).await, StatusCode::NOT_FOUND);
+    let cfg = commercerack_payments::Config {
+        stripe_secret_key: "sk_test_123".into(),
+        stripe_publishable_key: "pk_test_123".into(),
+        stripe_webhook_secret: "whsec_x".into(),
+        ..Default::default()
+    };
+    let p = commercerack_payments::PaymentsState::new(pool, cfg).expect("payments");
+    let mounted = commercerack_api::app_with(state, Some(p));
+    assert_eq!(get(mounted.clone()).await, StatusCode::OK);
+    let hook = Request::post("/webhooks/stripe")
+        .header("stripe-signature", "t=1,v1=00")
+        .body(Body::from("{}"))
+        .expect("req");
+    assert_eq!(
+        mounted.oneshot(hook).await.expect("resp").status(),
+        StatusCode::BAD_REQUEST
+    );
 }
