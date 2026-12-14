@@ -2268,3 +2268,46 @@ async fn checkout_does_not_serialise_on_shop_row(pool: PgPool) {
     nums.sort_unstable();
     assert_eq!(nums, [1001, 1002], "numbers stay gapless");
 }
+
+/// Owner request: `commercerack bootstrap --if-missing` is idempotent, so a demo can run it on every
+/// start (no separate build/setup stage). An existing handle returns its id and changes nothing.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn bootstrap_if_missing_is_idempotent(pool: PgPool) {
+    use commercerack_api::bootstrap::ensure_shop;
+    let s = NewShop {
+        handle: "demo",
+        name: "Demo",
+        currency: Currency::USD,
+        domain: "localhost",
+        owner_email: "owner@x.test",
+        owner_password: PW,
+    };
+    let (id, created) = ensure_shop(&pool, &s).await.expect("first");
+    assert!(created);
+    let other = NewShop {
+        owner_password: "a-different-password",
+        ..s
+    };
+    let (again, created) = ensure_shop(&pool, &other).await.expect("second");
+    assert_eq!((again, created), (id, false));
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM shops")
+        .fetch_one(&pool)
+        .await
+        .expect("n");
+    assert_eq!(n, 1);
+    let t = T {
+        app: app(AppState::new(pool, mem_cfg()).expect("state")),
+        pool: sqlx::PgPool::connect_lazy("postgres://unused@localhost/x").expect("lazy"),
+    };
+    let (st, v) = t
+        .call(
+            "POST",
+            "/admin/api/v1/auth/login",
+            None,
+            None,
+            Some(json!({"shop": "demo", "email": "owner@x.test", "password": PW})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "owner password unchanged: {v}");
+}
