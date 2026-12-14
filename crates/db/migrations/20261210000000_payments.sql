@@ -1,4 +1,6 @@
 -- Payments: Stripe PaymentIntents (card, Apple Pay, Google Pay). Owned by crates/payments.
+-- 🤓 webhooks find the tenant from Stripe metadata.shop_id (PI, copied to its Charge; disputes via PI lookup),
+-- then confirm the intent exists under RLS. No cross-tenant routing table.
 CREATE TYPE payment_intent_status AS ENUM
   ('requires_payment_method', 'requires_action', 'processing', 'requires_capture', 'succeeded', 'canceled');
 CREATE TYPE payment_transaction_kind AS ENUM ('authorization', 'sale', 'capture', 'void', 'refund', 'dispute');
@@ -38,12 +40,6 @@ CREATE TABLE payment_transactions (
 );
 CREATE INDEX payment_transactions_intent ON payment_transactions (payment_intent_id);
 SELECT crk_enable_tenant_rls('payment_transactions');
-
--- Not RLS (like shop_domains): a webhook knows only the Stripe id until the tenant is resolved.
-CREATE TABLE stripe_intent_routes (
-    stripe_intent_id text PRIMARY KEY,
-    shop_id          uuid NOT NULL REFERENCES shops(id) ON DELETE CASCADE
-);
 
 -- Not RLS: webhook idempotency, Stripe event ids are global. Stripe delivers at-least-once.
 CREATE TABLE stripe_events (

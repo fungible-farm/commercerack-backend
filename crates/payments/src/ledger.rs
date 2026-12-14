@@ -58,7 +58,7 @@ pub async fn order_intents(tx: &mut Tx, order_id: Id) -> Result<Vec<IntentStatus
         .db()
 }
 
-/// Insert the intent + its webhook route; no-op on Stripe idempotent replay.
+/// Insert the intent; no-op on Stripe idempotent replay.
 pub async fn insert_intent(pool: &PgPool, i: &NewIntent) -> Result<(), Error> {
     let mut tx = tenant_tx(pool, i.shop_id).await.db()?;
     sqlx::query(
@@ -75,33 +75,20 @@ pub async fn insert_intent(pool: &PgPool, i: &NewIntent) -> Result<(), Error> {
     .execute(&mut *tx)
     .await
     .db()?;
-    sqlx::query("INSERT INTO stripe_intent_routes (stripe_intent_id, shop_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
-        .bind(&i.stripe_intent_id)
-        .bind(i.shop_id)
-        .execute(&mut *tx)
-        .await
-        .db()?;
     tx.commit().await.db()
 }
 
 /// Atomically: de-dup the event, move the intent forward, upsert the ledger row and report the
 /// implied `PaymentEvent` to commercerack-order (`record_payment`).
+/// `shop_id` comes from Stripe metadata (signed event or API lookup); the intent must still exist
+/// under that tenant's RLS, otherwise the event is not ours.
 pub async fn apply_event(
     pool: &PgPool,
+    shop_id: Id,
     event_id: &str,
     event_type: &str,
     t: &Transition,
 ) -> Result<EventResult, Error> {
-    let shop: Option<Id> =
-        sqlx::query_scalar("SELECT shop_id FROM stripe_intent_routes WHERE stripe_intent_id = $1")
-            .bind(&t.stripe_intent_id)
-            .fetch_optional(pool)
-            .await
-            .db()?;
-    let Some(shop_id) = shop else {
-        // not ours (other platform/app on the same account, or created outside this API)
-        return Ok(EventResult::only(Applied::UnknownIntent));
-    };
     let mut tx = tenant_tx(pool, shop_id).await.db()?;
     let fresh = sqlx::query(
         "INSERT INTO stripe_events (id, event_type) VALUES ($1, $2) ON CONFLICT DO NOTHING",
@@ -116,13 +103,16 @@ pub async fn apply_event(
     if !fresh {
         return Ok(EventResult::only(Applied::Duplicate));
     }
-    let (intent_id, order_id, current): (Id, Id, IntentStatus) = sqlx::query_as(
+    let row: Option<(Id, Id, IntentStatus)> = sqlx::query_as(
         "SELECT id, order_id, status FROM payment_intents WHERE stripe_intent_id = $1 FOR UPDATE",
     )
     .bind(&t.stripe_intent_id)
-    .fetch_one(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await
     .db()?;
+    let Some((intent_id, order_id, current)) = row else {
+        return Ok(EventResult::only(Applied::UnknownIntent)); // rollback: event not recorded
+    };
     let mut changed = false;
     if let Some(new) = t.status.filter(|n| current.can_transition(*n)) {
         sqlx::query("UPDATE payment_intents SET status = $2 WHERE id = $1")

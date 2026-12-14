@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use stripe::{Client, IdempotencyKey, RequestStrategy, StripeRequest};
 use stripe_core::payment_intent::{
-    CreatePaymentIntent, CreatePaymentIntentAutomaticPaymentMethods,
+    CreatePaymentIntent, CreatePaymentIntentAutomaticPaymentMethods, RetrievePaymentIntent,
 };
 use stripe_shared::{PaymentIntent, PaymentIntentCaptureMethod};
 use stripe_webhook::Webhook;
@@ -58,8 +58,13 @@ impl FromRef<PaymentsState> for PgPool {
 
 type St = State<PaymentsState>;
 
+/// Spec for the storefront routes (paths relative to the nest point). Usable without state,
+/// e.g. `spec.nest("/storefront/api/v1/payments", PaymentsApi::openapi())`.
 #[derive(OpenApi)]
-#[openapi(tags((name = "payments", description = "Stripe: card, Apple Pay, Google Pay")))]
+#[openapi(
+    paths(get_config, create_intent),
+    tags((name = "payments", description = "Stripe: card, Apple Pay, Google Pay"))
+)]
 pub struct PaymentsApi;
 
 /// `GET /config`, `POST /intents`. Nest at `/storefront/api/v1/payments`.
@@ -210,7 +215,32 @@ async fn webhook(State(st): St, headers: HeaderMap, body: Bytes) -> Response {
     let Some(t) = status::from_event(&event.data.object) else {
         return Json(serde_json::json!({ "result": null })).into_response(); // ignored event type
     };
-    match ledger::apply_event(&st.0.pool, event.id.as_str(), event.type_.as_str(), &t).await {
+    let shop_id = match t.shop_id {
+        Some(s) => Some(s),
+        None => match RetrievePaymentIntent::new(t.stripe_intent_id.as_str())
+            .send(&st.0.stripe)
+            .await
+        {
+            Ok(pi) => pi.metadata.get("shop_id").and_then(|s| s.parse().ok()),
+            Err(e) => {
+                tracing::error!(error = %e, "stripe retrieve intent");
+                return Error::Internal("stripe".into()).into_response(); // 5xx → Stripe retries
+            }
+        },
+    };
+    let Some(shop_id) = shop_id else {
+        return Json(serde_json::json!({ "result": { "applied": "unknown_intent" } }))
+            .into_response();
+    };
+    match ledger::apply_event(
+        &st.0.pool,
+        shop_id,
+        event.id.as_str(),
+        event.type_.as_str(),
+        &t,
+    )
+    .await
+    {
         Ok(r) => {
             tracing::info!(event = event.id.as_str(), intent = %t.stripe_intent_id, ?r, "webhook");
             Json(serde_json::json!({ "result": r })).into_response()
