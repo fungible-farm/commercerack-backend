@@ -193,11 +193,37 @@ pub async fn checkout(
     cart::mark_completed(tx, cart_id).await?;
     let placed = emit(tx, shop_id, Topic::OrderCreated, id).await?;
     pay_with_gift_cards(tx, shop_id, id, &c.gift_cards).await?;
-    if c.gift_cards.is_empty() {
+    let free = t.total.amount_minor == 0;
+    if free {
+        settle_zero_total(tx, shop_id, id).await?;
+    }
+    if c.gift_cards.is_empty() && !free {
         Ok(placed)
     } else {
         get(tx, id).await
     }
+}
+
+/// Nothing to collect (100 % discount, free shipping): the order is paid at checkout and `order.paid`
+/// fires. The state machine rejects `Captured{0}`, so this is its own timeline entry.
+async fn settle_zero_total(tx: &mut Tx, shop_id: Uuid, id: Uuid) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE orders SET financial_status = 'paid' WHERE id = $1 AND financial_status = 'pending' AND total_minor = 0",
+    )
+    .bind(id)
+    .execute(&mut **tx)
+    .await
+    .db()?;
+    event(
+        tx,
+        shop_id,
+        id,
+        "payment",
+        serde_json::json!({ "event": { "type": "zero_total" }, "reference": "zero_total", "outcome": "paid" }),
+    )
+    .await?;
+    emit(tx, shop_id, Topic::OrderPaid, id).await?;
+    Ok(())
 }
 
 /// Debit the cart's gift cards (row-locked, so concurrent orders never overspend a card) and record
