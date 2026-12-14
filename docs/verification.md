@@ -10,7 +10,7 @@ Each layer proves something the others cannot. Every step is a `just` recipe; CI
 | sqlx DB tests | `just api-test` (`#[sqlx::test] #[ignore]`, fresh DB per test) | SQL, RLS tenant isolation (also as a **non-superuser** login role), checkout locking/oversell and lock scope (`lock_timeout` probe), search + collection ordering, HTTP contract, outbox atomicity + SKIP LOCKED relay, apalis email delivery (lettre stub), Stripe via wiremock (intents, cancel, auto-refund), media upload/serve, discount usage + gift card races, unpaid-order expiry, rate limits | browser/frontend behaviour, real SMTP/S3/Stripe, multi-replica rate limits |
 | cargo-mutants | `just mutants`, `just mutants-diff base=<ref>` | the tests above actually *detect* deliberate defects (not just execute the code) | correctness of the spec itself |
 | e2e harness | anycommerce frontend harness + rust-anything replay | the storefront/admin UI works against this API end to end; recorded traffic replays unchanged | internals |
-| adversarial review | `just review-council`, `just gauntlet` (Claude Code headless → `reviews/`); CI `review.yml` on dispatch or PR label `review` when `ANTHROPIC_API_KEY` is set. Findings → test → fix: `docs/review-log.md` | spec gaps, security and design issues no test was written for | — |
+| adversarial review | `just review-council`, `just gauntlet` (Claude Code headless → `reviews/`); CI `review.yml` (review-council only) on `workflow_dispatch` from the default branch with a PR number, when `ANTHROPIC_API_KEY` is set; the gauntlet (needs Bash) runs locally only. Findings → test → fix: `docs/review-log.md` | spec gaps, security and design issues no test was written for | — |
 
 ## Property tests
 
