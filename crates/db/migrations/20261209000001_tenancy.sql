@@ -3,10 +3,10 @@ CREATE EXTENSION IF NOT EXISTS citext;
 
 -- 🤓 crk_app: unprivileged role the API assumes per request (SET LOCAL ROLE) so RLS applies even when
 -- the login user owns the tables. Roles are cluster-global → guard for re-runs (sqlx::test makes many DBs).
+-- Concurrent migrations (parallel sqlx::test DBs) can race on CREATE ROLE → swallow the duplicate.
 DO $$ BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'crk_app') THEN
-        CREATE ROLE crk_app NOLOGIN;
-    END IF;
+    CREATE ROLE crk_app NOLOGIN;
+EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL;
 END $$;
 GRANT USAGE ON SCHEMA public TO crk_app;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO crk_app;
