@@ -506,7 +506,6 @@ name = "commercerack-cart"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "commercerack-catalog",
  "commercerack-core",
  "commercerack-db",
  "commercerack-inventory",
