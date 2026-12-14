@@ -8,6 +8,7 @@ use commercerack_cart as cart;
 use commercerack_core::{Address, Currency, Error, Money, money::parse_currency, new_id};
 use commercerack_customer as customer;
 use commercerack_db::{DbResultExt, Tx};
+use commercerack_events::{self as events, Topic};
 use commercerack_inventory as inventory;
 use commercerack_shipping as shipping;
 use serde::{Deserialize, Serialize};
@@ -195,7 +196,14 @@ pub async fn checkout(
     )
     .await?;
     cart::mark_completed(tx, cart_id).await?;
-    get(tx, id).await
+    emit(tx, shop_id, Topic::OrderCreated, id).await
+}
+
+/// Load the order and append it to the outbox under `topic` (same tx as the change).
+async fn emit(tx: &mut Tx, shop_id: Uuid, topic: Topic, id: Uuid) -> Result<Order, Error> {
+    let o = get(tx, id).await?;
+    events::publish(tx, shop_id, topic, id, &o).await?;
+    Ok(o)
 }
 
 async fn insert_lines(
@@ -461,7 +469,7 @@ pub async fn cancel(tx: &mut Tx, shop_id: Uuid, id: Uuid, reason: &str) -> Resul
         serde_json::json!({ "reason": reason }),
     )
     .await?;
-    get(tx, id).await
+    emit(tx, shop_id, Topic::OrderCancelled, id).await
 }
 
 /// Fulfill every remaining line (single shipment). Partial fulfillments come with the fulfillments table.
@@ -498,7 +506,7 @@ pub async fn fulfill(
         serde_json::json!({ "tracking": tracking }),
     )
     .await?;
-    get(tx, id).await
+    emit(tx, shop_id, Topic::OrderFulfilled, id).await
 }
 
 /// Amount still to collect, for payment providers (`OrderAmounts` in commercerack-payments).
@@ -547,5 +555,38 @@ pub async fn record_payment(
         serde_json::json!({ "event": ev, "reference": reference, "outcome": out }),
     )
     .await?;
+    if becomes_paid(fin.status, out) {
+        emit(tx, shop_id, Topic::OrderPaid, id).await?;
+    }
     Ok(out)
+}
+
+/// `order.paid` fires once: on the transition into `paid`, not on later events while paid.
+#[must_use]
+pub fn becomes_paid(before: FinancialStatus, out: Outcome) -> bool {
+    matches!(out, Outcome::Applied(f) if f.status == FinancialStatus::Paid && before != FinancialStatus::Paid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FinancialStatus as S, Outcome, becomes_paid, state::Fin};
+
+    fn applied(status: S) -> Outcome {
+        Outcome::Applied(Fin {
+            status,
+            total_minor: 10,
+            paid_minor: 10,
+            refunded_minor: 0,
+        })
+    }
+
+    #[test]
+    fn paid_event_only_on_transition_into_paid() {
+        assert!(becomes_paid(S::Pending, applied(S::Paid)));
+        assert!(becomes_paid(S::PartiallyPaid, applied(S::Paid)));
+        assert!(!becomes_paid(S::Paid, applied(S::Paid)));
+        assert!(!becomes_paid(S::Pending, applied(S::PartiallyPaid)));
+        assert!(!becomes_paid(S::Pending, Outcome::Rejected));
+        assert!(!becomes_paid(S::Pending, Outcome::Ignored));
+    }
 }

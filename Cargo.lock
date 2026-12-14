@@ -642,6 +642,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "commercerack-events"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "commercerack-core",
+ "commercerack-db",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "commercerack-inventory"
 version = "0.1.0"
 dependencies = [
@@ -668,6 +682,7 @@ dependencies = [
  "commercerack-core",
  "commercerack-customer",
  "commercerack-db",
+ "commercerack-events",
  "commercerack-inventory",
  "commercerack-shipping",
  "http-body-util",
