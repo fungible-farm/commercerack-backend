@@ -149,11 +149,13 @@ async fn register(
     ip: ClientIp,
     Body(b): Body<customer::Register>,
 ) -> Result<(StatusCode, Json<Session>), Error> {
-    st.limits
-        .login(&ip, &format!("customer:{}", s.id), &b.email)?;
+    let scope = format!("customer:{}", s.id);
+    st.limits.login(&ip, &scope, &b.email)?;
+    let email = b.email.clone();
     let mut t = tx(&st, s.id).await?;
     let c = customer::register(&mut t, s.id, b).await?;
     commit(t).await?;
+    st.limits.login_succeeded(&ip, &scope, &email);
     let token = token::create_session(
         &st.pool,
         s.id,
@@ -179,14 +181,15 @@ async fn login(
     ip: ClientIp,
     Body(b): Body<Login>,
 ) -> R<Session> {
-    st.limits
-        .login(&ip, &format!("customer:{}", s.id), &b.email)?;
+    let scope = format!("customer:{}", s.id);
+    st.limits.login(&ip, &scope, &b.email)?;
     let mut t = tx(&st, s.id).await?;
     let id = customer::authenticate(&mut t, &b.email, &b.password)
         .await?
         .ok_or(Error::Unauthorized)?;
     let c = customer::get(&mut t, id).await?;
     commit(t).await?;
+    st.limits.login_succeeded(&ip, &scope, &b.email);
     let token = token::create_session(
         &st.pool,
         s.id,
