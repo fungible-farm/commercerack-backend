@@ -4,7 +4,7 @@
 //! commercerack migrate
 //! commercerack bootstrap --handle demo --name "Demo" --domain localhost --owner-email me@x.test   # CRK_OWNER_PASSWORD
 //! commercerack serve
-//! commercerack worker    # outbox relay + email jobs (CRK_SMTP_URL, CRK_MAIL_FROM)
+//! commercerack worker    # outbox relay + email jobs (CRK_SMTP_URL, CRK_MAIL_FROM) + unpaid-order expiry (CRK_ORDER_PENDING_TTL)
 //! commercerack openapi > openapi.json
 //! ```
 
@@ -97,11 +97,21 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Worker => {
             let mailer = commercerack_notify::Mailer::from_url(&cfg.smtp_url, &cfg.mail_from)
                 .context("mail config (CRK_SMTP_URL, CRK_MAIL_FROM)")?;
-            tracing::info!(poll_ms = cfg.worker_poll_ms, "worker started");
+            let ttl = commercerack_core::duration::parse_duration(&cfg.order_pending_ttl)
+                .map_err(anyhow::Error::msg)
+                .context("CRK_ORDER_PENDING_TTL")?;
+            tracing::info!(
+                poll_ms = cfg.worker_poll_ms,
+                order_pending_ttl_s = ttl.as_secs(),
+                "worker started"
+            );
             commercerack_jobs::run(
                 pool,
                 mailer,
                 std::time::Duration::from_millis(cfg.worker_poll_ms),
+                commercerack_jobs::Sweeps {
+                    pending_ttl: Some(ttl),
+                },
                 shutdown(),
             )
             .await?;

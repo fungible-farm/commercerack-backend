@@ -2029,3 +2029,158 @@ async fn cancel_gives_discount_use_back(pool: PgPool) {
         "same email may use the code again: {o2}"
     );
 }
+
+/// Review: unpaid orders reserved stock forever (anonymous checkout could sell out the catalog). The
+/// worker's expiry sweep cancels open orders with no card/wallet money after `CRK_ORDER_PENDING_TTL`,
+/// releasing stock, the discount use and gift card debits.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn unpaid_orders_expire_and_release_holds(pool: PgPool) {
+    let t = T::new(pool).await;
+    let tok = t.admin("shop-a").await;
+    let p = t.product(&tok).await;
+    let small = p["variants"][0]["id"].as_str().expect("v").to_owned();
+    let stock = t.available(&tok, &small).await.0;
+    let admin_post = |u: &'static str, b: Value| {
+        let t = &t;
+        let tok = tok.clone();
+        async move {
+            let (s, v) = t.call("POST", u, None, Some(&tok), Some(b)).await;
+            assert_eq!(s, StatusCode::CREATED, "{v}");
+            v
+        }
+    };
+    let d = admin_post(
+        "/admin/api/v1/discount_codes",
+        json!({"code": "ONE", "kind": "fixed", "value": 100, "usage_limit": 1}),
+    )
+    .await;
+    let g = admin_post("/admin/api/v1/gift_cards", json!({"initial_minor": 1000})).await;
+    let place = |code: Option<&'static str>, gift: Option<String>| {
+        let t = &t;
+        let small = small.clone();
+        async move {
+            let cart = t.cart("a.test", None, &small, 1).await;
+            let sf = |u: String, b: Value| async move {
+                let (s, v) = t.call("POST", &u, Some("a.test"), None, Some(b)).await;
+                assert_eq!(s, StatusCode::OK, "{v}");
+            };
+            if let Some(c) = code {
+                sf(
+                    format!("/storefront/api/v1/carts/{cart}/discount_codes"),
+                    json!({"code": c}),
+                )
+                .await;
+            }
+            if let Some(g) = gift {
+                sf(
+                    format!("/storefront/api/v1/carts/{cart}/gift_cards"),
+                    json!({"code": g}),
+                )
+                .await;
+            }
+            let (s, o) = t
+                .call(
+                    "POST",
+                    &format!("/storefront/api/v1/carts/{cart}/checkout"),
+                    Some("a.test"),
+                    None,
+                    None,
+                )
+                .await;
+            assert_eq!(s, StatusCode::CREATED, "{o}");
+            o["id"].as_str().expect("id").to_owned()
+        }
+    };
+    let stale = place(Some("ONE"), g["code"].as_str().map(str::to_owned)).await;
+    let fresh = place(None, None).await;
+    let paying = place(None, None).await; // a card payment is in flight: never expired under it
+    let card_paid = place(None, None).await;
+    for o in [&stale, &paying, &card_paid] {
+        sqlx::query(
+            "UPDATE orders SET created_at = now() - interval '2 hours' WHERE id = $1::uuid",
+        )
+        .bind(o)
+        .execute(&t.pool)
+        .await
+        .expect("backdate");
+    }
+    sqlx::query(
+        "INSERT INTO payment_intents (id, shop_id, order_id, stripe_intent_id, amount_minor, currency, livemode, status) \
+         SELECT gen_random_uuid(), shop_id, id, 'pi_processing', total_minor, currency, false, 'processing' FROM orders WHERE id = $1::uuid",
+    )
+    .bind(&paying)
+    .execute(&t.pool)
+    .await
+    .expect("intent");
+    sqlx::query("UPDATE orders SET paid_minor = 100, financial_status = 'partially_paid' WHERE id = $1::uuid")
+        .bind(&card_paid)
+        .execute(&t.pool)
+        .await
+        .expect("partial card payment");
+    assert_eq!(t.available(&tok, &small).await.0, stock - 4);
+
+    let n = commercerack_jobs::expire_pending(&t.pool, std::time::Duration::from_mins(30))
+        .await
+        .expect("expire");
+    assert_eq!(n, 1);
+    let order = |id: String| {
+        let t = &t;
+        let tok = tok.clone();
+        async move {
+            t.call(
+                "GET",
+                &format!("/admin/api/v1/orders/{id}"),
+                None,
+                Some(&tok),
+                None,
+            )
+            .await
+            .1
+        }
+    };
+    let o = order(stale.clone()).await;
+    assert_eq!(
+        (o["status"].as_str(), o["financial_status"].as_str()),
+        (Some("cancelled"), Some("refunded")),
+        "gift card tender credited back: {o}"
+    );
+    for keep in [fresh, paying, card_paid] {
+        assert_eq!(order(keep).await["status"], "open");
+    }
+    assert_eq!(
+        t.available(&tok, &small).await.0,
+        stock - 3,
+        "stale order's 2 units released"
+    );
+    let (_, d) = t
+        .call(
+            "GET",
+            &format!(
+                "/admin/api/v1/discount_codes/{}",
+                d["id"].as_str().expect("id")
+            ),
+            None,
+            Some(&tok),
+            None,
+        )
+        .await;
+    assert_eq!(d["usage_count"], 0, "{d}");
+    let (_, g) = t
+        .call(
+            "GET",
+            &format!("/admin/api/v1/gift_cards/{}", g["id"].as_str().expect("id")),
+            None,
+            Some(&tok),
+            None,
+        )
+        .await;
+    assert_eq!(g["balance"]["amount_minor"], 1000, "{g}");
+    assert_eq!(
+        commercerack_jobs::expire_pending(&t.pool, std::time::Duration::from_mins(30))
+            .await
+            .expect("again"),
+        0,
+        "idempotent"
+    );
+}

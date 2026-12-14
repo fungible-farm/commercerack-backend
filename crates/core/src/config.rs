@@ -26,6 +26,9 @@ pub struct Config {
     pub media_max_bytes: usize,
     /// Thumbnail bounding box, pixels.
     pub media_thumb_px: u32,
+    /// `commercerack worker` cancels open orders still unpaid after this long, releasing their stock,
+    /// discount use and gift card debits (`1800`, `45s`, `30m`, `2h`; `0` disables).
+    pub order_pending_ttl: String,
 }
 
 impl Default for Config {
@@ -42,6 +45,7 @@ impl Default for Config {
             media_public_url: "/media".into(),
             media_max_bytes: 10 * 1024 * 1024,
             media_thumb_px: 400,
+            order_pending_ttl: "30m".into(),
         }
     }
 }

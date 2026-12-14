@@ -10,6 +10,8 @@
 //! key and roll back). Delivery is at-least-once: a crash after SMTP accepted but before the ack
 //! re-sends; the Message-ID (`<event id@commercerack>`) lets clients and operators spot it.
 //! apalis keeps its own tables + migration history in schema `apalis` (`PostgresStorage::setup`).
+//!
+//! The worker also sweeps: `expire_pending` cancels unpaid orders after `CRK_ORDER_PENDING_TTL`.
 
 use std::future::Future;
 use std::time::Duration;
@@ -149,10 +151,15 @@ pub async fn run(
     pool: PgPool,
     mailer: Mailer,
     idle: Duration,
+    sweeps: Sweeps,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), JobsError> {
     setup(&pool).await?;
     let relay = tokio::spawn(relay_loop(pool.clone(), idle));
+    let expiry = sweeps
+        .pending_ttl
+        .filter(|t| !t.is_zero())
+        .map(|ttl| tokio::spawn(expire_loop(pool.clone(), ttl, sweep_every(ttl))));
     let backend = PostgresStorage::<Notify>::new(&pool)
         .with_config(
             apalis_postgres::Config::default()
@@ -174,5 +181,90 @@ pub async fn run(
         .await
         .map_err(|e| JobsError::Worker(e.to_string()));
     relay.abort();
+    if let Some(h) = expiry {
+        h.abort();
+    }
     res
+}
+
+/// Periodic sweeps `run` starts besides the mail worker.
+#[derive(Debug, Clone, Default)]
+pub struct Sweeps {
+    /// Reservation expiry (`CRK_ORDER_PENDING_TTL`); `None` or zero disables.
+    pub pending_ttl: Option<Duration>,
+}
+
+/// Expiry sweep period: a quarter of the TTL, between 1 s and 60 s.
+#[must_use]
+pub fn sweep_every(ttl: Duration) -> Duration {
+    (ttl / 4).clamp(Duration::from_secs(1), Duration::from_mins(1))
+}
+
+/// Orders expired per shop per sweep (the rest wait for the next sweep).
+const EXPIRE_BATCH: i64 = 100;
+
+/// Reservation expiry: cancel open orders older than `ttl` that hold stock but took no card/wallet
+/// money (only gift card tender, which `cancel` credits back) and have no PaymentIntent in flight
+/// (`processing`, `requires_capture`, `succeeded`). `order::cancel` releases stock, the discount use and
+/// gift card debits and emits `order.cancelled` (the payments sweep then cancels any open intent).
+/// Runs per shop in a tenant tx; `SKIP LOCKED` leaves orders a checkout/webhook holds to the next sweep.
+/// Returns how many orders were cancelled.
+///
+/// # Errors
+/// Database failure (that shop's batch rolls back).
+pub async fn expire_pending(pool: &PgPool, ttl: Duration) -> Result<usize, JobsError> {
+    let shops: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM shops ORDER BY id")
+        .fetch_all(pool)
+        .await?;
+    let secs = f64::from(u32::try_from(ttl.as_secs()).unwrap_or(u32::MAX));
+    let reason = format!("expired: unpaid after {}s", ttl.as_secs());
+    let mut n = 0;
+    for shop in shops {
+        let mut tx = commercerack_db::tenant_tx(pool, shop).await?;
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT o.id FROM orders o \
+             WHERE o.status = 'open' AND o.fulfillment_status = 'unfulfilled' \
+               AND o.financial_status IN ('pending', 'partially_paid') \
+               AND o.created_at < now() - make_interval(secs => $1) \
+               AND o.paid_minor = coalesce((SELECT -sum(g.amount_minor) FROM gift_card_transactions g WHERE g.order_id = o.id), 0) \
+               AND NOT EXISTS (SELECT 1 FROM payment_intents p WHERE p.order_id = o.id \
+                               AND p.status IN ('processing', 'requires_capture', 'succeeded')) \
+             ORDER BY o.created_at LIMIT $2 FOR UPDATE OF o SKIP LOCKED",
+        )
+        .bind(secs)
+        .bind(EXPIRE_BATCH)
+        .fetch_all(&mut *tx)
+        .await?;
+        for id in &ids {
+            commercerack_order::cancel(&mut tx, shop, *id, &reason).await?;
+            tracing::info!(order = %id, %shop, "expired unpaid order");
+        }
+        tx.commit().await?;
+        n += ids.len();
+    }
+    Ok(n)
+}
+
+/// Run `expire_pending` every `every` until aborted.
+pub async fn expire_loop(pool: PgPool, ttl: Duration, every: Duration) {
+    loop {
+        if let Err(e) = expire_pending(&pool, ttl).await {
+            tracing::error!(error = %e, "order expiry");
+        }
+        tokio::time::sleep(every).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sweep_every;
+    use std::time::Duration;
+
+    #[test]
+    fn sweep_period_is_a_quarter_of_ttl_within_bounds() {
+        let s = Duration::from_secs;
+        assert_eq!(sweep_every(s(2)), s(1));
+        assert_eq!(sweep_every(s(40)), s(10));
+        assert_eq!(sweep_every(s(1800)), s(60));
+    }
 }

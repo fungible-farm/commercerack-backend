@@ -37,6 +37,7 @@ validator.workspace = true
 chrono.workspace = true
 
 [dev-dependencies]
+commercerack-jobs.workspace = true
 wiremock.workspace = true
 image.workspace = true
 http-body-util.workspace = true
