@@ -13,7 +13,9 @@ Headless Shopify-alternative backend. No Perl/legacy compatibility; the Perl tre
 | catalog | products, options, variants, collections |
 | inventory | locations, items, levels (available/committed/incoming), append-only ledger |
 | customer | customers (guest or registered), addresses |
-| cart | carts + lines priced server-side |
+| shipping | zones (countries, optional provinces) + rates (flat / weight / price tiers, free-over threshold); pure `quote()` |
+| tax | destination tax rates (country + province stack), half-even rounding; pure `compute()` |
+| cart | carts + lines priced server-side; selected shipping rate + tax in `totals` |
 | order | checkout → order snapshot, financial state machine, cancel, fulfill |
 | api | axum routers + utoipa OpenAPI |
 | server | `commercerack serve | migrate | bootstrap | openapi` |
@@ -42,12 +44,27 @@ sequenceDiagram
   SF->>API: POST /carts
   SF->>API: POST /carts/{id}/lines {variant_id, quantity}
   SF->>API: PATCH /carts/{id} {email, shipping_address}
+  SF->>API: GET /carts/{id}/shipping_rates
+  SF->>API: PATCH /carts/{id} {shipping_rate_id}
   SF->>API: POST /carts/{id}/checkout
   API->>DB: lock cart, reprice, inventory available→committed, insert order (one tx)
   API-->>SF: 201 Order (financial_status=pending)
   SF->>API: POST /payments/intents {order_id}  (commercerack-payments, PR 5)
   Note over API: Stripe webhook → order::record_payment → paid
 ```
+
+Totals: `total = subtotal + shipping + tax` (discount not yet, always 0); the order snapshots them.
+If the shop has any shipping rate, checkout requires a `shipping_rate_id` that still quotes for the address (422 otherwise);
+shops with no rates ship free. Cart JSON adds `weight_g`, `shipping_rate`, `tax_lines`.
+
+### Shipping + tax rules
+
+- Admin: `/shipping_zones`, `/shipping_rates`, `/tax_rates` (GET list, POST, `PUT|DELETE /{id}`; writes need admin).
+- Zone matches on country (ISO 3166-1 alpha-2); a zone with `provinces` matches only those and beats country-wide zones.
+- Rate `kind`: `flat` always; `weight` (grams) / `price` (subtotal minor units) when `min_value <= x < max_value`.
+  Subtotal ≥ `free_over_minor` → 0. Cases: `crates/shipping/tests/fixtures/quote_cases.json`.
+- Tax: country-wide (`province: null`) and matching province rates **stack**; base = subtotal (+ shipping if
+  `shipping_taxable`); each line rounded half-even. Cases: `crates/tax/tests/fixtures/tax_cases.json`.
 
 Checkout is idempotent per cart. Oversell → 409 (row locks in variant-id order; concurrent last-unit test).
 Financial states: `pending → authorized → partially_paid → paid → partially_refunded → refunded`, `voided`
@@ -64,5 +81,5 @@ just openapi                            # openapi.json for frontend client gener
 
 ## Not yet (see plan §3/§7)
 
-Shipping rates, tax, discounts/gift cards, partial fulfillments + refunds tables, media, search, outbox/webhooks,
+Discounts/gift cards, carrier-calculated rates + handling fees, tax-inclusive pricing/exemptions, partial fulfillments + refunds tables, media, search, outbox/webhooks,
 email, staff user management endpoints, multi-location allocation (checkout commits at the default location).
