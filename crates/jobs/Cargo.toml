@@ -12,6 +12,7 @@ commercerack-db.workspace = true
 commercerack-events.workspace = true
 commercerack-notify.workspace = true
 commercerack-order.workspace = true
+commercerack-payments.workspace = true
 apalis.workspace = true
 apalis-postgres.workspace = true
 serde.workspace = true

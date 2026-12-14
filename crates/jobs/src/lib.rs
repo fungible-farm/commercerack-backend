@@ -11,7 +11,9 @@
 //! re-sends; the Message-ID (`<event id@commercerack>`) lets clients and operators spot it.
 //! apalis keeps its own tables + migration history in schema `apalis` (`PostgresStorage::setup`).
 //!
-//! The worker also sweeps: `expire_pending` cancels unpaid orders after `CRK_ORDER_PENDING_TTL`.
+//! The worker also sweeps: `expire_pending` cancels unpaid orders after `CRK_ORDER_PENDING_TTL`, and with
+//! Stripe configured `commercerack_payments::sweep` cancels intents of cancelled orders and refunds
+//! captures an order did not take.
 
 use std::future::Future;
 use std::time::Duration;
@@ -160,6 +162,14 @@ pub async fn run(
         .pending_ttl
         .filter(|t| !t.is_zero())
         .map(|ttl| tokio::spawn(expire_loop(pool.clone(), ttl, sweep_every(ttl))));
+    let payments = match &sweeps.stripe {
+        Some(cfg) => {
+            let s = commercerack_payments::sweep::Sweeper::new(pool.clone(), cfg)
+                .map_err(|e| JobsError::Worker(format!("stripe client: {e}")))?;
+            Some(tokio::spawn(payments_loop(s, idle.max(PAYMENTS_SWEEP_MIN))))
+        }
+        None => None,
+    };
     let backend = PostgresStorage::<Notify>::new(&pool)
         .with_config(
             apalis_postgres::Config::default()
@@ -181,10 +191,31 @@ pub async fn run(
         .await
         .map_err(|e| JobsError::Worker(e.to_string()));
     relay.abort();
-    if let Some(h) = expiry {
+    for h in [expiry, payments].into_iter().flatten() {
         h.abort();
     }
     res
+}
+
+/// Shortest period between payments sweeps (each sweep reads every shop).
+const PAYMENTS_SWEEP_MIN: Duration = Duration::from_secs(5);
+
+/// Cancel Stripe intents of cancelled orders and refund captures the order did not take, forever.
+async fn payments_loop(s: commercerack_payments::sweep::Sweeper, every: Duration) {
+    loop {
+        match s.run_once().await {
+            Ok(r) if r != commercerack_payments::sweep::SweepReport::default() => {
+                tracing::info!(
+                    cancelled = r.cancelled,
+                    refunded = r.refunded,
+                    "payments sweep"
+                );
+            }
+            Ok(_) => {}
+            Err(e) => tracing::error!(error = %e, "payments sweep"),
+        }
+        tokio::time::sleep(every).await;
+    }
 }
 
 /// Periodic sweeps `run` starts besides the mail worker.
@@ -192,6 +223,8 @@ pub async fn run(
 pub struct Sweeps {
     /// Reservation expiry (`CRK_ORDER_PENDING_TTL`); `None` or zero disables.
     pub pending_ttl: Option<Duration>,
+    /// Stripe reconciliation (`commercerack_payments::sweep`) when Stripe is configured.
+    pub stripe: Option<commercerack_payments::Config>,
 }
 
 /// Expiry sweep period: a quarter of the TTL, between 1 s and 60 s.

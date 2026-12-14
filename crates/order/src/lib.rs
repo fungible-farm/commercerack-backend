@@ -358,6 +358,17 @@ async fn insert_address(
     Ok(())
 }
 
+/// Append an entry to the order timeline (`Order.events`), e.g. a payments anomaly for operators.
+pub async fn annotate(
+    tx: &mut Tx,
+    shop_id: Uuid,
+    order_id: Uuid,
+    kind: &str,
+    data: serde_json::Value,
+) -> Result<(), Error> {
+    event(tx, shop_id, order_id, kind, data).await
+}
+
 async fn event(
     tx: &mut Tx,
     shop_id: Uuid,
@@ -532,8 +543,10 @@ async fn open_qty(tx: &mut Tx, id: Uuid) -> Result<Vec<(Uuid, i32)>, Error> {
         .db()
 }
 
-/// Cancel an open order: release committed stock; void the payment if no money moved.
-/// Paid orders stay paid (refund separately) — the `cancelled` event tells the payment provider to act.
+/// Cancel an open order: release committed stock, give the discount use back, credit gift card tender;
+/// void the payment if no money moved. Paid orders stay paid (refund separately). Stripe is reconciled
+/// by the worker's payments sweep (`commercerack_payments::sweep`): it cancels the order's open intents,
+/// and a capture that still arrives is flagged by the webhook and refunded.
 pub async fn cancel(tx: &mut Tx, shop_id: Uuid, id: Uuid, reason: &str) -> Result<Order, Error> {
     let (status, _, fin) = lock(tx, id).await?;
     if status == "cancelled" {

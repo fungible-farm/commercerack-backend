@@ -12,7 +12,7 @@ commercerack-db.workspace = true
 commercerack-auth.workspace = true
 commercerack-order.workspace = true
 async-stripe = { version = "1.0.0-rc.10", default-features = false, features = ["rustls-tls-native", "rustls-ring"] }
-async-stripe-core = { version = "1.0.0-rc.10", features = ["payment_intent"] }
+async-stripe-core = { version = "1.0.0-rc.10", features = ["payment_intent", "refund"] }
 async-stripe-shared = "1.0.0-rc.10"
 async-stripe-types = "1.0.0-rc.10"
 async-stripe-webhook = { version = "1.0.0-rc.10", features = ["async-stripe-core"] }
