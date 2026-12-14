@@ -42,16 +42,29 @@ Composite FKs `(shop_id, id)` stop child rows pointing across tenants.
 - `/storefront/api/v1/*` — tenant from `X-Shop-Domain`, else `Host`. Optional customer bearer; a token from another shop is rejected.
 - `/openapi.json`, `/docs` (Scalar), `/healthz`.
 - Errors: `{"error": {"code": "not_found|invalid|conflict|unauthorized|forbidden|rate_limited|internal", "message": "…"}}`.
-- Rate limits (in process, per replica; 429 `rate_limited`): staff + customer login and registration per client IP
-  (`CRK_RATE_LOGIN_IP_PER_MIN`, 30) and per account = shop + email (`CRK_RATE_LOGIN_ACCOUNT_PER_MIN`, 10);
-  discount + gift card code attempts per IP (`CRK_RATE_CODES_PER_MIN`, 20). `0` disables. Client IP = TCP peer;
-  behind a reverse proxy set `CRK_TRUST_FORWARDED_FOR=true` (first `X-Forwarded-For` entry), otherwise every
-  client shares the proxy's budget.
+- Rate limits (in process, per replica; 429 `rate_limited`): staff + customer login and registration, discount +
+  gift card code attempts. Config below (`0` disables a limit).
 - Staff login runs exactly one argon2 verify whether the email exists or not (no timing oracle).
 - Customers: `POST /customers` creates a **new registered** customer; a guest record with the same email (from
   guest checkouts) stays separate and its orders are **not** adopted, and later anonymous checkouts never attach
   to a registered account (only a logged-in checkout does). Linking guest orders to an account needs a
   verified-email flow (not yet).
+
+### Rate limits and client IP
+
+| env | default | meaning |
+|---|---|---|
+| `CRK_RATE_LOGIN_IP_PER_MIN` | 30 | staff + customer login and registration attempts per client IP |
+| `CRK_RATE_LOGIN_ACCOUNT_PER_MIN` | 10 | attempts per account (shop + email, trimmed and case-folded exactly as login matches it) |
+| `CRK_RATE_CODES_PER_MIN` | 20 | discount + gift card code attempts per client IP |
+| `CRK_TRUSTED_PROXY_HOPS` | 0 | reverse proxies in front of the API that append to `X-Forwarded-For`. The client IP is the N-th entry **from the right** (the address the outermost trusted proxy saw); entries further left are client-controlled and ignored. `0`, too few entries, or a non-IP entry: the TCP peer |
+
+Behind a proxy keep `CRK_TRUSTED_PROXY_HOPS` equal to the number of proxies, otherwise every client shares the
+proxy's budget (`0`) or picks its own key (too high). The anycommerce storefront nginx sets
+`X-Forwarded-For $remote_addr` (overwrites whatever the client sent) and its demo compose runs the API with
+`CRK_TRUSTED_PROXY_HOPS=1`; `$proxy_add_x_forwarded_for` (append) is equally safe with 1 hop. Do not expose the
+API port directly when hops > 0, or a client can supply the "proxy" entry itself.
+`CRK_TRUST_FORWARDED_FOR` (leftmost entry, spoofable) was removed; the server refuses to start while it is set.
 
 ### Checkout flow
 

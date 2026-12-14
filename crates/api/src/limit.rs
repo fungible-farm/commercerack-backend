@@ -2,7 +2,7 @@
 //! discount + gift card code attempts per client IP. Exceeded → 429 `rate_limited`.
 //! Per process: several API replicas each allow the quota (put a shared limiter in front for more).
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU32;
 
 use axum::extract::{ConnectInfo, FromRequestParts};
@@ -63,8 +63,10 @@ fn account_key(scope: &str, email: &str) -> String {
     format!("{scope}:{}", commercerack_core::normalize_email(email))
 }
 
-/// Client IP for rate limiting: first `X-Forwarded-For` entry when `CRK_TRUST_FORWARDED_FOR`, else the
-/// TCP peer (`ConnectInfo`), else `"unknown"` (in-process callers, tests).
+/// Client IP for rate limiting. `CRK_TRUSTED_PROXY_HOPS = N > 0`: the N-th `X-Forwarded-For` entry
+/// from the right, i.e. the address the outermost of N trusted proxies appended (entries left of it are
+/// client-controlled). With `0`, too few entries or an entry that is not an IP: the TCP peer
+/// (`ConnectInfo`), else `"unknown"` (in-process callers, tests).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientIp(pub String);
 
@@ -75,29 +77,37 @@ impl FromRequestParts<AppState> for ClientIp {
         parts: &mut Parts,
         st: &AppState,
     ) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
-        std::future::ready(Ok(client_ip(parts, st.cfg.trust_forwarded_for)))
+        std::future::ready(Ok(client_ip(parts, st.cfg.trusted_proxy_hops)))
     }
 }
 
-fn client_ip(parts: &Parts, trust_forwarded_for: bool) -> ClientIp {
-    let forwarded = trust_forwarded_for
-        .then(|| parts.headers.get("x-forwarded-for")?.to_str().ok())
-        .flatten()
-        .and_then(|v| v.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let peer = || {
-        parts
-            .extensions
-            .get::<ConnectInfo<SocketAddr>>()
-            .map(|c| c.0.ip().to_string())
-    };
-    ClientIp(
-        forwarded
-            .map(str::to_owned)
-            .or_else(peer)
-            .unwrap_or_else(|| "unknown".to_owned()),
-    )
+fn forwarded(parts: &Parts, hops: usize) -> Option<IpAddr> {
+    if hops == 0 {
+        return None;
+    }
+    let entries: Vec<&str> = parts
+        .headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .collect();
+    let i = entries.len().checked_sub(hops)?;
+    entries[i].trim().parse().ok()
+}
+
+fn client_ip(parts: &Parts, hops: usize) -> ClientIp {
+    forwarded(parts, hops)
+        .or_else(|| {
+            parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|c| c.0.ip())
+        })
+        .map_or_else(
+            || ClientIp("unknown".to_owned()),
+            |ip| ClientIp(ip.to_string()),
+        )
 }
 
 #[cfg(test)]
@@ -122,17 +132,37 @@ mod tests {
         p
     }
 
+    /// Review round 2 F2: with N trusted proxy hops the client is the address the outermost trusted
+    /// proxy appended (N-th entry from the right); whatever the client put in front is ignored.
     #[test]
-    fn client_ip_trusts_forwarded_for_only_when_configured() {
+    fn client_ip_is_nth_forwarded_entry_from_the_right() {
         let ip = |s: &str| ClientIp(s.to_owned());
-        let p = parts(Some(" 1.2.3.4 , 10.0.0.1"), Some("9.9.9.9:443"));
-        assert_eq!(client_ip(&p, true), ip("1.2.3.4"));
-        assert_eq!(client_ip(&p, false), ip("9.9.9.9"));
+        let peer = Some("9.9.9.9:443");
+        // client-supplied spoof first, then what nginx ($proxy_add_x_forwarded_for) appended
+        let p = parts(Some(" 6.6.6.6 , 1.2.3.4"), peer);
+        assert_eq!(client_ip(&p, 0), ip("9.9.9.9"), "0 hops: socket peer");
+        assert_eq!(client_ip(&p, 1), ip("1.2.3.4"));
+        assert_eq!(client_ip(&p, 2), ip("6.6.6.6"));
+        // nginx `X-Forwarded-For $remote_addr` (overwrite): one entry
+        assert_eq!(client_ip(&parts(Some("1.2.3.4"), peer), 1), ip("1.2.3.4"));
+        // fewer entries than hops, empty or garbage entry: the socket peer
+        assert_eq!(client_ip(&parts(Some("1.2.3.4"), peer), 2), ip("9.9.9.9"));
+        assert_eq!(client_ip(&parts(Some(""), peer), 1), ip("9.9.9.9"));
+        assert_eq!(client_ip(&parts(None, peer), 1), ip("9.9.9.9"));
         assert_eq!(
-            client_ip(&parts(Some(""), Some("9.9.9.9:1")), true),
+            client_ip(&parts(Some("1.2.3.4, evil"), peer), 1),
             ip("9.9.9.9")
         );
-        assert_eq!(client_ip(&parts(None, None), true), ip("unknown"));
+        assert_eq!(client_ip(&parts(None, None), 1), ip("unknown"));
+    }
+
+    #[test]
+    fn client_ip_counts_entries_across_repeated_headers() {
+        let mut p = parts(Some("6.6.6.6"), Some("9.9.9.9:1"));
+        p.headers
+            .append("x-forwarded-for", "5.5.5.5, 1.2.3.4".parse().expect("hv"));
+        assert_eq!(client_ip(&p, 1), ClientIp("1.2.3.4".into()));
+        assert_eq!(client_ip(&p, 3), ClientIp("6.6.6.6".into()));
     }
 
     #[test]

@@ -35,8 +35,9 @@ pub struct Config {
     pub rate_login_account_per_min: u32,
     /// Discount / gift card code attempts per client IP per minute; 0 = unlimited.
     pub rate_codes_per_min: u32,
-    /// Take the client IP from the first `X-Forwarded-For` entry (only behind a proxy that sets it).
-    pub trust_forwarded_for: bool,
+    /// Reverse proxies in front of the API that append to `X-Forwarded-For`. The rate-limit client IP
+    /// is the N-th entry from the right (what the outermost trusted proxy saw); `0` = the TCP peer.
+    pub trusted_proxy_hops: usize,
 }
 
 impl Default for Config {
@@ -57,7 +58,7 @@ impl Default for Config {
             rate_login_ip_per_min: 30,
             rate_login_account_per_min: 10,
             rate_codes_per_min: 20,
-            trust_forwarded_for: false,
+            trusted_proxy_hops: 0,
         }
     }
 }
@@ -65,6 +66,14 @@ impl Default for Config {
 impl Config {
     pub fn load() -> Result<Self, Box<figment::Error>> {
         use figment::providers::{Env, Serialized};
+        if std::env::var_os("CRK_TRUST_FORWARDED_FOR").is_some() {
+            // removed (review round 2 F2): leftmost X-Forwarded-For is client-controlled
+            return Err(Box::new(figment::Error::from(
+                "CRK_TRUST_FORWARDED_FOR was removed: set CRK_TRUSTED_PROXY_HOPS (number of proxies \
+                 in front of the API that append to X-Forwarded-For, e.g. 1 behind one nginx)"
+                    .to_owned(),
+            )));
+        }
         figment::Figment::from(Serialized::defaults(Self::default()))
             .merge(Env::prefixed("CRK_"))
             .extract()
