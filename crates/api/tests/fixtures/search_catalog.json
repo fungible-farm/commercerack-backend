@@ -1,0 +1,34 @@
+{
+  "products": [
+    {"title": "Organic Tee", "description": "Soft cotton tee", "status": "active", "tags": ["apparel", "summer"],
+     "variants": [{"sku": "TEE-ORG-S", "price_minor": 2500}]},
+    {"title": "Wool Beanie", "description": "Warm knitted hat for winter", "status": "active", "tags": ["accessories"],
+     "variants": [{"sku": "BNE-WOOL", "price_minor": 1800}]},
+    {"title": "Canvas Tote", "description": "Sturdy bag", "status": "active", "tags": ["eco"],
+     "variants": [{"sku": "TOTE-01", "price_minor": 1200}]},
+    {"title": "Running Shoes", "description": "Lightweight trainers", "status": "active", "tags": ["footwear"],
+     "variants": [{"sku": "RUN-42", "price_minor": 9900}]},
+    {"title": "Draft Hoodie", "description": "Heavy cotton hoodie", "status": "draft", "tags": ["apparel"],
+     "variants": [{"sku": "HOOD-D", "price_minor": 5500}]}
+  ],
+  "collection": {"title": "Featured", "published": true},
+  "collection_order": ["running-shoes", "draft-hoodie", "organic-tee", "canvas-tote"],
+  "storefront_collection_order": ["running-shoes", "organic-tee", "canvas-tote"],
+  "search": [
+    {"q": "tee", "want": ["organic-tee"], "why": "title"},
+    {"q": "knitted", "want": ["wool-beanie"], "why": "description full-text"},
+    {"q": "winter hats", "want": ["wool-beanie"], "why": "stemmed AND (websearch)"},
+    {"q": "eco", "want": ["canvas-tote"], "why": "tag"},
+    {"q": "footwear", "want": ["running-shoes"], "why": "tag"},
+    {"q": "TOTE-0", "want": ["canvas-tote"], "why": "SKU substring"},
+    {"q": "bne-wool", "want": ["wool-beanie"], "why": "SKU case-insensitive"},
+    {"q": "cotton", "want": ["organic-tee"], "why": "draft hidden on storefront"},
+    {"q": "cotton -tee", "want": [], "why": "websearch negation"},
+    {"q": "Shoe", "want": ["running-shoes"], "why": "title prefix"},
+    {"q": "100%", "want": [], "why": "LIKE wildcards escaped"},
+    {"q": "zzz", "want": [], "why": "no match"}
+  ],
+  "admin_search": [
+    {"q": "cotton", "want": ["organic-tee", "draft-hoodie"]}
+  ]
+}

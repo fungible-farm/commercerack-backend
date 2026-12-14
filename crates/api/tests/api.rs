@@ -873,3 +873,145 @@ async fn shipping_and_tax_flow_into_checkout(pool: PgPool) {
     assert_eq!(amounts(&o), [5000, 500, 1100, 6600]);
     assert_eq!(o["events"][0]["data"]["shipping_rate"]["name"], "Standard");
 }
+
+fn strs(v: &Value) -> Vec<String> {
+    serde_json::from_value(v.clone()).expect("string array")
+}
+
+fn handles(v: &Value) -> Vec<String> {
+    v.as_array()
+        .expect("array")
+        .iter()
+        .map(|p| p["handle"].as_str().expect("handle").to_owned())
+        .collect()
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn collection_order_and_search(pool: PgPool) {
+    let t = T::new(pool).await;
+    let tok = t.admin("shop-a").await;
+    let f: Value = serde_json::from_str(include_str!("fixtures/search_catalog.json")).expect("fx");
+    let mut ids = std::collections::HashMap::new();
+    for p in f["products"].as_array().expect("products") {
+        let (s, v) = t
+            .call(
+                "POST",
+                "/admin/api/v1/products",
+                None,
+                Some(&tok),
+                Some(p.clone()),
+            )
+            .await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+        ids.insert(v["handle"].as_str().expect("h").to_owned(), v["id"].clone());
+    }
+    let (s, c) = t
+        .call(
+            "POST",
+            "/admin/api/v1/collections",
+            None,
+            Some(&tok),
+            Some(f["collection"].clone()),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{c}");
+    let order: Vec<Value> = f["collection_order"]
+        .as_array()
+        .expect("order")
+        .iter()
+        .map(|h| ids[h.as_str().expect("h")].clone())
+        .collect();
+    let (s, v) = t
+        .call(
+            "PUT",
+            &format!(
+                "/admin/api/v1/collections/{}/products",
+                c["id"].as_str().expect("id")
+            ),
+            None,
+            Some(&tok),
+            Some(json!({"product_ids": order})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    let want = strs(&f["storefront_collection_order"]);
+
+    // /products?collection= follows admin position (not id order), keyset pages included
+    let tr = &t;
+    let sf = |uri: String| async move { tr.call("GET", &uri, Some("a.test"), None, None).await };
+    let (s, all) = sf("/storefront/api/v1/products?collection=featured".into()).await;
+    assert_eq!(s, StatusCode::OK, "{all}");
+    assert_eq!(handles(&all["items"]), want);
+    let (_, p1) = sf("/storefront/api/v1/products?collection=FEATURED&limit=2".into()).await;
+    assert_eq!(handles(&p1["items"]), want[..2]);
+    let after = p1["next"].as_str().expect("next");
+    let (_, p2) = sf(format!(
+        "/storefront/api/v1/products?collection=featured&limit=2&after={after}"
+    ))
+    .await;
+    assert_eq!(handles(&p2["items"]), want[2..]);
+    assert_eq!(p2["next"], Value::Null);
+
+    // collection detail embeds the first page of products in the same order and shape
+    let (s, d) = sf("/storefront/api/v1/collections/featured".into()).await;
+    assert_eq!(s, StatusCode::OK, "{d}");
+    assert_eq!(d["handle"], "featured");
+    assert_eq!(handles(&d["products"]), want);
+    assert_eq!(d["products"][0], all["items"][0]);
+    assert_eq!(d["products_next"], Value::Null);
+    let (_, d1) = sf("/storefront/api/v1/collections/featured?limit=1".into()).await;
+    assert_eq!(handles(&d1["products"]), want[..1]);
+    assert_eq!(d1["products_next"], d1["products"][0]["id"]);
+
+    // search: title, description, tags (full-text) + SKU substring
+    for c in f["search"].as_array().expect("search") {
+        let q = c["q"].as_str().expect("q");
+        let enc: String = q
+            .bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() {
+                    (b as char).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect();
+        let (s, r) = sf(format!("/storefront/api/v1/products?q={enc}")).await;
+        assert_eq!(s, StatusCode::OK, "{r}");
+        assert_eq!(
+            handles(&r["items"]),
+            strs(&c["want"]),
+            "q={q} ({})",
+            c["why"]
+        );
+    }
+    for c in f["admin_search"].as_array().expect("admin") {
+        let (s, r) = t
+            .call(
+                "GET",
+                &format!("/admin/api/v1/products?q={}", c["q"].as_str().expect("q")),
+                None,
+                Some(&tok),
+                None,
+            )
+            .await;
+        assert_eq!(s, StatusCode::OK, "{r}");
+        let mut got = handles(&r["items"]);
+        got.sort();
+        let mut want = strs(&c["want"]);
+        want.sort();
+        assert_eq!(got, want);
+    }
+    // other tenant sees nothing
+    let (_, b) = t
+        .call(
+            "GET",
+            "/storefront/api/v1/products?q=tee",
+            Some("b.test"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(b["items"], json!([]));
+}
