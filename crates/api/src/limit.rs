@@ -2,7 +2,6 @@
 //! client IP) and per account; discount + gift card code attempts per client IP. Exceeded → 429 `rate_limited`.
 //! Per process: several API replicas each allow the quota (put a shared limiter in front for more).
 
-use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::sync::Mutex;
@@ -13,6 +12,7 @@ use axum::http::request::Parts;
 use commercerack_core::Error;
 use commercerack_core::config::Config;
 use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
+use hashlink::LruCache;
 
 use crate::AppState;
 
@@ -20,8 +20,10 @@ use crate::AppState;
 const GC_EVERY: Duration = Duration::from_secs(60);
 /// An (account, client) pair that logged in successfully skips the per-account cap for this long.
 const KNOWN_TTL: Duration = Duration::from_hours(30 * 24);
-/// At most this many remembered (account, client) pairs per process.
-const KNOWN_MAX: usize = 100_000;
+/// Remembered staff (account, client) pairs per process (LRU beyond). Only staff logins fill it.
+const KNOWN_STAFF_MAX: usize = 10_000;
+/// Remembered customer (account, client) pairs per process (LRU beyond).
+const KNOWN_CUSTOMERS_MAX: usize = 100_000;
 
 /// Keyed GCRA limiter that periodically drops idle keys, so memory follows the active clients.
 struct Limiter {
@@ -70,24 +72,63 @@ fn check(l: Option<&Limiter>, key: String) -> Result<(), Error> {
     l.map_or(Ok(()), |l| l.check(key))
 }
 
-/// (account, client) pairs with a recent successful login.
-#[derive(Default)]
-struct Known(Mutex<HashMap<String, Instant>>);
+/// Bounded LRU of (account, client) pairs with a recent successful login: a full store evicts the
+/// least recently used pair instead of refusing new ones (review round 3 R3-2).
+struct KnownPairs(Mutex<LruCache<String, Instant>>);
 
-impl Known {
+impl KnownPairs {
+    fn with_capacity(cap: usize) -> Self {
+        Self(Mutex::new(LruCache::new(cap)))
+    }
+
     fn contains(&self, key: &str, now: Instant) -> bool {
-        self.0
-            .lock()
-            .is_ok_and(|m| m.get(key).is_some_and(|until| now < *until))
+        let Ok(mut m) = self.0.lock() else {
+            return false;
+        };
+        match m.get(key) {
+            Some(until) if now < *until => true,
+            Some(_) => {
+                m.remove(key);
+                false
+            }
+            None => false,
+        }
     }
 
     fn insert(&self, key: String, now: Instant) {
-        let Ok(mut m) = self.0.lock() else { return };
-        if m.len() >= KNOWN_MAX {
-            m.retain(|_, until| now < *until);
-        }
-        if m.len() < KNOWN_MAX || m.contains_key(&key) {
+        if let Ok(mut m) = self.0.lock() {
             m.insert(key, now + KNOWN_TTL);
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0.lock().map_or(0, |m| m.len())
+    }
+}
+
+/// Staff and customer pairs live in separate stores, so storefront traffic (anyone can register
+/// customers) can neither evict staff pairs nor keep new ones out.
+struct Known {
+    staff: KnownPairs,
+    customers: KnownPairs,
+}
+
+impl Default for Known {
+    fn default() -> Self {
+        Self {
+            staff: KnownPairs::with_capacity(KNOWN_STAFF_MAX),
+            customers: KnownPairs::with_capacity(KNOWN_CUSTOMERS_MAX),
+        }
+    }
+}
+
+impl Known {
+    fn store(&self, scope: &str) -> &KnownPairs {
+        if scope.starts_with("staff:") {
+            &self.staff
+        } else {
+            &self.customers
         }
     }
 }
@@ -122,15 +163,17 @@ impl Limits {
         let pair = pair_key(&account, ip);
         check(self.login_ip.as_ref(), ip.0.clone())?;
         check(self.login_pair.as_ref(), pair.clone())?;
-        if self.known.contains(&pair, Instant::now()) {
+        if self.known.store(scope).contains(&pair, Instant::now()) {
             return Ok(());
         }
         check(self.login_account.as_ref(), account)
     }
 
-    /// The login (or registration) from `ip` succeeded: this pair skips the per-account cap from now on.
+    /// The login from `ip` succeeded: this pair skips the per-account cap from now on. Not for
+    /// registrations: an unverified sign-up proves nothing about the address.
     pub fn login_succeeded(&self, ip: &ClientIp, scope: &str, email: &str) {
         self.known
+            .store(scope)
             .insert(pair_key(&account_key(scope, email), ip), Instant::now());
     }
 
@@ -213,7 +256,9 @@ fn client_ip(parts: &Parts, hops: usize) -> ClientIp {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{ClientIp, GC_EVERY, KNOWN_MAX, KNOWN_TTL, Known, Limiter, Limits, client_ip};
+    use super::{
+        ClientIp, GC_EVERY, KNOWN_CUSTOMERS_MAX, KNOWN_TTL, KnownPairs, Limiter, Limits, client_ip,
+    };
     use axum::extract::ConnectInfo;
     use axum::http::Request;
     use commercerack_core::Error;
@@ -369,31 +414,59 @@ mod tests {
     }
 
     #[test]
-    fn known_pairs_expire_and_are_bounded() {
-        let k = Known::default();
+    fn known_pairs_expire_and_evict_least_recently_used() {
+        let k = KnownPairs::with_capacity(3);
         let t0 = Instant::now();
         k.insert("a".into(), t0);
         assert!(k.contains("a", t0));
         assert!(!k.contains("b", t0));
         assert!(!k.contains("a", t0 + KNOWN_TTL), "expired");
-        {
-            let mut m = k.0.lock().expect("lock");
-            for i in 1..KNOWN_MAX {
-                m.insert(format!("x{i}"), t0 + KNOWN_TTL);
-            }
+        k.insert("a".into(), t0);
+        k.insert("b".into(), t0);
+        k.insert("c".into(), t0);
+        assert!(k.contains("a", t0), "use refreshes recency");
+        k.insert("d".into(), t0);
+        assert_eq!(k.len(), 3, "bounded");
+        assert!(k.contains("d", t0), "full: a new pair is still remembered");
+        assert!(!k.contains("b", t0), "least recently used evicted");
+        assert!(k.contains("a", t0) && k.contains("c", t0));
+    }
+
+    /// Review round 3 R3-2: mass customer registrations / logins cannot evict staff pairs nor stop new
+    /// staff pairs from being remembered (separate, LRU-bounded stores).
+    #[test]
+    fn customer_churn_cannot_switch_off_staff_known_pairs() {
+        let l = Limits::new(&Config {
+            rate_login_ip_per_min: 0,
+            rate_login_account_per_min: 0,
+            rate_login_account_global_per_min: 1,
+            ..Config::default()
+        });
+        let ip = |s: &str| ClientIp(s.to_owned());
+        l.login_succeeded(&ip("9.9.9.9"), "staff:s", "owner@x");
+        for i in 0..=KNOWN_CUSTOMERS_MAX {
+            l.login_succeeded(&ip(&format!("c{i}")), "customer:s", &format!("{i}@x"));
         }
-        k.insert("full".into(), t0);
-        assert!(!k.contains("full", t0), "full: not remembered");
-        k.insert("a".into(), t0 + Duration::from_secs(1));
+        assert!(l.known.customers.len() <= KNOWN_CUSTOMERS_MAX);
+        // a staff member logging in from a new address after the churn is remembered too
+        l.login_succeeded(&ip("8.8.8.8"), "staff:s", "clerk@x");
+        assert!(l.login(&ip("6.6.6.6"), "staff:s", "owner@x").is_ok());
+        assert!(l.login(&ip("6.6.6.7"), "staff:s", "clerk@x").is_ok());
+        assert!(matches!(
+            l.login(&ip("6.6.6.8"), "staff:s", "owner@x"),
+            Err(Error::RateLimited)
+        ));
+        assert!(matches!(
+            l.login(&ip("6.6.6.8"), "staff:s", "clerk@x"),
+            Err(Error::RateLimited)
+        ));
         assert!(
-            k.contains("a", t0 + KNOWN_TTL),
-            "refresh of a remembered pair"
+            l.login(&ip("9.9.9.9"), "staff:s", "owner@x").is_ok(),
+            "owner still known"
         );
-        k.insert("later".into(), t0 + KNOWN_TTL);
         assert!(
-            k.contains("later", t0 + KNOWN_TTL),
-            "expired entries pruned when full"
+            l.login(&ip("8.8.8.8"), "staff:s", "clerk@x").is_ok(),
+            "clerk remembered"
         );
-        assert!(k.0.lock().expect("lock").len() <= KNOWN_MAX);
     }
 }

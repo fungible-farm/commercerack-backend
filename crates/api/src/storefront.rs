@@ -151,11 +151,10 @@ async fn register(
 ) -> Result<(StatusCode, Json<Session>), Error> {
     let scope = format!("customer:{}", s.id);
     st.limits.login(&ip, &scope, &b.email)?;
-    let email = b.email.clone();
     let mut t = tx(&st, s.id).await?;
     let c = customer::register(&mut t, s.id, b).await?;
     commit(t).await?;
-    st.limits.login_succeeded(&ip, &scope, &email);
+    // not `login_succeeded`: unverified sign-ups must not fill the known-pair store (review round 3 R3-2)
     let token = token::create_session(
         &st.pool,
         s.id,
