@@ -253,7 +253,7 @@ async fn build(tx: &mut Tx, r: CartRow) -> Result<Cart, Error> {
         .collect::<Result<Vec<_>, Error>>()?;
     let subtotal = subtotal(currency, &lines)?;
     let (discount_codes, discount) =
-        applied_discount(tx, r.discount_code_id, subtotal, r.email.as_deref()).await?;
+        applied_discount(tx, r.discount_code_id, &lines, subtotal, r.email.as_deref()).await?;
     let base = discounted(subtotal, discount)?;
     let address = r.shipping_address.map(|j| j.0);
     let (shipping_rate, tax) =
@@ -322,6 +322,7 @@ async fn ship_and_tax(
 async fn applied_discount(
     tx: &mut Tx,
     id: Option<Uuid>,
+    lines: &[CartLine],
     subtotal: Money,
     email: Option<&str>,
 ) -> Result<(Vec<AppliedDiscount>, Money), Error> {
@@ -330,7 +331,17 @@ async fn applied_discount(
         return Ok((vec![], zero));
     };
     let d = discount::repo::get(tx, id).await?;
-    let mut res = discount::amount(&d.rule(), subtotal.amount_minor, Utc::now());
+    // product-scoped code: only its products' lines count (min subtotal included)
+    let base = if d.product_ids.is_empty() {
+        subtotal.amount_minor
+    } else {
+        let l: Vec<_> = lines
+            .iter()
+            .map(|l| (l.product_id, l.line_total.amount_minor))
+            .collect();
+        discount::eligible_subtotal(&d.product_ids, &l)
+    };
+    let mut res = discount::amount(&d.rule(), base, Utc::now());
     if res.is_ok()
         && d.once_per_customer
         && let Some(e) = email

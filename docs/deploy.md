@@ -1,0 +1,175 @@
+# Deployment runbook (devops)
+
+Scope: the Rust API (`commercerack-backend`) + the Vue/wasm storefront (`anycommerce`). Every fact below is taken
+from `Dockerfile`, `compose.yaml`, `crates/server/src/main.rs`, `crates/core/src/config.rs`,
+`crates/payments/src/config.rs` and anycommerce `compose.demo.yaml` / `Dockerfile` / `deploy/nginx.conf.template`.
+Where nothing in the repo decides it (TLS, backups, hosting), the section says **operator choice**.
+
+## 1. Topology
+
+```mermaid
+flowchart LR
+  shopper[Browser / Capacitor app / Godot client] -->|HTTPS| lb[TLS proxy / LB<br/>operator choice]
+  lb -->|/ static, /storefront /media /webhooks /healthz| sf[storefront<br/>nginx + Vite build + wasm]
+  sf -->|proxy| api[api<br/>commercerack serve :8080]
+  lb -. admin host, restricted .-> api
+  stripe[Stripe] -->|POST /webhooks/stripe| lb
+  api --> pg[(Postgres ≥ 15<br/>17 in compose/CI)]
+  worker[worker<br/>commercerack worker] --> pg
+  worker -->|SMTP| smtp[SMTP relay]
+  worker -->|sweeps| stripe
+  api --> media[(media: volume or S3)]
+```
+
+One image, five subcommands (`ENTRYPOINT commercerack`):
+
+| Command | Role | Replicas |
+|---|---|---|
+| `serve` (default) | HTTP API on `CRK_BIND` (image default `0.0.0.0:8080`) | N, stateless except in-process rate limits |
+| `worker` | outbox relay → apalis queue → email; unpaid-order expiry; Stripe sweep (if `STRIPE_SECRET_KEY`) | 1+ (`SKIP LOCKED`, at-least-once) |
+| `migrate` | apply migrations, exit | one-shot per release |
+| `bootstrap --if-missing --handle … --domain … --owner-email …` | create shop + owner (`CRK_OWNER_PASSWORD`) | one-shot per shop |
+| `openapi` | print OpenAPI JSON, no DB | CI / client generation |
+
+`serve` and `worker` **also run migrations on start** (`MIGRATOR.run`); sqlx serialises concurrent runs with an
+advisory lock. A separate `migrate` job before rollout is still recommended so a bad migration fails the deploy,
+not the pods.
+
+Images:
+
+| Image | Build | Base |
+|---|---|---|
+| backend | `docker build -t commercerack .` (backend repo) | `gcr.io/distroless/cc-debian12:nonroot`, user `nonroot`, port 8080 |
+| storefront | `docker build --build-arg VITE_SHOP_DOMAIN=shop.example.com --build-arg VITE_STRIPE_PUBLISHABLE_KEY=pk_live_… .` (anycommerce) | `nginx:alpine`, port 80, env `API_UPSTREAM` |
+
+Storefront build args are baked into the JS bundle: one image per shop domain / Stripe account.
+Distroless has no shell: health checks must be HTTP from the orchestrator, not `CMD-SHELL` inside the container.
+
+## 2. Configuration
+
+Config = defaults ← `CRK_*` env (figment). Stripe vars are **unprefixed** (`CRK_STRIPE_*` is ignored).
+
+| Var | Default | Used by | Notes |
+|---|---|---|---|
+| `CRK_DATABASE_URL` | `postgres://postgres@localhost/commercerack` | all | 🚩 secret. Pool max 20 per process |
+| `CRK_BIND` | `0.0.0.0:8080` (image) | serve | |
+| `CRK_CORS_ORIGINS` | empty (no CORS) | serve | comma list of exact origins. Add Capacitor origins here (see `docs/godot-client.md`) |
+| `CRK_TRUSTED_PROXY_HOPS` | `0` | serve | = number of proxies appending to `X-Forwarded-For` (storefront nginx overwrites XFF → `1`). Never expose the API port directly when > 0. Server **refuses to start** if legacy `CRK_TRUST_FORWARDED_FOR` is set |
+| `CRK_SESSION_TTL_HOURS` | 720 | serve | customer/staff tokens |
+| `CRK_RATE_LOGIN_IP_PER_MIN` / `CRK_RATE_LOGIN_ACCOUNT_PER_MIN` / `CRK_RATE_LOGIN_ACCOUNT_GLOBAL_PER_MIN` / `CRK_RATE_CODES_PER_MIN` | 30 / 10 / 100 / 20 | serve | in-process, **per replica** (N replicas ⇒ N× budget) |
+| `CRK_MEDIA_STORE` | image: `file:///tmp/media` | serve | prod: `s3://bucket[/prefix]` (+ `AWS_*`), or `file://` on a persistent volume |
+| `CRK_MEDIA_PUBLIC_URL` | `/media` | serve | CDN/bucket URL; stored per upload (changing it needs a backfill) |
+| `CRK_MEDIA_MAX_BYTES` / `CRK_MEDIA_THUMB_PX` | 10 MiB / 400 | serve | |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `AWS_ENDPOINT`, `AWS_ALLOW_HTTP` | – | serve | object_store S3; 🚩 secrets. `AWS_ALLOW_HTTP` only for in-cluster MinIO |
+| `CRK_SMTP_URL` | `smtp://localhost:1025` | worker | `smtps://user:pass@host:465`, `smtp://…`, `file:///dir`, `stub:`. 🚩 secret when it carries credentials |
+| `CRK_MAIL_FROM` | `orders@localhost` | worker | envelope sender; SPF/DKIM for its domain = operator |
+| `CRK_WORKER_POLL_MS` | 1000 | worker | |
+| `CRK_ORDER_PENDING_TTL` | `30m` | worker | unpaid orders cancelled + stock released after this; `0` disables |
+| `STRIPE_SECRET_KEY` | empty → payments **not mounted** | serve, worker | 🚩 secret; use a restricted key |
+| `STRIPE_PUBLISHABLE_KEY` | – | serve | returned by `GET /storefront/api/v1/payments/config` |
+| `STRIPE_WEBHOOK_SECRET` | – | serve | **required** when the secret key is set (server exits otherwise). 🚩 secret |
+| `PAYMENTS_CAPTURE` | automatic | serve | `manual` = authorize now, capture later |
+| `RUST_LOG` | `info` | all | logs are JSON on stdout |
+| `CRK_OWNER_PASSWORD` | – | bootstrap | 🚩 one-shot secret; do not keep in the long-running env |
+
+## 3. Postgres
+
+- Version ≥ 15 (CI and compose: 17). Extension `citext` (created by migration 1).
+- First migration creates cluster roles `crk_app`, `crk_relay` (NOLOGIN) → the migrating login needs
+  `CREATEROLE` once (or a DBA pre-creates both roles; the migration tolerates existing roles).
+- Login role: owns the schema, **not superuser**, member of `crk_app` and `crk_relay`. Requests do
+  `SET LOCAL ROLE crk_app`; RLS is forced on every tenant table (tested by `non_superuser_login_role_serves_admin_and_checkout`).
+  ```sql
+  CREATE ROLE commercerack LOGIN PASSWORD '…' CREATEROLE;   -- CREATEROLE: first migration only, then ALTER … NOCREATEROLE
+  CREATE DATABASE commercerack OWNER commercerack;
+  -- after the first migrate:
+  GRANT crk_app, crk_relay TO commercerack;
+  ```
+- The worker creates schema `apalis` itself (its own migrations).
+- Managed PG (RDS/Cloud SQL/Neon): fine; connections = 20 × (api replicas + workers) + headroom.
+
+## 4. Release procedure
+
+```sh
+docker run --rm -e CRK_DATABASE_URL commercerack:$TAG migrate                       # 1. schema
+docker run --rm -e CRK_DATABASE_URL -e CRK_OWNER_PASSWORD commercerack:$TAG \
+  bootstrap --if-missing --handle app4dog --name "App4.Dog" --domain shop.app4.dog \
+  --currency USD --owner-email ops@app4.dog                                         # 2. first deploy only; idempotent
+# 3. roll api (serve) and worker; 4. roll storefront
+curl -fsS https://shop.app4.dog/healthz                                             # → ok
+```
+
+Local reference stack: `just up` (Postgres 17 + api + worker + Mailpit), anycommerce `just demo` (adds storefront +
+seed). Both bind to 127.0.0.1 and use dev passwords: **not** production manifests.
+
+## 5. Stripe
+
+1. Dashboard → Developers → Webhooks → endpoint `https://<storefront host>/webhooks/stripe` (nginx proxies it), events:
+   `payment_intent.*`, `charge.refunded`, `charge.dispute.*` (`docs/payments.md` lists what is handled). Copy `whsec_…` → `STRIPE_WEBHOOK_SECRET`.
+2. Apple Pay / Google Pay / Link: register each storefront domain: `STRIPE_SECRET_KEY=… just payments-register-domain shop.app4.dog`.
+3. Tenant routing uses `metadata.shop_id` on the PaymentIntent; one Stripe account can serve many shops.
+4. Test: `just stripe-listen` + `just stripe-trigger payment_intent.succeeded` against a staging stack.
+
+## 6. Email
+
+Worker → `CRK_SMTP_URL`. Topics: `order.created` (confirmation), `order.paid`, `order.fulfilled` (tracking). Delivery
+is at-least-once, `Message-ID: <event id@commercerack>`. No retry backoff and no cancellation email yet (`docs/api.md` "Not yet").
+
+## 7. TLS, ingress, network
+
+- TLS terminates at the operator's LB/ingress (Caddy, Traefik, cloud LB, Cloudflare): **operator choice**; nothing in
+  the images speaks TLS.
+- Public: storefront only. Its nginx proxies `/storefront`, `/media`, `/webhooks`, `/healthz` and never the admin API.
+- Admin API (`/admin/api/v1`, `/docs`, `/openapi.json`) on the API service: expose only on a VPN/IP-allowlisted host.
+- Behind an LB that sits in front of the storefront nginx, configure nginx `set_real_ip_from` (realip) so
+  `$remote_addr` is the shopper; keep `CRK_TRUSTED_PROXY_HOPS=1`.
+- 🚩 Godot/Capacitor/native clients calling the API cross-origin need a public API route; publish only `/storefront/*`,
+  `/media/*`, `/webhooks/stripe`, `/healthz` there (same rule as the nginx template).
+
+## 8. Health, logs, metrics
+
+| Check | Endpoint | Expect |
+|---|---|---|
+| api liveness/readiness | `GET /healthz` | `200 ok` (process only; DB not probed) |
+| storefront | `GET /health` | `200 healthy` (nginx) |
+| DB | `pg_isready` | |
+| worker | no HTTP port: alert on restarts and on backlog `SELECT count(*) FROM outbox_events WHERE dispatched_at IS NULL AND created_at < now() - interval '5 min'` (RLS is forced even for the owner: run after `SET ROLE crk_relay`, or as superuser) | 0 |
+
+SIGTERM → graceful shutdown (serve and worker). No Prometheus endpoint yet: use JSON logs (`tower_http::trace`).
+
+## 9. Backup / restore
+
+State lives in Postgres (all tenants, apalis queue) and the media store. **Operator choice** of tooling; minimum:
+- PG: PITR (managed PG snapshots + WAL, or `pgbackrest`/`wal-g`); daily `pg_dump -Fc commercerack` off-site.
+- Media: S3 versioning/replication, or snapshot the `file://` volume.
+- Restore drill: restore dump into a scratch DB, `commercerack migrate` (no-op if current), point a staging api at it, `GET /healthz` + place a test order.
+
+## 10. Rollback
+
+- Migrations are **forward-only** (sqlx, no down files). They are additive so far (e.g. `20261215000100_discount_products.sql`
+  adds a defaulted column), so the previous image runs against the newer schema: roll back = redeploy the previous tag.
+- A release with a destructive migration must say so in its PR; restore from the pre-release backup in that case.
+- Never edit an applied migration file: sqlx checksums it and `serve`/`worker` refuse to start.
+
+## 11. CI secrets / variables
+
+| Repo | Name | Kind | Purpose |
+|---|---|---|---|
+| backend | none | – | `rust.yml` (fmt, clippy, unit + DB tests on a PG 17 service, docker build, mutants) needs no secrets |
+| backend | `ANTHROPIC_API_KEY` | secret | **optional**: `review.yml` adversarial review, manual dispatch from the default branch only; the key never meets PR code |
+| anycommerce | `APP_CLIENT_ID` | variable | optional GitHub App (Contents: read on commercerack-backend) for the e2e backend checkout |
+| anycommerce | `APP_PRIVATE_KEY` | secret | that App's private key; without the App, e2e falls back to `GITHUB_TOKEN` (repos public today) |
+| anycommerce | `BACKEND_REF` | variable | optional backend ref for e2e |
+
+Deploy credentials (registry push, cluster) are not in either repo: **operator choice**.
+
+## 12. Pre-go-live checklist
+
+- [ ] `STRIPE_*` live keys, webhook endpoint + secret, domains registered
+- [ ] DB login is non-superuser, member of `crk_app` + `crk_relay`; `CREATEROLE` removed after first migrate
+- [ ] `CRK_CORS_ORIGINS` lists exactly the web/Capacitor origins in use
+- [ ] `CRK_TRUSTED_PROXY_HOPS` matches the proxy chain; API port not public
+- [ ] Media on S3 or a persistent volume (image default `/tmp/media` is ephemeral)
+- [ ] SMTP credentials, SPF/DKIM for `CRK_MAIL_FROM`
+- [ ] Backups + one restore drill
+- [ ] 🚩 Rate limits are per replica; size them for the replica count

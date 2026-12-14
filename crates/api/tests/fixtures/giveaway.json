@@ -1,0 +1,18 @@
+{
+  "why": "App4.Dog giveaway: toy free (fixed discount = toy price, scoped to the toy), shopper pays shipping & handling only",
+  "toy": {
+    "title": "App4.Dog IoT Tug Toy",
+    "description": "Bluetooth tug toy (giveaway)",
+    "status": "active",
+    "vendor": "App4.Dog",
+    "tags": ["giveaway", "iot"],
+    "options": [{"name": "Color", "values": ["Orange"]}],
+    "variants": [{"sku": "A4D-TUG-OR", "price_minor": 4900, "options": ["Orange"], "inventory_quantity": 10}]
+  },
+  "zone": {"name": "UK", "countries": ["GB"]},
+  "rate": {"name": "Shipping & handling", "kind": "flat", "price_minor": 995},
+  "discount": {"code": "FREETOY", "kind": "fixed", "value": 4900, "once_per_customer": true, "usage_limit": 10},
+  "toy_only": {"subtotal": 4900, "discount": 4900, "shipping": 995, "total": 995},
+  "toy_and_tee": {"subtotal": 7400, "discount": 4900, "shipping": 995, "total": 3495},
+  "tee_only_error": "applies to no item in the cart"
+}

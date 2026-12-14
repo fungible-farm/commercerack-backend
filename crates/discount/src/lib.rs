@@ -49,6 +49,8 @@ pub struct Rule {
     pub starts_at: Option<DateTime<Utc>>,
     pub ends_at: Option<DateTime<Utc>>,
     pub active: bool,
+    /// Code is limited to some products: `amount` gets their lines' subtotal (`eligible_subtotal`).
+    pub product_scoped: bool,
 }
 
 /// Why a code does not apply (shown to the shopper).
@@ -58,8 +60,12 @@ pub enum Ineligible {
     Inactive,
     NotStarted,
     Expired,
-    BelowMinimum { min_subtotal_minor: i64 },
+    BelowMinimum {
+        min_subtotal_minor: i64,
+    },
     UsageLimitReached,
+    /// Product-scoped code, but no line of those products in the cart.
+    NoEligibleItems,
     AlreadyUsed,
 }
 
@@ -76,12 +82,27 @@ impl std::fmt::Display for Ineligible {
                 )
             }
             Ineligible::UsageLimitReached => f.write_str("discount code usage limit reached"),
+            Ineligible::NoEligibleItems => {
+                f.write_str("discount code applies to no item in the cart")
+            }
             Ineligible::AlreadyUsed => f.write_str("discount code already used by this customer"),
         }
     }
 }
 
-/// Discount in minor units for `subtotal_minor` at `now`: `0 ≤ amount ≤ subtotal`.
+/// Merchandise a code applies to: every line when `product_ids` is empty, else only the lines
+/// (`(product_id, line_total_minor)`) of those products. Saturating; e.g. toy 4900 + tee 2500 scoped
+/// to the toy → 4900.
+#[must_use]
+pub fn eligible_subtotal(product_ids: &[uuid::Uuid], lines: &[(uuid::Uuid, i64)]) -> i64 {
+    lines
+        .iter()
+        .filter(|(p, _)| product_ids.is_empty() || product_ids.contains(p))
+        .fold(0i64, |acc, (_, t)| acc.saturating_add(*t))
+}
+
+/// Discount in minor units for `subtotal_minor` (the eligible subtotal for a product-scoped code)
+/// at `now`: `0 ≤ amount ≤ subtotal`.
 pub fn amount(r: &Rule, subtotal_minor: i64, now: DateTime<Utc>) -> Result<i64, Ineligible> {
     if !r.active {
         return Err(Ineligible::Inactive);
@@ -94,6 +115,9 @@ pub fn amount(r: &Rule, subtotal_minor: i64, now: DateTime<Utc>) -> Result<i64, 
     }
     if r.usage_limit.is_some_and(|l| r.usage_count >= l) {
         return Err(Ineligible::UsageLimitReached);
+    }
+    if r.product_scoped && subtotal_minor <= 0 {
+        return Err(Ineligible::NoEligibleItems);
     }
     if subtotal_minor < r.min_subtotal_minor {
         return Err(Ineligible::BelowMinimum {

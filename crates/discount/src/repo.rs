@@ -25,6 +25,9 @@ pub struct DiscountCode {
     pub starts_at: Option<DateTime<Utc>>,
     pub ends_at: Option<DateTime<Utc>>,
     pub active: bool,
+    /// Products the code applies to; empty = whole cart. A fixed code worth one item's price,
+    /// scoped to that product, makes one unit free (giveaway: shopper pays shipping only).
+    pub product_ids: Vec<Uuid>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -41,6 +44,7 @@ impl DiscountCode {
             starts_at: self.starts_at,
             ends_at: self.ends_at,
             active: self.active,
+            product_scoped: !self.product_ids.is_empty(),
         }
     }
 }
@@ -64,6 +68,10 @@ pub struct DiscountInput {
     pub ends_at: Option<DateTime<Utc>>,
     #[serde(default = "yes")]
     pub active: bool,
+    /// Limit the code to these products (their lines' subtotal); empty/omitted = whole cart.
+    #[serde(default)]
+    #[validate(length(max = 250))]
+    pub product_ids: Vec<Uuid>,
 }
 
 fn yes() -> bool {
@@ -83,6 +91,7 @@ struct Row {
     starts_at: Option<DateTime<Utc>>,
     ends_at: Option<DateTime<Utc>>,
     active: bool,
+    product_ids: Vec<Uuid>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -101,6 +110,7 @@ impl From<Row> for DiscountCode {
             starts_at: r.starts_at,
             ends_at: r.ends_at,
             active: r.active,
+            product_ids: r.product_ids,
             created_at: r.created_at,
             updated_at: r.updated_at,
         }
@@ -108,7 +118,7 @@ impl From<Row> for DiscountCode {
 }
 
 const COLS: &str = "id, code::text AS code, kind, value, min_subtotal_minor, usage_limit, usage_count, \
-    once_per_customer, starts_at, ends_at, active, created_at, updated_at";
+    once_per_customer, starts_at, ends_at, active, product_ids, created_at, updated_at";
 
 fn check(d: &DiscountInput) -> Result<(), Error> {
     d.validate()
@@ -160,11 +170,34 @@ pub async fn find(tx: &mut Tx, code: &str) -> Result<Option<DiscountCode>, Error
     Ok(r.map(Into::into))
 }
 
-pub async fn create(tx: &mut Tx, shop_id: Uuid, d: DiscountInput) -> Result<DiscountCode, Error> {
+/// Scoped products must be this shop's (RLS hides others); ids sorted + deduplicated.
+async fn check_products(tx: &mut Tx, d: &mut DiscountInput) -> Result<(), Error> {
+    d.product_ids.sort_unstable();
+    d.product_ids.dedup();
+    if d.product_ids.is_empty() {
+        return Ok(());
+    }
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM products WHERE id = ANY($1)")
+        .bind(&d.product_ids)
+        .fetch_one(&mut **tx)
+        .await
+        .db()?;
+    if usize::try_from(n).ok() != Some(d.product_ids.len()) {
+        return Err(Error::invalid("product_ids: unknown product"));
+    }
+    Ok(())
+}
+
+pub async fn create(
+    tx: &mut Tx,
+    shop_id: Uuid,
+    mut d: DiscountInput,
+) -> Result<DiscountCode, Error> {
     check(&d)?;
+    check_products(tx, &mut d).await?;
     let r: Row = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO discount_codes (id, shop_id, code, kind, value, min_subtotal_minor, usage_limit, once_per_customer, starts_at, ends_at, active) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING {COLS}"
+        "INSERT INTO discount_codes (id, shop_id, code, kind, value, min_subtotal_minor, usage_limit, once_per_customer, starts_at, ends_at, active, product_ids) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING {COLS}"
     )))
     .bind(new_id())
     .bind(shop_id)
@@ -177,6 +210,7 @@ pub async fn create(tx: &mut Tx, shop_id: Uuid, d: DiscountInput) -> Result<Disc
     .bind(d.starts_at)
     .bind(d.ends_at)
     .bind(d.active)
+    .bind(&d.product_ids)
     .fetch_one(&mut **tx)
     .await
     .db()?;
@@ -184,11 +218,12 @@ pub async fn create(tx: &mut Tx, shop_id: Uuid, d: DiscountInput) -> Result<Disc
 }
 
 /// Replace the definition; `usage_count` is kept (a limit below it is rejected).
-pub async fn update(tx: &mut Tx, id: Uuid, d: DiscountInput) -> Result<DiscountCode, Error> {
+pub async fn update(tx: &mut Tx, id: Uuid, mut d: DiscountInput) -> Result<DiscountCode, Error> {
     check(&d)?;
+    check_products(tx, &mut d).await?;
     let r: Row = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "UPDATE discount_codes SET code = $2, kind = $3, value = $4, min_subtotal_minor = $5, usage_limit = $6, \
-         once_per_customer = $7, starts_at = $8, ends_at = $9, active = $10 WHERE id = $1 RETURNING {COLS}"
+         once_per_customer = $7, starts_at = $8, ends_at = $9, active = $10, product_ids = $11 WHERE id = $1 RETURNING {COLS}"
     )))
     .bind(id)
     .bind(normalize(&d.code))
@@ -200,6 +235,7 @@ pub async fn update(tx: &mut Tx, id: Uuid, d: DiscountInput) -> Result<DiscountC
     .bind(d.starts_at)
     .bind(d.ends_at)
     .bind(d.active)
+    .bind(&d.product_ids)
     .fetch_optional(&mut **tx)
     .await
     .db()?
