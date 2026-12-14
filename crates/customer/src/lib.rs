@@ -57,16 +57,16 @@ fn invalid(e: &validator::ValidationErrors) -> Error {
     Error::invalid(e.to_string().replace('\n', "; "))
 }
 
-/// Register, or claim a guest record with the same email. Existing registered email → Conflict.
+/// Register a new account. Existing registered email → Conflict.
+/// A guest record with the same email is left alone (separate row): owning an email is not proven here,
+/// so its guest orders are never adopted (review B1; linking needs a verified-email flow).
 pub async fn register(tx: &mut Tx, shop_id: Uuid, r: Register) -> Result<CustomerProfile, Error> {
     r.validate().map_err(|e| invalid(&e))?;
     let hash = password::hash(&r.password)?;
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "INSERT INTO customers (id, shop_id, email, password_hash, first_name, last_name, accepts_marketing) \
          VALUES ($1, $2, $3, $4, $5, $6, $7) \
-         ON CONFLICT (shop_id, email) DO UPDATE SET password_hash = EXCLUDED.password_hash, \
-           first_name = EXCLUDED.first_name, last_name = EXCLUDED.last_name, accepts_marketing = EXCLUDED.accepts_marketing \
-           WHERE customers.password_hash IS NULL \
+         ON CONFLICT (shop_id, email) WHERE password_hash IS NOT NULL DO NOTHING \
          RETURNING {COLS}"
     )))
     .bind(new_id())
@@ -85,7 +85,7 @@ pub async fn register(tx: &mut Tx, shop_id: Uuid, r: Register) -> Result<Custome
 /// Verify credentials; `None` on any mismatch (no user enumeration).
 pub async fn authenticate(tx: &mut Tx, email: &str, pw: &str) -> Result<Option<Uuid>, Error> {
     let row: Option<(Uuid, Option<String>)> =
-        sqlx::query_as("SELECT id, password_hash FROM customers WHERE email = $1::citext")
+        sqlx::query_as("SELECT id, password_hash FROM customers WHERE email = $1::citext AND password_hash IS NOT NULL")
             .bind(email.trim())
             .fetch_optional(&mut **tx)
             .await
@@ -98,11 +98,12 @@ pub async fn authenticate(tx: &mut Tx, email: &str, pw: &str) -> Result<Option<U
     })
 }
 
-/// Find-or-create a guest customer for checkout.
+/// Find-or-create the guest customer for an anonymous checkout. Never a registered account: a guest
+/// order reaches an account only when the shopper is logged in.
 pub async fn ensure_guest(tx: &mut Tx, shop_id: Uuid, email: &str) -> Result<Uuid, Error> {
     sqlx::query_scalar(
         "INSERT INTO customers (id, shop_id, email) VALUES ($1, $2, $3) \
-         ON CONFLICT (shop_id, email) DO UPDATE SET email = customers.email RETURNING id",
+         ON CONFLICT (shop_id, email) WHERE password_hash IS NULL DO UPDATE SET email = customers.email RETURNING id",
     )
     .bind(new_id())
     .bind(shop_id)
