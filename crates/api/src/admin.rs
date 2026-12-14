@@ -77,7 +77,8 @@ async fn login(
 ) -> R<TokenResponse> {
     st.limits.login(
         &ip,
-        &format!("staff:{}:{}", b.shop.trim().to_lowercase(), b.email),
+        &format!("staff:{}", b.shop.trim().to_lowercase()),
+        &b.email,
     )?;
     let shop_id: Option<Uuid> =
         sqlx::query_scalar("SELECT id FROM shops WHERE handle = $1::citext")
@@ -92,7 +93,7 @@ async fn login(
     let mut t = tx(&st, shop_id).await?;
     let row: Option<(Uuid, String)> =
         sqlx::query_as("SELECT id, password_hash FROM staff_users WHERE email = $1::citext")
-            .bind(&b.email)
+            .bind(commercerack_core::normalize_email(&b.email))
             .fetch_optional(&mut *t)
             .await
             .db()?;

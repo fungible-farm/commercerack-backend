@@ -46,17 +46,21 @@ impl Limits {
         }
     }
 
-    /// Staff/customer login and registration: one attempt from `ip` for `account`
-    /// (`"<kind>:<shop>:<email>"`; the email is lower-cased here).
-    pub fn login(&self, ip: &ClientIp, account: &str) -> Result<(), Error> {
+    /// Staff/customer login and registration: one attempt from `ip` for the account `email` in `scope`
+    /// (`"<kind>:<shop>"`). The email is keyed exactly as login matches it (`normalize_email`).
+    pub fn login(&self, ip: &ClientIp, scope: &str, email: &str) -> Result<(), Error> {
         check(self.login_ip.as_ref(), &ip.0)?;
-        check(self.login_account.as_ref(), &account.trim().to_lowercase())
+        check(self.login_account.as_ref(), &account_key(scope, email))
     }
 
     /// One discount / gift card code attempt from `ip`.
     pub fn code(&self, ip: &ClientIp) -> Result<(), Error> {
         check(self.codes_ip.as_ref(), &ip.0)
     }
+}
+
+fn account_key(scope: &str, email: &str) -> String {
+    format!("{scope}:{}", commercerack_core::normalize_email(email))
 }
 
 /// Client IP for rate limiting: first `X-Forwarded-For` entry when `CRK_TRUST_FORWARDED_FOR`, else the
@@ -140,17 +144,20 @@ mod tests {
             ..Config::default()
         });
         let ip = ClientIp("1.1.1.1".into());
-        assert!(l.login(&ip, "staff:s:A@x").is_ok());
-        assert!(l.login(&ip, "staff:s:a@x ").is_ok());
+        assert!(l.login(&ip, "staff:s", "A@x").is_ok());
+        assert!(l.login(&ip, "staff:s", " a@x ").is_ok());
         assert!(
-            matches!(l.login(&ip, "staff:s:a@x"), Err(Error::RateLimited)),
-            "account key is case-insensitive"
+            matches!(l.login(&ip, "staff:s", "\ta@X"), Err(Error::RateLimited)),
+            "account key is trimmed + case-folded like login"
         );
         assert!(
-            matches!(l.login(&ip, "staff:s:b@x"), Err(Error::RateLimited)),
+            matches!(l.login(&ip, "staff:s", "b@x"), Err(Error::RateLimited)),
             "ip budget spent"
         );
-        assert!(l.login(&ClientIp("2.2.2.2".into()), "staff:s:b@x").is_ok());
+        assert!(
+            l.login(&ClientIp("2.2.2.2".into()), "staff:s", "b@x")
+                .is_ok()
+        );
         for _ in 0..100 {
             assert!(l.code(&ip).is_ok(), "0 = unlimited");
         }

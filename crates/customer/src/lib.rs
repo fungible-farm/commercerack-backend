@@ -86,7 +86,7 @@ pub async fn register(tx: &mut Tx, shop_id: Uuid, r: Register) -> Result<Custome
 pub async fn authenticate(tx: &mut Tx, email: &str, pw: &str) -> Result<Option<Uuid>, Error> {
     let row: Option<(Uuid, Option<String>)> =
         sqlx::query_as("SELECT id, password_hash FROM customers WHERE email = $1::citext AND password_hash IS NOT NULL")
-            .bind(email.trim())
+            .bind(commercerack_core::normalize_email(email))
             .fetch_optional(&mut **tx)
             .await
             .db()?;
