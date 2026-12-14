@@ -14,6 +14,9 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 use validator::Validate;
 
+mod pricing;
+pub use pricing::{subtotal, totals};
+
 pub const MAX_QTY: i32 = 1000;
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -82,24 +85,6 @@ pub struct CartPatch {
     pub shipping_address: Option<Address>,
     /// A `rate_id` from `GET /carts/{id}/shipping_rates`; must quote for the cart's address.
     pub shipping_rate_id: Option<Uuid>,
-}
-
-/// Sum of line totals with overflow checks. Empty → zero.
-pub fn subtotal(currency: Currency, lines: &[CartLine]) -> Result<Money, Error> {
-    lines.iter().try_fold(Money::zero(currency), |acc, l| {
-        acc.checked_add(l.line_total)
-    })
-}
-
-/// total = subtotal + shipping + tax (discount not yet implemented → 0).
-pub fn totals(subtotal: Money, shipping: Money, tax: Money) -> Result<Totals, Error> {
-    Ok(Totals {
-        total: subtotal.checked_add(shipping)?.checked_add(tax)?,
-        subtotal,
-        discount: Money::zero(subtotal.currency),
-        shipping,
-        tax,
-    })
 }
 
 #[derive(sqlx::FromRow)]

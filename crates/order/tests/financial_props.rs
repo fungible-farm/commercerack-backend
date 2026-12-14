@@ -25,11 +25,16 @@ fn check(f: &Fin) {
     assert!(ok, "status inconsistent with amounts: {f:?}");
 }
 
+/// Amounts biased toward the edges (≤ 0 is invalid input a provider could still send).
+fn amount() -> impl Strategy<Value = i64> {
+    prop_oneof![1 => -5i64..=0, 4 => 1i64..3000]
+}
+
 fn event() -> impl Strategy<Value = E> {
     prop_oneof![
-        (-5i64..3000).prop_map(|amount_minor| E::Authorized { amount_minor }),
-        (-5i64..3000).prop_map(|amount_minor| E::Captured { amount_minor }),
-        (-5i64..3000).prop_map(|amount_minor| E::Refunded { amount_minor }),
+        amount().prop_map(|amount_minor| E::Authorized { amount_minor }),
+        amount().prop_map(|amount_minor| E::Captured { amount_minor }),
+        amount().prop_map(|amount_minor| E::Refunded { amount_minor }),
         Just(E::Failed),
         Just(E::Voided),
     ]

@@ -169,6 +169,15 @@ mod tests {
     }
 
     #[test]
+    fn several_variants_without_options_name_the_cause() {
+        let v: VariantInput =
+            serde_json::from_value(serde_json::json!({"price_minor": 1})).expect("v");
+        let err = validate(&[], &[v.clone(), v.clone()]).expect_err("two defaults");
+        assert!(err.to_string().contains("require options"), "{err}");
+        assert!(validate(&[], &[v]).is_ok());
+    }
+
+    #[test]
     fn titles_and_handles() {
         assert_eq!(title(&["Red".into(), "L".into()]), "Red / L");
         assert_eq!(title(&[]), "Default");

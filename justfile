@@ -21,6 +21,18 @@ test-db:
     docker run -d --rm --name crk-test-pg -p 127.0.0.1:55432:5432 -e POSTGRES_HOST_AUTH_METHOD=trust postgres:17
     @echo 'export DATABASE_URL=postgres://postgres@127.0.0.1:55432/postgres'
 
+# pure (no-I/O) sources under mutation test; DB code is proven by api-test instead
+mutants_files := "-f crates/core/src/money.rs -f crates/core/src/address.rs -f crates/shipping/src/lib.rs -f crates/tax/src/lib.rs -f crates/order/src/state.rs -f crates/catalog/src/variants.rs -f crates/cart/src/pricing.rs"
+
+# mutation testing (cargo-mutants) of the pure crates; report in mutants.out/
+mutants *args:
+    cargo mutants --no-shuffle {{mutants_files}} {{args}}
+
+# mutation testing of lines changed vs `base` (PR gate), `just mutants-diff base=origin/x` or `just mutants-diff origin/x`
+mutants-diff base="origin/master" *args:
+    git diff {{trim_start_match(base, "base=")}}...HEAD > mutants.diff
+    cargo mutants --no-shuffle --in-diff mutants.diff {{args}}
+
 # apply migrations to CRK_DATABASE_URL
 migrate:
     cargo run -q -p commercerack-server -- migrate
