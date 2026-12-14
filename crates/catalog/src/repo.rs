@@ -354,14 +354,21 @@ pub async fn list_products(
     } else {
         q.status
     };
+    // 🤓 with `collection`, order (and the keyset cursor) is (position, id) inside that collection;
+    // without it, m.position is NULL for every row and the order is plain id (uuid v7 = creation).
+    let like = q.q.as_deref().map(|t| format!("%{}%", escape_like(t)));
     let rows: Vec<ProductRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {PRODUCT_COLS} FROM products p \
-         WHERE ($1::uuid IS NULL OR p.id > $1) \
+         LEFT JOIN LATERAL (SELECT cp.position FROM collection_products cp JOIN collections c ON c.id = cp.collection_id \
+              WHERE $4::citext IS NOT NULL AND cp.product_id = p.id AND c.handle = $4::citext AND (c.published OR NOT $5)) m ON true \
+         WHERE ($4::citext IS NULL OR m.position IS NOT NULL) \
+           AND ($1::uuid IS NULL OR CASE WHEN $4::citext IS NULL THEN p.id > $1 ELSE (m.position, p.id) > (( \
+                SELECT cp.position FROM collection_products cp JOIN collections c ON c.id = cp.collection_id \
+                WHERE cp.product_id = $1 AND c.handle = $4::citext), $1) END) \
            AND ($2::text IS NULL OR p.status = $2) \
-           AND ($3::text IS NULL OR p.title ILIKE '%' || replace(replace($3, '%', '\\%'), '_', '\\_') || '%') \
-           AND ($4::citext IS NULL OR EXISTS (SELECT 1 FROM collection_products cp JOIN collections c ON c.id = cp.collection_id \
-                WHERE cp.product_id = p.id AND c.handle = $4::citext AND (c.published OR NOT $5))) \
-         ORDER BY p.id LIMIT $6"
+           AND ($3::text IS NULL OR p.search @@ websearch_to_tsquery('english', $3) OR p.title ILIKE $7 \
+                OR EXISTS (SELECT 1 FROM variants v WHERE v.product_id = p.id AND v.sku ILIKE $7)) \
+         ORDER BY m.position, p.id LIMIT $6"
     )))
     .bind(q.after)
     .bind(status.map(ProductStatus::as_str))
@@ -369,6 +376,7 @@ pub async fn list_products(
     .bind(q.collection.as_deref())
     .bind(storefront)
     .bind(limit + 1)
+    .bind(like)
     .fetch_all(&mut **tx)
     .await
     .db()?;
@@ -383,6 +391,19 @@ pub async fn list_products(
         None
     };
     Ok(Page { items, next })
+}
+
+/// Escape `%`, `_` and `\\` so user text is matched literally by `ILIKE` (default escape `\\`).
+#[must_use]
+pub fn escape_like(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// Load options + variants (+ sellable stock) for many products in 3 queries.
@@ -532,4 +553,15 @@ pub async fn set_collection_products(
     .await
     .db()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::escape_like;
+
+    #[test]
+    fn like_metacharacters_are_literal() {
+        assert_eq!(escape_like(r"100%_a\b"), r"100\%\_a\\b");
+        assert_eq!(escape_like("tee"), "tee");
+    }
 }
