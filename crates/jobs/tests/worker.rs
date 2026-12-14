@@ -70,6 +70,7 @@ async fn worker_sends_emails(pool: PgPool) {
         pool.clone(),
         mailer.clone(),
         Duration::from_millis(50),
+        commercerack_jobs::Sweeps::default(),
         async move {
             let _ = stopped.await;
         },
