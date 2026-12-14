@@ -12,6 +12,10 @@ rust-ci:
     cargo clippy --workspace --all-targets -- -D warnings
     cargo test --workspace
 
+# CI policy for the review workflow (pins, least privilege, key never meets PR code); needs python3 + PyYAML
+workflow-policy:
+    python3 scripts/check_review_workflow.py .github/workflows/review.yml
+
 # DB-backed tests (RLS, catalog → cart → checkout → orders e2e); needs DATABASE_URL
 api-test:
     cargo test --workspace -- --ignored
@@ -84,30 +88,38 @@ payments-register-domain domain:
 # ---------------------------------------------------------------- adversarial review (Claude Code headless)
 # Both need `claude` (npm i -g @anthropic-ai/claude-code) authenticated (ANTHROPIC_API_KEY or login); they
 # review `git diff <base>...HEAD`, never edit/commit/push, and write reports to reviews/. Paid model runs:
-# CI runs them only on demand (.github/workflows/review.yml: manual dispatch or PR label `review`).
+# CI runs them only on demand (.github/workflows/review.yml: manual dispatch or a maintainer's PR label
+# `review`). These local recipes let the agent run cargo/just on your own branch; CI does not (the key
+# never meets PR code there, see review.yml). Third-party skills/plugins are pinned by commit sha.
+
+review_council_sha := "ea595fb8e0c348efc332ccef972218828bfb8233"
+gauntlet_sha := "87ac0e388f0a5a5a8eb7a6e061acf9e2664fefdd"
 
 review_tools := "Read,Grep,Glob,Task,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git status:*),Bash(git rev-parse:*),Bash(git merge-base:*),Bash(cargo test:*),Bash(cargo clippy:*),Bash(just rust-ci),Bash(just api-test)"
 
 # review-council skill (github.com/ianpcook/review-council-skill) → reviews/review-council.md
-review-council base="origin/master":
+review-council $base="origin/master":
     #!/usr/bin/env bash
     set -euo pipefail
-    base='{{trim_start_match(base, "base=")}}'
+    base="${base#base=}"
     mkdir -p reviews
     test -f ~/.claude/skills/review-council/SKILL.md \
-      || npx --yes github:ianpcook/review-council-skill#v0.5.0 install --target claude
+      || (cd "${TMPDIR:-/tmp}" && npx --yes "github:ianpcook/review-council-skill#{{review_council_sha}}" install --target claude)
     claude -p "Use the review-council skill (lanes=all) to review this branch: the frozen diff is \`git diff --diff-filter=d ${base}...HEAD\` at HEAD $(git rev-parse HEAD). Review only: do not edit, commit or push anything in the repository. Write the final council report (verdict, findings with evidence, critic notes, coverage) as markdown to reviews/review-council.md." \
       --allowedTools "{{review_tools}},Write(reviews/**),Edit(reviews/**)" \
       --output-format text | tee reviews/review-council.log
 
 # code-gauntlet plugin (github.com/liatrio-labs/claude-code-gauntlet), local branch mode → reviews/code-gauntlet.md
-gauntlet base="origin/master":
+gauntlet $base="origin/master":
     #!/usr/bin/env bash
     set -euo pipefail
-    base='{{trim_start_match(base, "base=")}}'
+    base="${base#base=}"
     mkdir -p reviews
     claude plugin list 2>/dev/null | grep -q code-gauntlet || {
-      claude plugin marketplace add https://github.com/liatrio-labs/claude-code-gauntlet.git
+      src="${XDG_CACHE_HOME:-$HOME/.cache}/code-gauntlet-{{gauntlet_sha}}"
+      test -d "$src" || git clone --quiet https://github.com/liatrio-labs/claude-code-gauntlet.git "$src"
+      git -C "$src" checkout --quiet --detach {{gauntlet_sha}}
+      claude plugin marketplace add "$src"
       claude plugin install code-gauntlet@code-gauntlet
     }
     CODE_GAUNTLET_HEADLESS=1 CODE_GAUNTLET_DELIVERY=markdown CODE_GAUNTLET_POST_MODE=dry-run \

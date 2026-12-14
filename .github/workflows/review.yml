@@ -1,6 +1,17 @@
-# Adversarial review (Claude Code headless): `just review-council` + `just gauntlet` on the PR diff.
-# Paid model runs, so on demand only: manual dispatch, or adding the label `review` to a PR.
-# Skipped (not failed) when the repository has no ANTHROPIC_API_KEY secret (also: PRs from forks).
+# Adversarial review (Claude Code headless): review-council + code-gauntlet on the PR diff.
+# Paid model runs, so on demand only: manual dispatch, or a maintainer adding the label `review` to a PR.
+# Secret surface (review round 2 F5; policy enforced by scripts/check_review_workflow.py):
+# - `pull_request` (not `_target`): fork PRs get no secrets; the gate also requires a same-repo PR, a
+#   trusted PR author association and a label sender with write/maintain/admin permission.
+# - `checks` builds and tests the PR code WITHOUT the key; the reviewers get its log as a file.
+# - in `review`, ANTHROPIC_API_KEY is set only on the step that runs `claude`, which runs no repository
+#   code (no just/cargo/scripts) and gives the agent read-only tools: Read/Grep/Glob, read-only git, and
+#   (gauntlet) python3 limited to the pinned plugin's own scripts. Third-party code is pinned by sha/version
+#   and installed in steps without the key. Reports are checked for the key before upload.
+# - Limit: under `pull_request` this file itself comes from the PR branch, so a collaborator with write
+#   access can change it (as they could any workflow); this protects against PR content (prompt
+#   injection, build scripts), not against write-access collaborators.
+# Skipped (not failed) when the repository has no ANTHROPIC_API_KEY secret.
 name: review
 on:
   workflow_dispatch:
@@ -10,53 +21,149 @@ on:
         default: master
   pull_request:
     types: [labeled]
-permissions:
-  contents: read
+permissions: {}
 concurrency:
   group: review-${{ github.ref }}
   cancel-in-progress: true
+env:
+  CLAUDE_CODE_VERSION: 2.1.346
+  REVIEW_COUNCIL_SHA: ea595fb8e0c348efc332ccef972218828bfb8233 # ianpcook/review-council-skill v0.5.0
+  GAUNTLET_SHA: 87ac0e388f0a5a5a8eb7a6e061acf9e2664fefdd # liatrio-labs/claude-code-gauntlet
 jobs:
   gate:
-    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'review'
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.label.name == 'review' &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.pull_request.author_association))
     runs-on: ubuntu-latest
+    permissions: {}
     outputs:
-      has_key: ${{ steps.key.outputs.has_key }}
+      run: ${{ steps.check.outputs.run }}
     steps:
-      - id: key
+      - id: check
         env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          HAS_KEY: ${{ secrets.ANTHROPIC_API_KEY != '' }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SENDER: ${{ github.event.sender.login || github.actor }}
         run: |
-          if [ -n "$ANTHROPIC_API_KEY" ]; then echo "has_key=true" >> "$GITHUB_OUTPUT";
-          else echo "has_key=false" >> "$GITHUB_OUTPUT"; echo "::notice::ANTHROPIC_API_KEY secret not set: review skipped"; fi
-  review:
+          if [ "$HAS_KEY" != "true" ]; then
+            echo "::notice::ANTHROPIC_API_KEY secret not set: review skipped"; echo "run=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          perm=$(gh api "repos/${REPO}/collaborators/${SENDER}/permission" --jq .permission || echo none)
+          case "$perm" in
+            admin|maintain|write) echo "run=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::notice::${SENDER} has '${perm}' permission: review needs a maintainer"; echo "run=false" >> "$GITHUB_OUTPUT" ;;
+          esac
+
+  # Builds and tests the PR code. No secrets here.
+  checks:
     needs: gate
-    if: needs.gate.outputs.has_key == 'true'
+    if: needs.gate.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@a86ccf9e67438f66f1f6ec60049da2d5d104dff3 # just
+      - name: just rust-ci (log for the reviewers)
+        run: |
+          mkdir -p ci
+          set +e
+          just rust-ci > ci/rust-ci.log 2>&1
+          echo "just rust-ci exit status: $?" >> ci/rust-ci.log
+          tail -n 40 ci/rust-ci.log
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ci-log
+          path: ci/rust-ci.log
+
+  review:
+    needs: [gate, checks]
+    if: needs.gate.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
         tool: [review-council, gauntlet]
-    env:
-      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-      BASE: ${{ github.event_name == 'workflow_dispatch' && inputs.base || github.base_ref }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
           # review the PR head commit itself, not the merge ref
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: actions/setup-node@v4
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
-      - uses: dtolnay/rust-toolchain@stable
+      - name: install claude (pinned)
+        working-directory: ${{ runner.temp }}
+        run: npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
+      - name: install review-council skill (pinned)
+        if: matrix.tool == 'review-council'
+        working-directory: ${{ runner.temp }}
+        run: npx --yes "github:ianpcook/review-council-skill#${REVIEW_COUNCIL_SHA}" install --target claude
+      - name: install code-gauntlet plugin (pinned)
+        if: matrix.tool == 'gauntlet'
+        working-directory: ${{ runner.temp }}
+        run: |
+          git clone --quiet https://github.com/liatrio-labs/claude-code-gauntlet.git code-gauntlet
+          git -C code-gauntlet checkout --quiet --detach "${GAUNTLET_SHA}"
+          claude plugin marketplace add "$PWD/code-gauntlet"
+          claude plugin install code-gauntlet@code-gauntlet
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          components: rustfmt, clippy
-      - uses: taiki-e/install-action@just
-      - run: npm install -g @anthropic-ai/claude-code
-      - run: just ${{ matrix.tool }} "origin/${BASE}"
-      - if: always()
-        uses: actions/upload-artifact@v4
+          name: ci-log
+          path: reviews/ci
+      - name: review (only step with the key; runs no repository code, agent tools read-only)
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          BASE: ${{ github.event_name == 'workflow_dispatch' && inputs.base || github.base_ref }}
+          TOOL: ${{ matrix.tool }}
+        run: |
+          base="origin/${BASE}"
+          git rev-parse --verify --quiet "${base}^{commit}" > /dev/null || { echo "unknown base ${base}" >&2; exit 1; }
+          head=$(git rev-parse HEAD)
+          ro="Read,Grep,Glob,Task,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git status:*),Bash(git rev-parse:*),Bash(git merge-base:*)"
+          deny="Read(//proc/**),Read(//sys/**),Read(~/.claude/**),Read(~/.config/**),Read(~/.npmrc)"
+          ci="The build/test log of this head (run without secrets) is reviews/ci/rust-ci.log; do not build or run the code."
+          mkdir -p reviews
+          if [ "$TOOL" = review-council ]; then
+            claude -p "Use the review-council skill (lanes=all) to review this branch: the frozen diff is \`git diff --diff-filter=d ${base}...HEAD\` at HEAD ${head}. ${ci} Review only: do not edit, commit or push anything in the repository. Write the final council report (verdict, findings with evidence, critic notes, coverage) as markdown to reviews/review-council.md." \
+              --allowedTools "${ro},Write(reviews/**),Edit(reviews/**)" --disallowedTools "${deny}" \
+              --output-format text | tee reviews/review-council.log
+          else
+            GAUNTLET_SCRIPTS=$(dirname "$(find ~/.claude/plugins -path '*code-gauntlet*' -name verify_findings.py | head -n 1)")
+            CODE_GAUNTLET_HEADLESS=1 CODE_GAUNTLET_DELIVERY=markdown CODE_GAUNTLET_POST_MODE=dry-run \
+            CODE_GAUNTLET_PR_NOT_FOUND_POLICY=local \
+              claude -p "/code-gauntlet full review of this branch's changes against ${base} (git diff ${base}...HEAD). ${ci}" \
+              --allowedTools "${ro},Workflow(code-gauntlet:code-gauntlet-pipeline),Bash(python3 ${GAUNTLET_SCRIPTS}/:*),Write(.code-gauntlet/**)" \
+              --disallowedTools "${deny}" \
+              --output-format text | tee reviews/code-gauntlet.log
+            report=$(find .code-gauntlet -name '*.md' -type f -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n 1 | cut -d' ' -f2-)
+            if [ -z "$report" ]; then echo "no gauntlet report under .code-gauntlet/" >&2; exit 1; fi
+            cp "$report" reviews/code-gauntlet.md
+          fi
+      - name: reports do not contain the key
+        id: leak
+        if: always()
+        env:
+          K: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          if grep -rqF -- "$K" reviews .code-gauntlet 2>/dev/null; then echo "::error::key found in a report: not uploaded"; exit 1; fi
+      - if: always() && steps.leak.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.tool }}
           path: |
