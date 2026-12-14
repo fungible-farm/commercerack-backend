@@ -101,7 +101,8 @@ const ORDER_COLS: &str = "id, number, customer_id, email::text AS email, currenc
     discount_minor, total_minor, paid_minor, refunded_minor, status, financial_status, fulfillment_status, cancelled_at, created_at";
 
 /// Place an order from a cart. Idempotent per cart: a completed cart returns its existing order.
-/// One tx: lock cart → reprice from catalog → commit inventory → insert order snapshot → complete cart.
+/// One tx: lock cart → reprice from catalog → commit inventory → insert order snapshot → redeem discount +
+/// debit gift cards → complete cart → order number (last lock) → events; zero total → paid.
 pub async fn checkout(
     tx: &mut Tx,
     shop_id: Uuid,
