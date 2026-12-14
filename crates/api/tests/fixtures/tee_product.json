@@ -1,0 +1,12 @@
+{
+  "title": "Organic Tee",
+  "description": "Soft cotton tee",
+  "status": "active",
+  "vendor": "Fungible Farm",
+  "tags": ["apparel"],
+  "options": [{"name": "Size", "values": ["S", "M"]}],
+  "variants": [
+    {"sku": "TEE-S", "price_minor": 2500, "options": ["S"], "inventory_quantity": 5},
+    {"sku": "TEE-M", "price_minor": 2700, "compare_at_minor": 3000, "options": ["M"], "inventory_quantity": 1}
+  ]
+}

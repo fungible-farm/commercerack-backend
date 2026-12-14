@@ -1,0 +1,535 @@
+//! SQL for the catalog. Every fn runs inside a tenant tx; RLS + explicit shop_id double-scope writes.
+
+use std::collections::HashMap;
+
+use commercerack_core::{Currency, Error, Money, new_id};
+use commercerack_db::{DbResultExt, Tx};
+use commercerack_inventory as inventory;
+use uuid::Uuid;
+use validator::Validate;
+
+use crate::variants::{self, handle_for};
+use crate::{
+    Collection, CollectionInput, OptionInput, Page, Product, ProductInput, ProductOption,
+    ProductPatch, ProductQuery, ProductStatus, Variant, VariantInput, VariantPatch,
+};
+
+#[derive(sqlx::FromRow)]
+struct ProductRow {
+    id: Uuid,
+    handle: String,
+    title: String,
+    description: String,
+    status: String,
+    vendor: String,
+    product_type: String,
+    tags: Vec<String>,
+    created_at: chrono::DateTime<chrono::Utc>,
+    updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(sqlx::FromRow)]
+struct VariantRow {
+    id: Uuid,
+    product_id: Uuid,
+    title: String,
+    sku: Option<String>,
+    barcode: Option<String>,
+    price_minor: i64,
+    compare_at_minor: Option<i64>,
+    weight_g: i32,
+    position: i32,
+    options: Vec<String>,
+}
+
+const PRODUCT_COLS: &str = "p.id, p.handle::text AS handle, p.title, p.description, p.status, p.vendor, p.product_type, p.tags, p.created_at, p.updated_at";
+
+fn invalid(e: &validator::ValidationErrors) -> Error {
+    Error::invalid(e.to_string().replace('\n', "; "))
+}
+
+pub async fn create_product(
+    tx: &mut Tx,
+    shop_id: Uuid,
+    currency: Currency,
+    input: ProductInput,
+) -> Result<Product, Error> {
+    input.validate().map_err(|e| invalid(&e))?;
+    variants::validate(&input.options, &input.variants)?;
+    let id = new_id();
+    let handle = handle_for(input.handle.as_deref(), &input.title)?;
+    sqlx::query(
+        "INSERT INTO products (id, shop_id, handle, title, description, status, vendor, product_type, tags) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+    )
+    .bind(id)
+    .bind(shop_id)
+    .bind(&handle)
+    .bind(&input.title)
+    .bind(&input.description)
+    .bind(input.status.as_str())
+    .bind(&input.vendor)
+    .bind(&input.product_type)
+    .bind(&input.tags)
+    .execute(&mut **tx)
+    .await
+    .db()?;
+    // option value text → id, per option position
+    let mut value_ids: Vec<HashMap<String, Uuid>> = Vec::new();
+    for (pos, o) in (0i32..).zip(&input.options) {
+        let oid = new_id();
+        sqlx::query("INSERT INTO product_options (id, shop_id, product_id, name, position) VALUES ($1, $2, $3, $4, $5)")
+            .bind(oid)
+            .bind(shop_id)
+            .bind(id)
+            .bind(&o.name)
+            .bind(pos)
+            .execute(&mut **tx)
+            .await
+            .db()?;
+        let mut m = HashMap::new();
+        for (vpos, v) in (0i32..).zip(&o.values) {
+            let vid = new_id();
+            sqlx::query("INSERT INTO product_option_values (id, shop_id, option_id, value, position) VALUES ($1, $2, $3, $4, $5)")
+                .bind(vid)
+                .bind(shop_id)
+                .bind(oid)
+                .bind(v)
+                .bind(vpos)
+                .execute(&mut **tx)
+                .await
+                .db()?;
+            m.insert(v.clone(), vid);
+        }
+        value_ids.push(m);
+    }
+    for (pos, v) in (0i32..).zip(&input.variants) {
+        let ids: Vec<Uuid> = value_ids
+            .iter()
+            .zip(&v.options)
+            .filter_map(|(m, val)| m.get(val).copied())
+            .collect();
+        insert_variant(tx, shop_id, id, pos, v, &ids).await?;
+    }
+    get_product(tx, currency, id).await
+}
+
+async fn insert_variant(
+    tx: &mut Tx,
+    shop_id: Uuid,
+    product_id: Uuid,
+    position: i32,
+    v: &VariantInput,
+    value_ids: &[Uuid],
+) -> Result<Uuid, Error> {
+    let vid = new_id();
+    let title = v
+        .title
+        .clone()
+        .unwrap_or_else(|| variants::title(&v.options));
+    sqlx::query(
+        "INSERT INTO variants (id, shop_id, product_id, title, sku, barcode, price_minor, compare_at_minor, weight_g, position) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+    )
+    .bind(vid)
+    .bind(shop_id)
+    .bind(product_id)
+    .bind(title)
+    .bind(&v.sku)
+    .bind(&v.barcode)
+    .bind(v.price_minor)
+    .bind(v.compare_at_minor)
+    .bind(v.weight_g)
+    .bind(position)
+    .execute(&mut **tx)
+    .await
+    .db()?;
+    for ov in value_ids {
+        sqlx::query("INSERT INTO variant_option_values (shop_id, variant_id, option_value_id) VALUES ($1, $2, $3)")
+            .bind(shop_id)
+            .bind(vid)
+            .bind(ov)
+            .execute(&mut **tx)
+            .await
+            .db()?;
+    }
+    inventory::create_item(
+        tx,
+        shop_id,
+        vid,
+        v.track_inventory,
+        v.allow_backorder,
+        v.inventory_quantity,
+    )
+    .await?;
+    Ok(vid)
+}
+
+/// Add a variant to an existing product; `options` must name a new, valid combination.
+pub async fn add_variant(
+    tx: &mut Tx,
+    shop_id: Uuid,
+    currency: Currency,
+    product_id: Uuid,
+    v: VariantInput,
+) -> Result<Product, Error> {
+    v.validate().map_err(|e| invalid(&e))?;
+    let p = get_product(tx, currency, product_id).await?;
+    let opts: Vec<OptionInput> = p
+        .options
+        .iter()
+        .map(|o| OptionInput {
+            name: o.name.clone(),
+            values: o.values.clone(),
+        })
+        .collect();
+    let existing: Vec<VariantInput> = p
+        .variants
+        .iter()
+        .map(|x| VariantInput {
+            title: None,
+            sku: x.sku.clone(),
+            barcode: None,
+            price_minor: 0,
+            compare_at_minor: None,
+            weight_g: 0,
+            options: x.options.clone(),
+            inventory_quantity: 0,
+            track_inventory: true,
+            allow_backorder: false,
+        })
+        .chain(std::iter::once(v.clone()))
+        .collect();
+    variants::validate(&opts, &existing)?;
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT ov.id FROM product_options o JOIN product_option_values ov ON ov.option_id = o.id \
+         JOIN unnest($2::text[]) WITH ORDINALITY AS want(value, ord) ON want.value = ov.value AND want.ord = o.position + 1 \
+         WHERE o.product_id = $1 ORDER BY o.position",
+    )
+    .bind(product_id)
+    .bind(&v.options)
+    .fetch_all(&mut **tx)
+    .await
+    .db()?;
+    let pos = i32::try_from(p.variants.len()).map_err(|_| Error::invalid("too many variants"))?;
+    insert_variant(tx, shop_id, product_id, pos, &v, &ids).await?;
+    get_product(tx, currency, product_id).await
+}
+
+pub async fn update_variant(
+    tx: &mut Tx,
+    currency: Currency,
+    variant_id: Uuid,
+    p: VariantPatch,
+) -> Result<Product, Error> {
+    p.validate().map_err(|e| invalid(&e))?;
+    let product_id: Uuid = sqlx::query_scalar(
+        "UPDATE variants SET title = coalesce($2, title), sku = coalesce($3, sku), barcode = coalesce($4, barcode), \
+           price_minor = coalesce($5, price_minor), \
+           compare_at_minor = CASE WHEN $6::bigint IS NULL THEN compare_at_minor WHEN $6 = 0 THEN NULL ELSE $6 END, \
+           weight_g = coalesce($7, weight_g) \
+         WHERE id = $1 RETURNING product_id",
+    )
+    .bind(variant_id)
+    .bind(p.title)
+    .bind(p.sku)
+    .bind(p.barcode)
+    .bind(p.price_minor)
+    .bind(p.compare_at_minor)
+    .bind(p.weight_g)
+    .fetch_optional(&mut **tx)
+    .await
+    .db()?
+    .ok_or(Error::NotFound)?;
+    get_product(tx, currency, product_id).await
+}
+
+pub async fn delete_variant(tx: &mut Tx, variant_id: Uuid) -> Result<(), Error> {
+    let (product_id,): (Uuid,) = sqlx::query_as("SELECT product_id FROM variants WHERE id = $1")
+        .bind(variant_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .db()?
+        .ok_or(Error::NotFound)?;
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM variants WHERE product_id = $1")
+        .bind(product_id)
+        .fetch_one(&mut **tx)
+        .await
+        .db()?;
+    if n <= 1 {
+        return Err(Error::invalid("a product needs at least one variant"));
+    }
+    sqlx::query("DELETE FROM variants WHERE id = $1")
+        .bind(variant_id)
+        .execute(&mut **tx)
+        .await
+        .db()?;
+    Ok(())
+}
+
+pub async fn update_product(
+    tx: &mut Tx,
+    currency: Currency,
+    id: Uuid,
+    p: ProductPatch,
+) -> Result<Product, Error> {
+    p.validate().map_err(|e| invalid(&e))?;
+    let handle = p
+        .handle
+        .as_deref()
+        .map(|h| handle_for(Some(h), h))
+        .transpose()?;
+    let n = sqlx::query(
+        "UPDATE products SET handle = coalesce($2, handle), title = coalesce($3, title), description = coalesce($4, description), \
+           status = coalesce($5, status), vendor = coalesce($6, vendor), product_type = coalesce($7, product_type), tags = coalesce($8, tags) \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(handle)
+    .bind(p.title)
+    .bind(p.description)
+    .bind(p.status.map(ProductStatus::as_str))
+    .bind(p.vendor)
+    .bind(p.product_type)
+    .bind(p.tags)
+    .execute(&mut **tx)
+    .await
+    .db()?
+    .rows_affected();
+    if n == 0 {
+        return Err(Error::NotFound);
+    }
+    get_product(tx, currency, id).await
+}
+
+pub async fn delete_product(tx: &mut Tx, id: Uuid) -> Result<(), Error> {
+    let n = sqlx::query("DELETE FROM products WHERE id = $1")
+        .bind(id)
+        .execute(&mut **tx)
+        .await
+        .db()?
+        .rows_affected();
+    if n == 0 { Err(Error::NotFound) } else { Ok(()) }
+}
+
+pub async fn get_product(tx: &mut Tx, currency: Currency, id: Uuid) -> Result<Product, Error> {
+    let row: ProductRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {PRODUCT_COLS} FROM products p WHERE p.id = $1"
+    )))
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await
+    .db()?
+    .ok_or(Error::NotFound)?;
+    Ok(hydrate(tx, currency, vec![row]).await?.remove(0))
+}
+
+/// Storefront lookup: only `active` products are visible.
+pub async fn get_active_by_handle(
+    tx: &mut Tx,
+    currency: Currency,
+    handle: &str,
+) -> Result<Product, Error> {
+    let row: ProductRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {PRODUCT_COLS} FROM products p WHERE p.handle = $1::citext AND p.status = 'active'"
+    )))
+    .bind(handle)
+    .fetch_optional(&mut **tx)
+    .await
+    .db()?
+    .ok_or(Error::NotFound)?;
+    Ok(hydrate(tx, currency, vec![row]).await?.remove(0))
+}
+
+/// Keyset-paginated list. `storefront` forces status=active and published collections.
+pub async fn list_products(
+    tx: &mut Tx,
+    currency: Currency,
+    q: &ProductQuery,
+    storefront: bool,
+) -> Result<Page<Product>, Error> {
+    let limit = q.limit.unwrap_or(50).clamp(1, 250);
+    let status = if storefront {
+        Some(ProductStatus::Active)
+    } else {
+        q.status
+    };
+    let rows: Vec<ProductRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {PRODUCT_COLS} FROM products p \
+         WHERE ($1::uuid IS NULL OR p.id > $1) \
+           AND ($2::text IS NULL OR p.status = $2) \
+           AND ($3::text IS NULL OR p.title ILIKE '%' || replace(replace($3, '%', '\\%'), '_', '\\_') || '%') \
+           AND ($4::citext IS NULL OR EXISTS (SELECT 1 FROM collection_products cp JOIN collections c ON c.id = cp.collection_id \
+                WHERE cp.product_id = p.id AND c.handle = $4::citext AND (c.published OR NOT $5))) \
+         ORDER BY p.id LIMIT $6"
+    )))
+    .bind(q.after)
+    .bind(status.map(ProductStatus::as_str))
+    .bind(q.q.as_deref())
+    .bind(q.collection.as_deref())
+    .bind(storefront)
+    .bind(limit + 1)
+    .fetch_all(&mut **tx)
+    .await
+    .db()?;
+    let more = i64::try_from(rows.len()).unwrap_or(i64::MAX) > limit;
+    let mut items = hydrate(tx, currency, rows).await?;
+    if more {
+        items.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+    }
+    let next = if more {
+        items.last().map(|p| p.id)
+    } else {
+        None
+    };
+    Ok(Page { items, next })
+}
+
+/// Load options + variants (+ sellable stock) for many products in 3 queries.
+async fn hydrate(
+    tx: &mut Tx,
+    currency: Currency,
+    rows: Vec<ProductRow>,
+) -> Result<Vec<Product>, Error> {
+    let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+    let opts: Vec<(Uuid, Uuid, String, i32, Vec<String>)> = sqlx::query_as(
+        "SELECT o.product_id, o.id, o.name, o.position, \
+           coalesce(array_agg(v.value ORDER BY v.position) FILTER (WHERE v.id IS NOT NULL), '{}') \
+         FROM product_options o LEFT JOIN product_option_values v ON v.option_id = o.id \
+         WHERE o.product_id = ANY($1) GROUP BY o.id ORDER BY o.product_id, o.position",
+    )
+    .bind(&ids)
+    .fetch_all(&mut **tx)
+    .await
+    .db()?;
+    let vars: Vec<VariantRow> = sqlx::query_as(
+        "SELECT v.id, v.product_id, v.title, v.sku, v.barcode, v.price_minor, v.compare_at_minor, v.weight_g, v.position, \
+           coalesce((SELECT array_agg(pov.value ORDER BY po.position) FROM variant_option_values vov \
+             JOIN product_option_values pov ON pov.id = vov.option_value_id JOIN product_options po ON po.id = pov.option_id \
+             WHERE vov.variant_id = v.id), '{}') AS options \
+         FROM variants v WHERE v.product_id = ANY($1) ORDER BY v.product_id, v.position",
+    )
+    .bind(&ids)
+    .fetch_all(&mut **tx)
+    .await
+    .db()?;
+    let stock = inventory::sellable(tx, &vars.iter().map(|v| v.id).collect::<Vec<_>>()).await?;
+    let mut by_opt: HashMap<Uuid, Vec<ProductOption>> = HashMap::new();
+    for (pid, id, name, position, values) in opts {
+        by_opt.entry(pid).or_default().push(ProductOption {
+            id,
+            name,
+            position,
+            values,
+        });
+    }
+    let mut by_var: HashMap<Uuid, Vec<Variant>> = HashMap::new();
+    for v in vars {
+        by_var.entry(v.product_id).or_default().push(Variant {
+            available: stock.get(&v.id).copied().flatten(),
+            id: v.id,
+            product_id: v.product_id,
+            title: v.title,
+            sku: v.sku,
+            barcode: v.barcode,
+            price: Money::new(v.price_minor, currency),
+            compare_at_price: v.compare_at_minor.map(|c| Money::new(c, currency)),
+            weight_g: v.weight_g,
+            position: v.position,
+            options: v.options,
+        });
+    }
+    Ok(rows
+        .into_iter()
+        .map(|r| Product {
+            options: by_opt.remove(&r.id).unwrap_or_default(),
+            variants: by_var.remove(&r.id).unwrap_or_default(),
+            id: r.id,
+            handle: r.handle,
+            title: r.title,
+            description: r.description,
+            status: ProductStatus::parse(&r.status),
+            vendor: r.vendor,
+            product_type: r.product_type,
+            tags: r.tags,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+        })
+        .collect())
+}
+
+// ------------------------------------------------------------------ collections
+
+const COLL_COLS: &str =
+    "id, handle::text AS handle, title, description, published, created_at, updated_at";
+
+pub async fn create_collection(
+    tx: &mut Tx,
+    shop_id: Uuid,
+    c: CollectionInput,
+) -> Result<Collection, Error> {
+    c.validate().map_err(|e| invalid(&e))?;
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO collections (id, shop_id, handle, title, description, published) VALUES ($1, $2, $3, $4, $5, $6) RETURNING {COLL_COLS}"
+    )))
+    .bind(new_id())
+    .bind(shop_id)
+    .bind(handle_for(c.handle.as_deref(), &c.title)?)
+    .bind(&c.title)
+    .bind(&c.description)
+    .bind(c.published)
+    .fetch_one(&mut **tx)
+    .await
+    .db()
+}
+
+pub async fn list_collections(tx: &mut Tx, published_only: bool) -> Result<Vec<Collection>, Error> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLL_COLS} FROM collections WHERE published OR NOT $1 ORDER BY title"
+    )))
+    .bind(published_only)
+    .fetch_all(&mut **tx)
+    .await
+    .db()
+}
+
+pub async fn get_collection_by_handle(
+    tx: &mut Tx,
+    handle: &str,
+    published_only: bool,
+) -> Result<Collection, Error> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLL_COLS} FROM collections WHERE handle = $1::citext AND (published OR NOT $2)"
+    )))
+    .bind(handle)
+    .bind(published_only)
+    .fetch_optional(&mut **tx)
+    .await
+    .db()?
+    .ok_or(Error::NotFound)
+}
+
+/// Replace collection membership; order of `product_ids` is the display order.
+pub async fn set_collection_products(
+    tx: &mut Tx,
+    shop_id: Uuid,
+    collection_id: Uuid,
+    product_ids: &[Uuid],
+) -> Result<(), Error> {
+    sqlx::query("DELETE FROM collection_products WHERE collection_id = $1")
+        .bind(collection_id)
+        .execute(&mut **tx)
+        .await
+        .db()?;
+    sqlx::query(
+        "INSERT INTO collection_products (shop_id, collection_id, product_id, position) \
+         SELECT $1, $2, pid, (ord - 1)::int FROM unnest($3::uuid[]) WITH ORDINALITY AS t(pid, ord)",
+    )
+    .bind(shop_id)
+    .bind(collection_id)
+    .bind(product_ids)
+    .execute(&mut **tx)
+    .await
+    .db()?;
+    Ok(())
+}

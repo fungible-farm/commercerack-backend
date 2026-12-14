@@ -6,11 +6,15 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{FromRef, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
+use commercerack_auth::Shop;
+use commercerack_core::{Error, new_id};
+use commercerack_db::{DbResultExt, tenant_tx};
 use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
 use stripe::{Client, IdempotencyKey, RequestStrategy, StripeRequest};
 use stripe_core::payment_intent::{
     CreatePaymentIntent, CreatePaymentIntentAutomaticPaymentMethods,
@@ -20,54 +24,59 @@ use stripe_webhook::Webhook;
 use utoipa::{OpenApi, ToSchema};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
-use uuid::Uuid;
+use uuid::Uuid; // concrete type: utoipa derives see through `Uuid`, not the `Id` alias
 
 use crate::config::Config;
+use crate::ledger::{self, NewIntent};
 use crate::status::{self, IntentStatus};
-use crate::store::{Applied, NewIntent, OrderAmounts, PaymentStore};
 
-/// Shared state. Ports are trait objects so handlers stay non-generic (utoipa `routes!`).
-pub struct Payments {
-    pub cfg: Config,
-    pub stripe: Client,
-    pub store: Arc<dyn PaymentStore>,
-    pub orders: Arc<dyn OrderAmounts>,
+struct Inner {
+    pool: PgPool,
+    cfg: Config,
+    stripe: Client,
 }
 
-type St = State<Arc<Payments>>;
+/// Payments state; cheap to clone. Routers are returned with this state applied.
+#[derive(Clone)]
+pub struct PaymentsState(Arc<Inner>);
+
+impl PaymentsState {
+    /// # Errors
+    /// Invalid Stripe client configuration.
+    pub fn new(pool: PgPool, cfg: Config) -> Result<Self, stripe::StripeError> {
+        let stripe = crate::stripe_client(&cfg)?;
+        Ok(Self(Arc::new(Inner { pool, cfg, stripe })))
+    }
+}
+
+// `Shop` extractor needs the pool.
+impl FromRef<PaymentsState> for PgPool {
+    fn from_ref(s: &PaymentsState) -> PgPool {
+        s.0.pool.clone()
+    }
+}
+
+type St = State<PaymentsState>;
 
 #[derive(OpenApi)]
-#[openapi(info(title = "commercerack payments"), tags((name = "payments")))]
+#[openapi(tags((name = "payments", description = "Stripe: card, Apple Pay, Google Pay")))]
 pub struct PaymentsApi;
 
-/// `GET /config`, `POST /intents`; mount at `/storefront/api/v1/payments`.
-pub fn storefront_routes(state: Arc<Payments>) -> OpenApiRouter {
+/// `GET /config`, `POST /intents`. Nest at `/storefront/api/v1/payments`.
+pub fn storefront_routes<S: Clone + Send + Sync + 'static>(
+    state: PaymentsState,
+) -> OpenApiRouter<S> {
     OpenApiRouter::with_openapi(PaymentsApi::openapi())
         .routes(routes!(get_config))
         .routes(routes!(create_intent))
         .with_state(state)
 }
 
-/// `POST /webhooks/stripe`; mount at the root. Not in OpenAPI (Stripe-only caller).
-pub fn webhook_routes(state: Arc<Payments>) -> Router {
+/// `POST /webhooks/stripe`; merge at the root. Not in OpenAPI (Stripe is the only caller).
+pub fn webhook_routes<S: Clone + Send + Sync + 'static>(state: PaymentsState) -> Router<S> {
     Router::new()
         .route("/webhooks/stripe", axum::routing::post(webhook))
         .with_state(state)
-}
-
-#[derive(Serialize, ToSchema)]
-pub struct ErrorBody {
-    pub error: String,
-}
-
-fn err(code: StatusCode, msg: &str) -> Response {
-    (
-        code,
-        Json(ErrorBody {
-            error: msg.to_owned(),
-        }),
-    )
-        .into_response()
 }
 
 #[derive(Serialize, ToSchema)]
@@ -80,15 +89,13 @@ pub struct ConfigBody {
 #[utoipa::path(get, path = "/config", tag = "payments", responses((status = 200, body = ConfigBody)))]
 async fn get_config(State(st): St) -> Json<ConfigBody> {
     Json(ConfigBody {
-        publishable_key: st.cfg.stripe_publishable_key.clone(),
-        manual_capture: st.cfg.manual_capture(),
+        publishable_key: st.0.cfg.stripe_publishable_key.clone(),
+        manual_capture: st.0.cfg.manual_capture(),
     })
 }
 
 #[derive(Deserialize, Serialize, ToSchema)]
 pub struct CreateIntentReq {
-    /// ⚠️ temporary: becomes the `commercerack_auth::Shop` extractor (host / X-Shop-Domain).
-    pub shop_id: Uuid,
     pub order_id: Uuid,
 }
 
@@ -102,43 +109,45 @@ pub struct CreateIntentRes {
 }
 
 /// Create (or replay) the PaymentIntent for an order. Amount comes from the order, never the client.
-#[utoipa::path(post, path = "/intents", tag = "payments", request_body = CreateIntentReq, responses(
-    (status = 200, body = CreateIntentRes),
-    (status = 404, body = ErrorBody, description = "order not found"),
-    (status = 409, body = ErrorBody, description = "order already paid or authorized"),
-    (status = 422, body = ErrorBody, description = "nothing due or unsupported currency"),
-    (status = 502, body = ErrorBody, description = "Stripe error"),
-))]
-async fn create_intent(State(st): St, Json(req): Json<CreateIntentReq>) -> Response {
-    let due = match st.orders.amount_due(req.shop_id, req.order_id).await {
-        Ok(Some(d)) => d,
-        Ok(None) => return err(StatusCode::NOT_FOUND, "order not found"),
-        Err(e) => return internal(&e),
-    };
-    if due.amount_minor <= 0 {
-        return err(StatusCode::UNPROCESSABLE_ENTITY, "nothing due");
+#[utoipa::path(post, path = "/intents", tag = "payments", request_body = CreateIntentReq,
+    params(("X-Shop-Domain" = Option<String>, Header, description = "shop domain; defaults to Host")),
+    responses(
+        (status = 200, body = CreateIntentRes),
+        (status = 404, description = "order not found"),
+        (status = 409, description = "order not payable (paid, authorized, cancelled)"),
+    ))]
+async fn create_intent(
+    State(st): St,
+    shop: Shop,
+    Json(req): Json<CreateIntentReq>,
+) -> Result<Json<CreateIntentRes>, Error> {
+    let s = &st.0;
+    let mut tx = tenant_tx(&s.pool, shop.id).await.db()?;
+    let due = commercerack_order::amount_due(&mut tx, req.order_id)
+        .await?
+        .ok_or_else(|| Error::conflict("order not payable"))?;
+    let existing = ledger::order_intents(&mut tx, req.order_id).await?;
+    drop(tx); // read-only; never hold a tx across the Stripe call
+    if existing
+        .iter()
+        .any(|x| matches!(x, IntentStatus::Succeeded | IntentStatus::RequiresCapture))
+    {
+        return Err(Error::conflict("order already paid or authorized"));
     }
-    match st.store.order_intents(req.shop_id, req.order_id).await {
-        Ok(v)
-            if v.iter()
-                .any(|s| matches!(s, IntentStatus::Succeeded | IntentStatus::RequiresCapture)) =>
-        {
-            return err(StatusCode::CONFLICT, "order already paid or authorized");
-        }
-        Ok(_) => {}
-        Err(e) => return internal(&e),
-    }
-    let Ok(currency) = stripe_types::Currency::from_str(&due.currency.to_ascii_lowercase());
+    let code = due.currency.code().to_owned(); // "USD"
+    let Ok(currency) = stripe_types::Currency::from_str(&code.to_ascii_lowercase());
     if matches!(currency, stripe_types::Currency::Unknown(_)) {
-        return err(StatusCode::UNPROCESSABLE_ENTITY, "unsupported currency");
+        return Err(Error::invalid(format!(
+            "currency {code} not supported by Stripe"
+        )));
     }
-    let capture = if st.cfg.manual_capture() {
+    let capture = if s.cfg.manual_capture() {
         PaymentIntentCaptureMethod::Manual
     } else {
         PaymentIntentCaptureMethod::Automatic
     };
     let meta = HashMap::from([
-        ("shop_id".to_owned(), req.shop_id.to_string()),
+        ("shop_id".to_owned(), shop.id.to_string()),
         ("order_id".to_owned(), req.order_id.to_string()),
     ]);
     // automatic_payment_methods: Dashboard-enabled methods → card + Apple Pay + Google Pay wallets.
@@ -147,87 +156,65 @@ async fn create_intent(State(st): St, Json(req): Json<CreateIntentReq>) -> Respo
         .capture_method(capture)
         .metadata(meta);
     // Same order + amount + currency → same key → Stripe replays the original intent (24h).
-    let key = format!("crk-{}-{}-{}", req.order_id, due.amount_minor, due.currency);
-    let Ok(key) = IdempotencyKey::new(key) else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "idempotency key");
-    };
-    let pi: PaymentIntent = match create
+    let key = IdempotencyKey::new(format!("crk-{}-{}-{code}", req.order_id, due.amount_minor))
+        .map_err(|e| Error::Internal(e.to_string()))?;
+    let pi: PaymentIntent = create
         .customize()
         .request_strategy(RequestStrategy::Idempotent(key))
-        .send(&st.stripe)
+        .send(&s.stripe)
         .await
-    {
-        Ok(pi) => pi,
-        Err(e) => {
-            tracing::error!(error = %e, "stripe create intent");
-            return err(StatusCode::BAD_GATEWAY, "stripe error");
-        }
-    };
-    let id = Uuid::now_v7();
+        .map_err(|e| Error::Internal(format!("stripe: {e}")))?;
     let new = NewIntent {
-        id,
-        shop_id: req.shop_id,
+        id: new_id(),
+        shop_id: shop.id,
         order_id: req.order_id,
         stripe_intent_id: pi.id.to_string(),
         amount_minor: due.amount_minor,
-        currency: due.currency.clone(),
+        currency: code.clone(),
         livemode: pi.livemode,
     };
-    if let Err(e) = st.store.insert_intent(new).await {
-        return internal(&e);
-    }
-    Json(CreateIntentRes {
-        id,
-        stripe_intent_id: pi.id.to_string(),
+    ledger::insert_intent(&s.pool, &new).await?;
+    Ok(Json(CreateIntentRes {
+        id: new.id,
+        stripe_intent_id: new.stripe_intent_id,
         client_secret: pi.client_secret,
         amount_minor: due.amount_minor,
-        currency: due.currency,
-    })
-    .into_response()
-}
-
-fn internal(e: &dyn std::error::Error) -> Response {
-    tracing::error!(error = %e, "store");
-    err(StatusCode::INTERNAL_SERVER_ERROR, "store error")
-}
-
-#[derive(Serialize)]
-struct WebhookRes {
-    result: Option<Applied>,
+        currency: code,
+    }))
 }
 
 async fn webhook(State(st): St, headers: HeaderMap, body: Bytes) -> Response {
+    let bad = |m: &str| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": m })),
+        )
+            .into_response()
+    };
     let Some(sig) = headers
         .get("stripe-signature")
         .and_then(|v| v.to_str().ok())
     else {
-        return err(StatusCode::BAD_REQUEST, "missing Stripe-Signature");
+        return bad("missing Stripe-Signature");
     };
     let Ok(payload) = std::str::from_utf8(&body) else {
-        return err(StatusCode::BAD_REQUEST, "payload not utf-8");
+        return bad("payload not utf-8");
     };
-    let event = match Webhook::construct_event(payload, sig, &st.cfg.stripe_webhook_secret) {
+    let event = match Webhook::construct_event(payload, sig, &st.0.cfg.stripe_webhook_secret) {
         Ok(e) => e,
         Err(e) => {
             tracing::warn!(error = %e, "webhook rejected");
-            return err(StatusCode::BAD_REQUEST, "invalid signature or payload");
+            return bad("invalid signature or payload");
         }
     };
     let Some(t) = status::from_event(&event.data.object) else {
-        return Json(WebhookRes { result: None }).into_response(); // ignored event type
+        return Json(serde_json::json!({ "result": null })).into_response(); // ignored event type
     };
-    match st
-        .store
-        .apply(event.id.as_str(), event.type_.as_str(), &t)
-        .await
-    {
-        Ok(applied) => {
-            tracing::info!(event = event.id.as_str(), intent = %t.stripe_intent_id, ?applied, "webhook");
-            Json(WebhookRes {
-                result: Some(applied),
-            })
-            .into_response()
+    match ledger::apply_event(&st.0.pool, event.id.as_str(), event.type_.as_str(), &t).await {
+        Ok(r) => {
+            tracing::info!(event = event.id.as_str(), intent = %t.stripe_intent_id, ?r, "webhook");
+            Json(serde_json::json!({ "result": r })).into_response()
         }
-        Err(e) => internal(&e), // 5xx → Stripe retries with backoff for up to 3 days
+        Err(e) => e.into_response(), // 5xx → Stripe retries with backoff for up to 3 days
     }
 }

@@ -15,55 +15,52 @@ units plus an uppercase ISO 4217 currency.
 sequenceDiagram
     participant B as Storefront
     participant A as commercerack-api (payments routes)
-    participant O as commercerack-order (OrderAmounts)
+    participant O as commercerack-order
     participant S as Stripe
-    participant DB as Postgres
+    participant DB as Postgres (RLS per shop)
     B->>A: GET /storefront/api/v1/payments/config
     A-->>B: publishable_key
-    B->>A: POST /storefront/api/v1/payments/intents {shop_id, order_id}
-    A->>O: amount_due(shop, order)
+    B->>A: POST /storefront/api/v1/payments/intents {order_id} (X-Shop-Domain / Host)
+    A->>O: amount_due(tx, order_id)
     A->>S: create PaymentIntent (idempotency key crk-order-amount-currency)
-    A->>DB: payment_intents
+    A->>DB: payment_intents + stripe_intent_routes
     A-->>B: client_secret
     B->>S: stripe.confirmPayment (card / Apple Pay / Google Pay)
     S->>A: POST /webhooks/stripe (signed)
-    A->>DB: stripe_events de-dup, intent status, payment_transactions
+    A->>DB: route → shop, tenant_tx: stripe_events de-dup, intent status, payment_transactions
+    A->>O: record_payment(tx, PaymentEvent) → orders.financial_status
 ```
 
 ## Mounting
 
 ```rust
-let payments = Arc::new(commercerack_payments::Payments { cfg, stripe, store, orders });
-let (storefront, spec) = commercerack_payments::storefront_routes(payments.clone()).split_for_parts();
-app.nest("/storefront/api/v1/payments", storefront)
-   .merge(commercerack_payments::webhook_routes(payments)); // /webhooks/stripe
+let payments = PaymentsState::new(pool.clone(), commercerack_payments::Config::from_env()?)?;
+router
+    .nest("/storefront/api/v1/payments", commercerack_payments::storefront_routes(payments.clone())) // OpenApiRouter<S>
+    .merge(commercerack_payments::webhook_routes(payments)); // /webhooks/stripe
 ```
 
-`store: Arc<dyn PaymentStore>` is `PgStore`. `orders: Arc<dyn OrderAmounts>` comes from commercerack-order.
-`PaymentsApi` / `spec` is the utoipa OpenAPI that gets merged into the server spec.
+Both routers come back with the payments state already applied, so they work with any outer state `S`.
+The tenant comes from the `commercerack_auth::Shop` extractor (`X-Shop-Domain`, else `Host`).
 
 ## Routes
 
 | Route | Body / result |
 |---|---|
 | `GET …/payments/config` | `{publishable_key, manual_capture}`. No secrets. |
-| `POST …/payments/intents` | `{shop_id, order_id}` → `{id, stripe_intent_id, client_secret, amount_minor, currency}`. Errors: 404 no order; 409 already succeeded or authorized; 422 nothing due or unsupported currency; 502 Stripe |
-| `POST /webhooks/stripe` | Verified with `Stripe-Signature` → `{result: updated\|duplicate\|stale\|unknown_intent\|null}`. 400 bad signature; 500 store error, which makes Stripe retry |
+| `POST …/payments/intents` | `{order_id}` → `{id, stripe_intent_id, client_secret, amount_minor, currency}`. Errors: 404 unknown order (including another shop's, hidden by RLS); 409 order not payable or already paid/authorized; 422 currency unsupported by Stripe |
+| `POST /webhooks/stripe` | Verified with `Stripe-Signature` → `{result: {applied, order_event, order_outcome}}` or `{result: null}` for ignored types. 400 bad signature; 5xx makes Stripe retry |
 
-🚩 The amount always comes from `OrderAmounts`, never from the browser.
-⚠️ `shop_id` in the request body is temporary. It will be replaced by the `commercerack_auth::Shop` extractor, which reads the Host or `X-Shop-Domain` header.
+🚩 The amount comes from `commercerack_order::amount_due`, never from the browser.
 
-## Schema (`crates/payments/migrations`)
+## Schema (`crates/db/migrations/20261210000000_payments.sql`)
 
-| Table | Purpose |
-|---|---|
-| `payment_intents` | One row per Stripe intent: `shop_id`, `order_id`, amount, currency, `status` (`payment_intent_status` enum), livemode |
-| `payment_transactions` | Ledger rows `kind` ∈ authorization/sale/capture/void/refund/dispute, `status` ∈ pending/success/failure. Unique on `(stripe_object_id, kind)`, so cumulative refunds and disputes update their row in place |
-| `stripe_events` | Webhook idempotency (`evt_…`) |
-
-🤓 These files move to `crates/db/migrations` (as `20261210…`) when commercerack-db lands. At that point
-they gain `shop_id REFERENCES shops(id) ON DELETE CASCADE`, `crk_enable_tenant_rls()`, and run inside
-`tenant_tx`.
+| Table | RLS | Purpose |
+|---|---|---|
+| `payment_intents` | yes | One row per Stripe intent: `order_id` (FK orders), amount, currency, `status` enum, livemode |
+| `payment_transactions` | yes | Ledger rows: `kind` ∈ authorization/sale/capture/void/refund/dispute, `status` ∈ pending/success/failure. Unique on `(stripe_object_id, kind)`, so cumulative refunds and disputes upsert |
+| `stripe_intent_routes` | no | `pi_…` → `shop_id`. Webhooks resolve the tenant here before opening `tenant_tx` |
+| `stripe_events` | no | Webhook idempotency (`evt_…`) |
 
 ## Status rules (`src/status.rs`)
 
@@ -80,7 +77,12 @@ they gain `shop_id REFERENCES shops(id) ON DELETE CASCADE`, `crk_enable_tenant_r
 | `charge.refunded` | `refund` success, cumulative `amount_refunded` per charge |
 | `charge.dispute.created/updated/closed` | `dispute`: pending, then failure if lost or success if won |
 
-Enable exactly these events on the Stripe webhook endpoint. commercerack-order derives `financial_status` from them.
+Each new or changed ledger row is passed to `commercerack_order::record_payment` as one of:
+authorization → `Authorized`, sale or capture → `Captured`, failure → `Failed`, void → `Voided`,
+refund or lost dispute → `Refunded{increment}`. Stripe refund totals are cumulative, so the payments
+crate sends only the difference. All of this runs in the same transaction as the event de-dup.
+
+Enable exactly these events on the Stripe webhook endpoint.
 
 ## Configuration (env, `Config::from_env`)
 
@@ -101,8 +103,8 @@ const api = '/storefront/api/v1/payments';
 const cfg = await (await fetch(`${api}/config`)).json();
 const stripe = await loadStripe(cfg.publishable_key);
 const { client_secret } = await (await fetch(`${api}/intents`, {
-  method: 'POST', headers: { 'content-type': 'application/json' },
-  body: JSON.stringify({ shop_id, order_id }),
+  method: 'POST', headers: { 'content-type': 'application/json' },  // shop from Host / X-Shop-Domain
+  body: JSON.stringify({ order_id }),
 })).json();
 
 const elements = stripe.elements({ clientSecret: client_secret });
@@ -132,10 +134,9 @@ set up. Apple Pay needs Safari or iOS. Google Pay needs Chrome with a saved card
 ## Development
 
 ```sh
-just payments-deps            # stripe-mock :12111 + postgres :55433
-export DATABASE_URL=postgres://postgres:pw@127.0.0.1:55433/crk
-just rust-ci                  # fmt, clippy pedantic, unit + route tests
-just payments-test-int        # stripe-mock + Postgres integration tests
+just test-db && just stripe-mock   # postgres :55432 + stripe-mock :12111; export the printed vars
+just rust-ci                       # fmt, clippy pedantic, unit tests
+just api-test                      # sqlx::test DB tests incl. payments webhooks → order state
 ```
 
 Test cards: `4242 4242 4242 4242` succeeds, and `4000 0000 0000 9995` declines with `insufficient_funds`.
@@ -149,6 +150,6 @@ Gift cards are planned as a v1 feature in their own crate.
 
 ## Not yet
 
-- Refund and capture admin routes (`/admin/api/v1/payments/...`). Until they exist, use the Dashboard. Webhooks keep the ledger in sync either way.
+- Refund and capture admin routes (`/admin/api/v1/payments/...`). Until they exist, use the Dashboard. Webhooks keep the ledger and the order in sync either way.
 - Stripe Connect for each shop's own account. Today there is a single platform account.
-- Zero-decimal currency handling has to be checked against commercerack-core's `Money` once that exists.
+- Some currencies use a different minor-unit exponent on Stripe than in ISO 4217 (for example HUF and TWD). Those need a mapping before they can be enabled.

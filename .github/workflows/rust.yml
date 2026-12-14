@@ -1,5 +1,4 @@
-# Rust workspace (crates/*): fmt, clippy pedantic, unit + integration tests.
-# Postgres migration parity test lives in ci.yml.
+# Rust workspace: fmt, clippy pedantic, unit tests, then DB-backed tests on Postgres 17.
 name: rust
 on:
   push:
@@ -14,18 +13,17 @@ jobs:
       postgres:
         image: postgres:17
         env:
-          POSTGRES_PASSWORD: pw
-          POSTGRES_DB: crk
+          POSTGRES_HOST_AUTH_METHOD: trust
         ports: ["5432:5432"]
         options: >-
-          --health-cmd "pg_isready -U postgres -d crk"
+          --health-cmd "pg_isready -U postgres"
           --health-interval 2s --health-timeout 5s --health-retries 30
       stripe-mock:
         image: stripe/stripe-mock:latest
         ports: ["12111:12111"]
     env:
       CARGO_TERM_COLOR: never
-      DATABASE_URL: postgres://postgres:pw@127.0.0.1:5432/crk
+      DATABASE_URL: postgres://postgres@127.0.0.1:5432/postgres
       STRIPE_MOCK_URL: http://127.0.0.1:12111
     steps:
       - uses: actions/checkout@v4
@@ -35,4 +33,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@just
       - run: just rust-ci
-      - run: just payments-test-int
+      - run: just api-test
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t commercerack:ci .
+      - run: docker run --rm commercerack:ci openapi > /dev/null
