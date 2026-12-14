@@ -78,6 +78,17 @@ impl T {
         )
     }
 
+    /// Outbox topics for an aggregate, oldest first (superuser pool: bypasses RLS).
+    async fn outbox(&self, aggregate: &str) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT topic FROM outbox_events WHERE aggregate_id = $1::uuid ORDER BY id",
+        )
+        .bind(aggregate)
+        .fetch_all(&self.pool)
+        .await
+        .expect("outbox")
+    }
+
     async fn admin(&self, shop: &str) -> String {
         let (s, v) = self
             .call(
@@ -303,6 +314,21 @@ async fn browse_cart_checkout_pay_fulfill(pool: PgPool) {
         ["placed", "payment", "fulfilled"],
         "rejected manual txn rolls back"
     );
+    let (s, _) = t
+        .call(
+            "POST",
+            &format!("/admin/api/v1/orders/{oid}/fulfill"),
+            None,
+            Some(&tok),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "re-fulfill is a no-op");
+    assert_eq!(
+        t.outbox(oid).await,
+        ["order.created", "order.paid", "order.fulfilled"],
+        "one outbox event per state change, none for rejected/no-op calls"
+    );
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
@@ -370,6 +396,13 @@ async fn oversell_rejected_and_cancel_restocks(pool: PgPool) {
         (Some("cancelled"), Some("voided"))
     );
     assert_eq!(t.available(&tok, &medium).await, (1, 0));
+    assert_eq!(t.outbox(oid).await, ["order.created", "order.cancelled"]);
+    let lost = if r1.0 == StatusCode::CREATED { c2 } else { c1 };
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM outbox_events")
+        .fetch_one(&t.pool)
+        .await
+        .expect("n");
+    assert_eq!(n, 2, "failed checkouts ({lost}, oversell) leave no event");
     let (s, _) = t
         .call(
             "POST",

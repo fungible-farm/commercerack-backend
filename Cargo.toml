@@ -28,6 +28,7 @@ commercerack-order = { path = "crates/order" }
 commercerack-shipping = { path = "crates/shipping" }
 commercerack-tax = { path = "crates/tax" }
 commercerack-payments = { path = "crates/payments" }
+commercerack-events = { path = "crates/events" }
 commercerack-api = { path = "crates/api" }
 anyhow = "1"
 argon2 = { version = "0.5", features = ["std"] }

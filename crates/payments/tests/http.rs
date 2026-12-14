@@ -215,6 +215,16 @@ async fn succeeded_pays_order_and_replay_is_duplicate(pool: PgPool) {
     let (_, body) = t.hook(&p, WHSEC).await;
     assert_eq!(body["result"]["applied"], "duplicate");
     assert_eq!(t.order_fin().await.1, 1999, "no double capture");
+    let paid: Vec<(String, Value)> = sqlx::query_as(
+        "SELECT topic, payload FROM outbox_events WHERE aggregate_id = $1 ORDER BY id",
+    )
+    .bind(t.order)
+    .fetch_all(&t.pool)
+    .await
+    .expect("outbox");
+    assert_eq!(paid.len(), 1, "order.paid written once, in the webhook tx");
+    assert_eq!(paid[0].0, "order.paid");
+    assert_eq!(paid[0].1["financial_status"], "paid");
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
