@@ -66,20 +66,32 @@ shops with no rates ship free. Cart JSON adds `weight_g`, `shipping_rate`, `tax_
 - Tax: country-wide (`province: null`) and matching province rates **stack**; base = subtotal (+ shipping if
   `shipping_taxable`); each line rounded half-even. Cases: `crates/tax/tests/fixtures/tax_cases.json`.
 
+### Catalog browse + search
+
+- `GET /products?collection={handle}` orders and keyset-pages by the collection's admin-set position
+  (`PUT /admin/api/v1/collections/{id}/products`), then id; otherwise by id (creation order).
+- `GET /collections/{handle}` returns the collection plus `products` (first page, same shape as `/products` items,
+  `?limit=` 1–250, default 50) and `products_next` (pass as `after` to `/products?collection=`).
+- `q`: Postgres full-text (`english`, `websearch_to_tsquery`: `"phrase"`, `-word`, `or`) over title (weight A),
+  tags (B), description (C) via a GIN-indexed generated `products.search`; plus case-insensitive substring of
+  title or variant SKU (`%`/`_` literal). Cases: `crates/api/tests/fixtures/search_catalog.json`.
+
 Checkout is idempotent per cart. Oversell → 409 (row locks in variant-id order; concurrent last-unit test).
 Financial states: `pending → authorized → partially_paid → paid → partially_refunded → refunded`, `voided`
-(`crates/order/src/state.rs`, cases in `tests/fixtures/financial_transitions.json`).
+(`crates/order/src/state.rs`, cases in `tests/fixtures/financial_transitions.json`). A capture that would make
+`paid > total` is rejected. Verification layers (proptest, mutants): `docs/verification.md`.
 
 ## Run
 
 ```sh
 just test-db && export DATABASE_URL=…   # or any Postgres ≥ 15
 just rust-ci api-test
+just mutants                            # cargo-mutants on pure crates (cargo install cargo-mutants --locked)
 just up && CRK_OWNER_PASSWORD=… just demo-shop   # compose: Postgres 17 + API :8080
 just openapi                            # openapi.json for frontend client generation
 ```
 
 ## Not yet (see plan §3/§7)
 
-Discounts/gift cards, carrier-calculated rates + handling fees, tax-inclusive pricing/exemptions, partial fulfillments + refunds tables, media, search, outbox/webhooks,
+Discounts/gift cards, carrier-calculated rates + handling fees, tax-inclusive pricing/exemptions, partial fulfillments + refunds tables, media, search ranking/facets, outbox/webhooks,
 email, staff user management endpoints, multi-location allocation (checkout commits at the default location).

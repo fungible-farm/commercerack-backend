@@ -1,6 +1,8 @@
 # cargo-mutants (https://mutants.rs). `just mutants` = pure crates; `just mutants-diff` = PR diff.
-# DB-bound code is covered by `just api-test` (ignored sqlx tests), which mutants does not run,
-# so repo/handler mutants would be false "missed"; exclude them and the binary/OpenAPI glue.
+# `just mutants` runs unit + proptest only (pure files); `just mutants-diff` also runs the ignored
+# sqlx DB tests (--include-ignored), so DB-bound fns in a diff are judged by the e2e suite.
+# Excluded: binary, axum/OpenAPI glue, migrations runner, raw SQL repos (asserted by api tests, mutants of
+# SQL strings are not generated anyway) and figment config.
 exclude_globs = [
     "crates/server/**",
     "crates/api/**",
@@ -11,3 +13,5 @@ exclude_globs = [
 # Skip trivial serde/Display-ish fns that mutate into noise.
 exclude_re = ["impl Debug", "<impl Serialize", "<impl Deserialize"]
 timeout_multiplier = 3.0
+# workspace + DB runs (mutants-diff) exceed the auto timeout derived from a warm baseline
+minimum_test_timeout = 120
