@@ -8,7 +8,8 @@
 //!
 //! Stripe is called outside any tx; the follow-up writes run in the shop's tenant tx. A failed call is
 //! logged and retried on the next sweep. The resulting webhooks (`payment_intent.canceled`,
-//! `charge.refunded`) are ledgered as usual (stale / rejected on the cancelled order's timeline).
+//! `charge.refunded`) are ledgered as usual; refunds up to `refund_due_minor` count as
+//! `auto_refunded_minor` and never reach the order (`ledger::apply_event`, review round 2 F1).
 
 use std::collections::HashMap;
 

@@ -100,7 +100,10 @@ max(`CRK_WORKER_POLL_MS`, 5 s), per shop in a tenant tx, Stripe called outside a
   another intent) is money the shop must not keep: the webhook adds it to `payment_intents.refund_due_minor`
   and writes `refund_required` on the order timeline (`Order.events`, admin-visible). The sweep creates the
   refund once (`POST /v1/refunds`, idempotency key `crk-refund-<pi>-<due>`), sets `refund_requested_minor`
-  and writes `auto_refund`. The resulting `charge.refunded` is ledgered as usual.
+  and writes `auto_refund`. The resulting `charge.refunded` is ledgered (`payment_transactions`), but up to
+  `refund_due_minor` it counts as `payment_intents.auto_refunded_minor` (timeline `auto_refund_settled`)
+  and is **not** applied to the order: an over-paid order stays `paid`. Only refunds beyond that reach the
+  order. Replays (same event id, or the same cumulative amount under a new id) change nothing.
 
 A failed Stripe call is logged and retried on the next sweep. Tests: `cancelled_order_cancels_open_intent`,
 `capture_on_cancelled_or_paid_order_is_refunded` (wiremock).

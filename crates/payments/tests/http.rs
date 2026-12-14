@@ -677,4 +677,28 @@ async fn capture_on_cancelled_or_paid_order_is_refunded(pool: PgPool) {
     let refunds = sent_forms(&reqs, "/v1/refunds");
     assert_eq!(refunds.len(), 2);
     assert_eq!(refunds[1]["payment_intent"], "pi_second");
+
+    // Review round 2 F1: Stripe reports our auto-refund back as `charge.refunded` on pi_second. That
+    // money was never the order's, so the paid order stays paid (replays included) …
+    let mut c = object("charge");
+    c["id"] = json!("ch_second");
+    c["payment_intent"] = json!("pi_second");
+    c["metadata"] = json!({ "shop_id": t2.shop });
+    c["amount_refunded"] = json!(1999);
+    for evt in ["evt_r1", "evt_r1", "evt_r2"] {
+        let (code, body) = t2
+            .hook(&event(evt, "charge.refunded", c.clone()), WHSEC)
+            .await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(t2.order_fin().await, ("paid".into(), 1999, 0), "{evt}");
+    }
+    // … and a genuine refund of the intent that paid it is still applied.
+    c["id"] = json!("ch_first");
+    c["payment_intent"] = json!("pi_first");
+    c["amount_refunded"] = json!(500);
+    t2.hook(&event("evt_r3", "charge.refunded", c), WHSEC).await;
+    assert_eq!(
+        t2.order_fin().await,
+        ("partially_refunded".into(), 1999, 500)
+    );
 }
