@@ -133,9 +133,14 @@ async fn main() -> anyhow::Result<()> {
             tracing::info!(addr = %cfg.bind, "listening");
             let payments = payments(&pool)?;
             let state = AppState::new(pool, cfg).context("media store (CRK_MEDIA_STORE)")?;
-            axum::serve(listener, app_with(state, payments))
-                .with_graceful_shutdown(shutdown())
-                .await?;
+            // ConnectInfo: client IP for rate limits (or X-Forwarded-For with CRK_TRUST_FORWARDED_FOR)
+            axum::serve(
+                listener,
+                app_with(state, payments)
+                    .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(shutdown())
+            .await?;
             Ok(())
         }
     }

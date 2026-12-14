@@ -29,6 +29,14 @@ pub struct Config {
     /// `commercerack worker` cancels open orders still unpaid after this long, releasing their stock,
     /// discount use and gift card debits (`1800`, `45s`, `30m`, `2h`; `0` disables).
     pub order_pending_ttl: String,
+    /// Login attempts (staff + customer, incl. registration) per client IP per minute; 0 = unlimited.
+    pub rate_login_ip_per_min: u32,
+    /// Login attempts per account (shop + email) per minute; 0 = unlimited.
+    pub rate_login_account_per_min: u32,
+    /// Discount / gift card code attempts per client IP per minute; 0 = unlimited.
+    pub rate_codes_per_min: u32,
+    /// Take the client IP from the first `X-Forwarded-For` entry (only behind a proxy that sets it).
+    pub trust_forwarded_for: bool,
 }
 
 impl Default for Config {
@@ -46,6 +54,10 @@ impl Default for Config {
             media_max_bytes: 10 * 1024 * 1024,
             media_thumb_px: 400,
             order_pending_ttl: "30m".into(),
+            rate_login_ip_per_min: 30,
+            rate_login_account_per_min: 10,
+            rate_codes_per_min: 20,
+            trust_forwarded_for: false,
         }
     }
 }

@@ -2311,3 +2311,101 @@ async fn bootstrap_if_missing_is_idempotent(pool: PgPool) {
         .await;
     assert_eq!(st, StatusCode::OK, "owner password unchanged: {v}");
 }
+
+/// Review (SUGGEST, owner asked to fix): online guessing of staff/customer passwords and gift card codes
+/// is throttled per client IP and per account → 429.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn login_and_code_guessing_is_rate_limited(pool: PgPool) {
+    let t = T::with_cfg(
+        pool,
+        Config {
+            rate_login_account_per_min: 3,
+            rate_login_ip_per_min: 5,
+            rate_codes_per_min: 3,
+            trust_forwarded_for: true,
+            ..mem_cfg()
+        },
+    )
+    .await;
+    let staff = |email: &'static str, pw: &'static str, ip: &'static str| {
+        let t = &t;
+        async move {
+            let req = Request::post("/admin/api/v1/auth/login")
+                .header("content-type", "application/json")
+                .header("x-forwarded-for", ip)
+                .body(Body::from(
+                    json!({"shop": "shop-a", "email": email, "password": pw}).to_string(),
+                ))
+                .expect("req");
+            t.raw(req).await.0
+        }
+    };
+    // per account: 3 attempts, then even the right password is refused for a while
+    for _ in 0..3 {
+        assert_eq!(
+            staff("owner@x.test", "wrong-password", "10.0.0.1").await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(
+        staff("owner@x.test", PW, "10.0.0.2").await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // per IP: 5 attempts across accounts (10.0.0.1 used 3)
+    for e in ["a@x.test", "b@x.test"] {
+        assert_eq!(
+            staff(e, "wrong-password", "10.0.0.1").await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(
+        staff("c@x.test", "wrong-password", "10.0.0.1").await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // customer login shares the IP budget
+    let req = Request::post("/storefront/api/v1/auth/login")
+        .header("content-type", "application/json")
+        .header("x-shop-domain", "a.test")
+        .header("x-forwarded-for", "10.0.0.1")
+        .body(Body::from(
+            json!({"email": "d@x.test", "password": "wrong-password"}).to_string(),
+        ))
+        .expect("req");
+    assert_eq!(t.raw(req).await.0, StatusCode::TOO_MANY_REQUESTS);
+    // gift card / discount code guesses per IP
+    let (_, c) = t
+        .call(
+            "POST",
+            "/storefront/api/v1/carts",
+            Some("a.test"),
+            None,
+            None,
+        )
+        .await;
+    let cart = c["id"].as_str().expect("cart").to_owned();
+    let guess = |ip: &'static str| {
+        let t = &t;
+        let cart = cart.clone();
+        async move {
+            let req = Request::post(format!("/storefront/api/v1/carts/{cart}/gift_cards"))
+                .header("content-type", "application/json")
+                .header("x-shop-domain", "a.test")
+                .header("x-forwarded-for", ip)
+                .body(Body::from(
+                    json!({"code": "AAAA-BBBB-CCCC-DDDD"}).to_string(),
+                ))
+                .expect("req");
+            t.raw(req).await.0
+        }
+    };
+    for _ in 0..3 {
+        assert_eq!(guess("10.0.0.9").await, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    assert_eq!(guess("10.0.0.9").await, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        guess("10.0.0.8").await,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "other IPs unaffected"
+    );
+}

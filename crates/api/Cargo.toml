@@ -35,6 +35,7 @@ utoipa-scalar.workspace = true
 uuid.workspace = true
 validator.workspace = true
 chrono.workspace = true
+governor.workspace = true
 
 [dev-dependencies]
 commercerack-jobs.workspace = true

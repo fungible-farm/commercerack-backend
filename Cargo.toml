@@ -74,3 +74,4 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 minijinja = { version = "3", features = ["serde"] }
 form_urlencoded = "1"
 proptest-state-machine = "0.9"
+governor = { version = "0.10", default-features = false, features = ["std", "dashmap", "quanta"] }
