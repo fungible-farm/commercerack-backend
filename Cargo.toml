@@ -1,4 +1,4 @@
-# 🤓 Rust port workspace: each crate under crates/ replaces a Perl lib/ area.
+# 🤓 Greenfield commerce platform workspace (port-map/00-rust-port-plan.md §4). Perl tree is reference only.
 [workspace]
 resolver = "3"
 members = ["crates/*"]
@@ -7,9 +7,48 @@ members = ["crates/*"]
 edition = "2024"
 license = "MIT"
 rust-version = "1.91"
+version = "0.1.0"
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
 unwrap_used = "warn"
 module_name_repetitions = "allow"
 doc_markdown = "allow"
+missing_errors_doc = "allow"
+
+[workspace.dependencies]
+commercerack-core = { path = "crates/core" }
+commercerack-db = { path = "crates/db" }
+commercerack-auth = { path = "crates/auth" }
+commercerack-catalog = { path = "crates/catalog" }
+commercerack-inventory = { path = "crates/inventory" }
+commercerack-customer = { path = "crates/customer" }
+commercerack-cart = { path = "crates/cart" }
+commercerack-order = { path = "crates/order" }
+commercerack-api = { path = "crates/api" }
+anyhow = "1"
+argon2 = { version = "0.5", features = ["std"] }
+axum = "0.8"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+clap = { version = "4", features = ["derive", "env"] }
+figment = { version = "0.10.19", features = ["env"] }
+http-body-util = "0.1"
+iso_currency = { version = "0.7", features = ["with-serde"] }
+rand = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls", "migrate", "macros", "uuid", "chrono", "json"] }
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["trace", "cors"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+utoipa = { version = "5", features = ["axum_extras", "uuid", "chrono"] }
+utoipa-axum = "0.2"
+utoipa-scalar = { version = "0.3", features = ["axum"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+validator = { version = "0.20", features = ["derive"] }
+slug = "0.1"

@@ -1,0 +1,23 @@
+# `just up` → Postgres 17 + API on :8080. `just demo-shop` bootstraps a shop on domain localhost.
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_PASSWORD: ${PGPASSWORD:-commercerack}
+      POSTGRES_DB: commercerack
+    ports: ["127.0.0.1:5432:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d commercerack"]
+      interval: 2s
+      retries: 30
+  api:
+    build: .
+    environment:
+      CRK_DATABASE_URL: postgres://postgres:${PGPASSWORD:-commercerack}@db:5432/commercerack
+      CRK_CORS_ORIGINS: ${CRK_CORS_ORIGINS:-http://localhost:5173}
+    ports: ["127.0.0.1:8080:8080"]
+    depends_on:
+      db: {condition: service_healthy}
+volumes:
+  pgdata:

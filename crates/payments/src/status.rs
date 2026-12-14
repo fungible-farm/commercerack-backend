@@ -1,5 +1,6 @@
 //! Payment domain enums (Postgres enums in `migrations/`) and Stripe event → domain mapping.
 
+use commercerack_order::PaymentEvent;
 use serde::{Deserialize, Serialize};
 use stripe_shared::{
     DisputeStatus, PaymentIntent, PaymentIntentCaptureMethod, PaymentIntentStatus,
@@ -61,6 +62,14 @@ pub enum TxnKind {
     Dispute,
 }
 
+impl TxnKind {
+    /// Stripe reports these as running totals on one object (charge refunds, dispute).
+    #[must_use]
+    pub fn is_cumulative(self) -> bool {
+        matches!(self, Self::Refund | Self::Dispute)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, sqlx::Type, ToSchema)]
 #[sqlx(type_name = "payment_transaction_status", rename_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
@@ -90,6 +99,32 @@ pub struct Transition {
     /// New intent status when the event carries the intent itself.
     pub status: Option<IntentStatus>,
     pub txn: Option<Txn>,
+}
+
+/// The order-level event a ledger row implies. `prev_amount_minor` is the row's amount before this
+/// upsert (0 if new): Stripe refunds are cumulative per charge, orders take increments.
+#[must_use]
+pub fn order_event(x: &Txn, prev_amount_minor: i64) -> Option<PaymentEvent> {
+    use TxnKind as K;
+    use TxnStatus as S;
+    match (x.kind, x.status) {
+        (K::Authorization, S::Success) => Some(PaymentEvent::Authorized {
+            amount_minor: x.amount_minor,
+        }),
+        (K::Sale | K::Capture, S::Success) => Some(PaymentEvent::Captured {
+            amount_minor: x.amount_minor,
+        }),
+        (K::Sale | K::Capture | K::Authorization, S::Failure) => Some(PaymentEvent::Failed),
+        (K::Void, S::Success) => Some(PaymentEvent::Voided),
+        // a lost dispute pulls the funds back: same effect on the order as a refund
+        (K::Refund, S::Success) | (K::Dispute, S::Failure) => {
+            let delta = x.amount_minor - prev_amount_minor;
+            (delta > 0).then_some(PaymentEvent::Refunded {
+                amount_minor: delta,
+            })
+        }
+        _ => None,
+    }
 }
 
 fn upper(c: &impl ToString) -> String {
@@ -245,6 +280,29 @@ mod tests {
                 c.to
             );
         }
+    }
+
+    #[test]
+    fn cumulative_refund_becomes_increment() {
+        let x = Txn {
+            kind: TxnKind::Refund,
+            status: TxnStatus::Success,
+            amount_minor: 1999,
+            currency: "USD".into(),
+            stripe_object_id: "ch_1".into(),
+            failure_code: None,
+        };
+        assert_eq!(
+            order_event(&x, 500),
+            Some(PaymentEvent::Refunded { amount_minor: 1499 })
+        );
+        assert_eq!(order_event(&x, 1999), None, "replayed cumulative total");
+        let pending = Txn {
+            kind: TxnKind::Dispute,
+            status: TxnStatus::Pending,
+            ..x
+        };
+        assert_eq!(order_event(&pending, 0), None);
     }
 
     #[test]

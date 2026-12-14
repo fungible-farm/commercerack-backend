@@ -1,5 +1,5 @@
-//! Stripe settings. Read from env by `from_env`; the api server may build `Config` itself.
-//! 🤓 moves under commercerack-core's figment config once it lands.
+//! Stripe settings, read from env by `from_env` (or built by the server).
+//! 🤓 kept separate from commercerack_core::config so a shop without Stripe keys still boots.
 
 use figment::Figment;
 use figment::providers::{Env, Serialized};
