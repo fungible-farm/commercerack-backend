@@ -37,10 +37,17 @@ jobs:
       - uses: actions/checkout@v4
       - run: docker build -t commercerack:ci .
       - run: docker run --rm commercerack:ci openapi > /dev/null
-  # Mutation testing (cargo-mutants) of lines this PR changes; full pure-crate run: `just mutants`.
+  # Mutation testing (cargo-mutants) of lines this PR changes, incl. the DB tests; full pure-crate run:
+  # `just mutants`. 6 round-robin shards: ~480 mutants x ~45 s at -j 2 took hours as one job, ~30 min
+  # per shard. Each shard fails on any MISSED or TIMEOUT mutant: same gate as one unsharded run.
   mutants:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
     services:
       postgres:
         image: postgres:17
@@ -62,9 +69,9 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: just,cargo-mutants
-      - run: just mutants-diff origin/${{ github.base_ref }} -j 2
+      - run: just mutants-diff origin/${{ github.base_ref }} ${{ matrix.shard }}/6 -j 2
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: mutants.out
+          name: mutants.out-${{ matrix.shard }}
           path: mutants.out

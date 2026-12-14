@@ -34,11 +34,20 @@ mutants_files := "-f crates/core/src/money.rs -f crates/core/src/duration.rs -f 
 mutants *args:
     cargo mutants --no-shuffle {{mutants_files}} {{args}}
 
-# mutation testing of lines changed vs `base` (PR gate): whole workspace incl. DB tests (needs DATABASE_URL)
-# `just mutants-diff base=origin/x` or `just mutants-diff origin/x`
-mutants-diff base="origin/master" *args:
+# `shard` = k/n (k from 0), round-robin so each shard gets a mix of files; CI runs one job per shard.
+# `just mutants-diff origin/x` (all), `just mutants-diff origin/x 2/6 -j 2` or `base=origin/x shard=2/6`
+# mutation testing of lines changed vs base (PR gate): whole workspace incl. DB tests (needs DATABASE_URL)
+mutants-diff base="origin/master" shard="0/1" *args:
     git diff {{trim_start_match(base, "base=")}}...HEAD > mutants.diff
-    cargo mutants --no-shuffle --in-diff mutants.diff --test-workspace=true {{args}} -- -- --include-ignored
+    cargo mutants --no-shuffle --in-diff mutants.diff --test-workspace=true --shard {{trim_start_match(shard, "shard=")}} --sharding round-robin {{args}} -- -- --include-ignored
+
+# DB-bound sources (checkout, cart, payments/webhooks/sweep): judged by the sqlx e2e tests (needs
+# DATABASE_URL), so every mutant runs the whole workspace suite: slow, pass `--shard k/n` or `-F <fn>`
+mutants_db_files := "-f crates/order/src/lib.rs -f crates/cart/src/lib.rs -f crates/payments/src/status.rs -f crates/payments/src/config.rs -f crates/payments/src/ledger.rs -f crates/payments/src/sweep.rs -f crates/payments/src/http.rs"
+
+# mutation testing of the DB-bound sources; report in mutants.out/
+mutants-db *args:
+    cargo mutants --no-shuffle {{mutants_db_files}} --test-workspace=true {{args}} -- -- --include-ignored
 
 # apply migrations to CRK_DATABASE_URL
 migrate:
