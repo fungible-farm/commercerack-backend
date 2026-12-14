@@ -2409,3 +2409,55 @@ async fn login_and_code_guessing_is_rate_limited(pool: PgPool) {
         "other IPs unaffected"
     );
 }
+
+/// Review round 2 F3: the per-account login key is the email as login matches it (trimmed, case-folded),
+/// so leading whitespace or case changes do not buy a fresh account budget.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn account_limit_key_normalises_email_like_login(pool: PgPool) {
+    let t = T::with_cfg(
+        pool,
+        Config {
+            rate_login_account_per_min: 3,
+            rate_login_ip_per_min: 0,
+            ..mem_cfg()
+        },
+    )
+    .await;
+    let (st, v) = t
+        .call(
+            "POST",
+            "/storefront/api/v1/customers",
+            Some("a.test"),
+            None,
+            Some(json!({"email": "ada@x.test", "password": PW})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    let login = |email: &'static str, pw: &'static str| {
+        let t = &t;
+        async move {
+            t.call(
+                "POST",
+                "/storefront/api/v1/auth/login",
+                Some("a.test"),
+                None,
+                Some(json!({"email": email, "password": pw})),
+            )
+            .await
+            .0
+        }
+    };
+    for e in ["  ada@x.test", "\tADA@x.test"] {
+        assert_eq!(
+            login(e, "wrong-password").await,
+            StatusCode::UNAUTHORIZED,
+            "{e:?}"
+        );
+    }
+    assert_eq!(
+        login("   Ada@X.test ", PW).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "same account, budget spent"
+    );
+}

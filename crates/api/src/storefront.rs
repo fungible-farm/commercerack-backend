@@ -150,7 +150,7 @@ async fn register(
     Body(b): Body<customer::Register>,
 ) -> Result<(StatusCode, Json<Session>), Error> {
     st.limits
-        .login(&ip, &format!("customer:{}:{}", s.id, b.email))?;
+        .login(&ip, &format!("customer:{}", s.id), &b.email)?;
     let mut t = tx(&st, s.id).await?;
     let c = customer::register(&mut t, s.id, b).await?;
     commit(t).await?;
@@ -180,7 +180,7 @@ async fn login(
     Body(b): Body<Login>,
 ) -> R<Session> {
     st.limits
-        .login(&ip, &format!("customer:{}:{}", s.id, b.email))?;
+        .login(&ip, &format!("customer:{}", s.id), &b.email)?;
     let mut t = tx(&st, s.id).await?;
     let id = customer::authenticate(&mut t, &b.email, &b.password)
         .await?
