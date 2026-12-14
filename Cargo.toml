@@ -25,6 +25,8 @@ commercerack-inventory = { path = "crates/inventory" }
 commercerack-customer = { path = "crates/customer" }
 commercerack-cart = { path = "crates/cart" }
 commercerack-order = { path = "crates/order" }
+commercerack-shipping = { path = "crates/shipping" }
+commercerack-tax = { path = "crates/tax" }
 commercerack-api = { path = "crates/api" }
 anyhow = "1"
 argon2 = { version = "0.5", features = ["std"] }
