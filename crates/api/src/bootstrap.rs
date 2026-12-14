@@ -1,4 +1,5 @@
-//! Create a shop with its primary domain, owner account and default location (CLI `bootstrap`, tests).
+//! Create a shop with its primary domain, owner account and default location (CLI `bootstrap`, tests);
+//! `ensure_shop` is the idempotent variant (`bootstrap --if-missing`).
 
 use commercerack_auth::password;
 use commercerack_core::{Currency, Error, new_id};
@@ -48,4 +49,29 @@ pub async fn create_shop(pool: &PgPool, s: &NewShop<'_>) -> Result<Uuid, Error> 
     commercerack_inventory::create_location(&mut tx, id, "Default", true).await?;
     tx.commit().await.db()?;
     Ok(id)
+}
+
+/// `bootstrap --if-missing`: the shop with `s.handle` if it exists (nothing is changed, not even the
+/// owner password), else `create_shop`. Returns `(id, created)`. Safe to run on every start.
+pub async fn ensure_shop(pool: &PgPool, s: &NewShop<'_>) -> Result<(Uuid, bool), Error> {
+    if let Some(id) = shop_id(pool, s.handle).await? {
+        return Ok((id, false));
+    }
+    match create_shop(pool, s).await {
+        Ok(id) => Ok((id, true)),
+        // a concurrent bootstrap won the race
+        Err(Error::Conflict(_)) => shop_id(pool, s.handle)
+            .await?
+            .map(|id| (id, false))
+            .ok_or_else(|| Error::conflict("shop domain already in use")),
+        Err(e) => Err(e),
+    }
+}
+
+async fn shop_id(pool: &PgPool, handle: &str) -> Result<Option<Uuid>, Error> {
+    sqlx::query_scalar("SELECT id FROM shops WHERE handle = $1::citext")
+        .bind(handle)
+        .fetch_optional(pool)
+        .await
+        .db()
 }

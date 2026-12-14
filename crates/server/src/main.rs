@@ -3,6 +3,7 @@
 //! ```text
 //! commercerack migrate
 //! commercerack bootstrap --handle demo --name "Demo" --domain localhost --owner-email me@x.test   # CRK_OWNER_PASSWORD
+//! commercerack bootstrap … --if-missing   # idempotent: existing handle → its id, no changes
 //! commercerack serve
 //! commercerack worker    # outbox relay + email jobs (CRK_SMTP_URL, CRK_MAIL_FROM) + unpaid-order expiry (CRK_ORDER_PENDING_TTL)
 //! commercerack openapi > openapi.json
@@ -10,7 +11,7 @@
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
-use commercerack_api::bootstrap::{NewShop, create_shop};
+use commercerack_api::bootstrap::{NewShop, create_shop, ensure_shop};
 use commercerack_api::{AppState, app_with};
 use commercerack_core::config::Config;
 use commercerack_core::money::parse_currency;
@@ -45,6 +46,9 @@ enum Cmd {
         owner_password: String,
         #[arg(long, default_value = "USD")]
         currency: String,
+        /// Succeed without changes when a shop with this handle exists (prints its id).
+        #[arg(long)]
+        if_missing: bool,
     },
     /// Print the OpenAPI document (no database needed).
     Openapi,
@@ -78,19 +82,25 @@ async fn main() -> anyhow::Result<()> {
             owner_email,
             owner_password,
             currency,
+            if_missing,
         } => {
-            let id = create_shop(
-                &pool,
-                &NewShop {
-                    handle: &handle,
-                    name: &name,
-                    currency: parse_currency(&currency)?,
-                    domain: &domain,
-                    owner_email: &owner_email,
-                    owner_password: &owner_password,
-                },
-            )
-            .await?;
+            let shop = NewShop {
+                handle: &handle,
+                name: &name,
+                currency: parse_currency(&currency)?,
+                domain: &domain,
+                owner_email: &owner_email,
+                owner_password: &owner_password,
+            };
+            let id = if if_missing {
+                let (id, created) = ensure_shop(&pool, &shop).await?;
+                if !created {
+                    tracing::info!(%id, handle, "shop exists; bootstrap skipped");
+                }
+                id
+            } else {
+                create_shop(&pool, &shop).await?
+            };
             println!("{id}");
             Ok(())
         }

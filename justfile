@@ -61,9 +61,9 @@ up:
 down:
     docker compose down
 
-# bootstrap a demo shop on domain localhost (owner password from CRK_OWNER_PASSWORD)
+# bootstrap a demo shop on domain localhost (owner password from CRK_OWNER_PASSWORD); idempotent (--if-missing)
 demo-shop email="owner@example.com":
-    docker compose run --rm -e CRK_OWNER_PASSWORD api bootstrap --handle demo --name Demo --domain localhost --owner-email {{email}}
+    docker compose run --rm -e CRK_OWNER_PASSWORD api bootstrap --if-missing --handle demo --name Demo --domain localhost --owner-email {{email}}
 
 docker-build:
     docker build -t commercerack:dev .
