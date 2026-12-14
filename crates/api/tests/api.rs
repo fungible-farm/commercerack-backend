@@ -1768,3 +1768,75 @@ async fn discounts_and_gift_cards(pool: PgPool) {
 fn strs_i64(v: &Value) -> Vec<i64> {
     serde_json::from_value(v.clone()).expect("ints")
 }
+
+// ------------------------------------------------------------------ review findings (docs/review-log.md)
+
+/// Review B1: registering with a guest shopper's email must not adopt the guest record or its orders,
+/// and later guest checkouts with that email must not land in the registered account.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn register_over_guest_email_does_not_expose_orders(pool: PgPool) {
+    let t = T::new(pool).await;
+    let tok = t.admin("shop-a").await;
+    let p = t.product(&tok).await;
+    let small = p["variants"][0]["id"].as_str().expect("v").to_owned();
+    let checkout = |cart: String| {
+        let t = &t;
+        async move {
+            let (s, o) = t
+                .call(
+                    "POST",
+                    &format!("/storefront/api/v1/carts/{cart}/checkout"),
+                    Some("a.test"),
+                    None,
+                    None,
+                )
+                .await;
+            assert_eq!(s, StatusCode::CREATED, "{o}");
+            o
+        }
+    };
+    // victim checks out as a guest (cart email ada@x.test)
+    let before = checkout(t.cart("a.test", None, &small, 1).await).await;
+    // attacker registers the victim's email
+    let (s, reg) = t
+        .call(
+            "POST",
+            "/storefront/api/v1/customers",
+            Some("a.test"),
+            None,
+            Some(json!({"email": "ADA@x.test", "password": "attacker-password"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{reg}");
+    let mallory = reg["token"].as_str().expect("token").to_owned();
+    assert_ne!(
+        reg["customer"]["id"], before["customer_id"],
+        "registration must not adopt the guest record"
+    );
+    // victim checks out as a guest again
+    let after = checkout(t.cart("a.test", None, &small, 1).await).await;
+    assert_ne!(after["customer_id"], reg["customer"]["id"]);
+    let (s, mine) = t
+        .call(
+            "GET",
+            "/storefront/api/v1/customers/me/orders",
+            Some("a.test"),
+            Some(&mallory),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{mine}");
+    assert_eq!(mine, json!([]), "guest orders leaked to a new registration");
+    // the registered account still logs in; the guest record cannot be logged into
+    let (s, _) = t
+        .call(
+            "POST",
+            "/storefront/api/v1/auth/login",
+            Some("a.test"),
+            None,
+            Some(json!({"email": "ada@x.test", "password": "attacker-password"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+}
