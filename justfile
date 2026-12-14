@@ -12,9 +12,11 @@ rust-ci:
     cargo clippy --workspace --all-targets -- -D warnings
     cargo test --workspace
 
-# CI policy for the review workflow (pins, least privilege, key never meets PR code); needs python3 + PyYAML
+# CI policy for the review workflow (dispatch-only on the default branch, pins, least privilege, key
+# never meets PR code or PR agent config, read-only agent, leak check) + tests of its scripts; needs python3 + PyYAML
 workflow-policy:
     python3 scripts/check_review_workflow.py .github/workflows/review.yml
+    python3 -m unittest discover -s scripts -p 'test_*.py'
 
 # DB-backed tests (RLS, catalog → cart → checkout → orders e2e); needs DATABASE_URL
 api-test:

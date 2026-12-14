@@ -5,3 +5,4 @@
 /var
 /.code-gauntlet
 /reviews/*.log
+__pycache__/
