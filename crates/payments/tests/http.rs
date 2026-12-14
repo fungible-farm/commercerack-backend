@@ -701,4 +701,148 @@ async fn capture_on_cancelled_or_paid_order_is_refunded(pool: PgPool) {
         t2.order_fin().await,
         ("partially_refunded".into(), 1999, 500)
     );
+
+    // Review round 3 R3-1: the shopper also disputes the double charge on pi_second and the shop loses.
+    // None of pi_second was applied to the order, so the paid order is untouched; the loss is a ledger
+    // anomaly (timeline + outbox) for an operator.
+    let r = ledger::apply_event(
+        &t2.pool,
+        t2.shop,
+        "evt_d1",
+        "charge.dispute.closed",
+        &dispute("pi_second", "dp_second", TxnStatus::Failure, 1499),
+    )
+    .await
+    .expect("apply");
+    assert_eq!(r.order_event, None);
+    assert_eq!(
+        t2.order_fin().await,
+        ("partially_refunded".into(), 1999, 500),
+        "lost dispute of an unapplied capture must not refund the order"
+    );
+    assert_eq!(anomalies(&t2).await, vec![1499]);
+}
+
+fn dispute(pi_id: &str, dp: &str, status: TxnStatus, amount_minor: i64) -> Transition {
+    Transition {
+        stripe_intent_id: pi_id.into(),
+        shop_id: None,
+        status: None,
+        txn: Some(Txn {
+            kind: TxnKind::Dispute,
+            status,
+            amount_minor,
+            currency: "USD".into(),
+            stripe_object_id: dp.into(),
+            failure_code: None,
+        }),
+    }
+}
+
+/// `payment.anomaly` outbox amounts for the order, oldest first; each also has a timeline entry.
+async fn anomalies(t: &T) -> Vec<i64> {
+    let out: Vec<i64> = sqlx::query_scalar(
+        "SELECT (payload->>'amount_minor')::bigint FROM outbox_events \
+         WHERE topic = 'payment.anomaly' AND aggregate_id = $1 ORDER BY id",
+    )
+    .bind(t.order)
+    .fetch_all(&t.pool)
+    .await
+    .expect("outbox");
+    let timeline: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM order_events WHERE order_id = $1 AND kind = 'payment_anomaly'",
+    )
+    .bind(t.order)
+    .fetch_one(&t.pool)
+    .await
+    .expect("timeline");
+    assert_eq!(timeline, i64::try_from(out.len()).expect("len"));
+    out
+}
+
+/// R3-1: a dispute is charged to the order only up to what the intent put into the order (captured
+/// minus refund_due, minus what earlier refunds/disputes already took back). A lost dispute of an
+/// over-payment before the sweep refunds it also cancels that refund (the bank already returned it).
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn lost_dispute_only_reverses_what_the_order_took(pool: PgPool) {
+    let stripe = sweep_stub().await;
+    let cfg = cfg_at(&stripe.uri());
+    let t = setup_with(pool, cfg.clone()).await;
+    let second = |o: &T| {
+        let mut p = pi(o, "succeeded");
+        p["id"] = json!("pi_second");
+        p
+    };
+    t.hook(
+        &event("evt_1", "payment_intent.succeeded", pi(&t, "succeeded")),
+        WHSEC,
+    )
+    .await;
+    ledger::insert_intent(
+        &t.pool,
+        &NewIntent {
+            id: new_id(),
+            shop_id: t.shop,
+            order_id: t.order,
+            stripe_intent_id: "pi_second".into(),
+            amount_minor: 1999,
+            currency: "USD".into(),
+            livemode: false,
+        },
+    )
+    .await
+    .expect("intent");
+    t.hook(
+        &event("evt_2", "payment_intent.succeeded", second(&t)),
+        WHSEC,
+    )
+    .await;
+    assert_eq!(t.order_fin().await, ("paid".into(), 1999, 0));
+
+    // dispute of the over-payment, lost before the sweep ran: order untouched, no auto refund any more
+    ledger::apply_event(
+        &t.pool,
+        t.shop,
+        "evt_3",
+        "charge.dispute.closed",
+        &dispute("pi_second", "dp_2", TxnStatus::Failure, 1999),
+    )
+    .await
+    .expect("apply");
+    assert_eq!(t.order_fin().await, ("paid".into(), 1999, 0));
+    assert_eq!(anomalies(&t).await, vec![1999]);
+    let sweeper =
+        commercerack_payments::sweep::Sweeper::new(t.pool.clone(), &cfg).expect("sweeper");
+    assert_eq!(sweeper.run_once().await.expect("sweep").refunded, 0);
+
+    // the paying intent: a legit 500 refund, then a lost dispute reported for the full 1999 — only the
+    // 1499 the order still holds from it is reversed, the excess is an anomaly
+    let mut c = object("charge");
+    c["id"] = json!("ch_first");
+    c["payment_intent"] = json!(PI);
+    c["metadata"] = json!({ "shop_id": t.shop });
+    c["amount_refunded"] = json!(500);
+    t.hook(&event("evt_4", "charge.refunded", c), WHSEC).await;
+    assert_eq!(
+        t.order_fin().await,
+        ("partially_refunded".into(), 1999, 500)
+    );
+    for evt in ["evt_5", "evt_5", "evt_6"] {
+        ledger::apply_event(
+            &t.pool,
+            t.shop,
+            evt,
+            "charge.dispute.closed",
+            &dispute(PI, "dp_1", TxnStatus::Failure, 1999),
+        )
+        .await
+        .expect("apply");
+        assert_eq!(
+            t.order_fin().await,
+            ("refunded".into(), 1999, 1999),
+            "{evt}"
+        );
+    }
+    assert_eq!(anomalies(&t).await, vec![1999, 500]);
 }

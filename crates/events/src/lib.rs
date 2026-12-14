@@ -22,14 +22,19 @@ pub enum Topic {
     OrderFulfilled,
     #[serde(rename = "order.cancelled")]
     OrderCancelled,
+    /// Money moved that the ledger cannot attribute to the order (e.g. a lost dispute of an
+    /// over-payment): operator attention, no customer email.
+    #[serde(rename = "payment.anomaly")]
+    PaymentAnomaly,
 }
 
 impl Topic {
-    pub const ALL: [Topic; 4] = [
+    pub const ALL: [Topic; 5] = [
         Topic::OrderCreated,
         Topic::OrderPaid,
         Topic::OrderFulfilled,
         Topic::OrderCancelled,
+        Topic::PaymentAnomaly,
     ];
 
     #[must_use]
@@ -39,6 +44,7 @@ impl Topic {
             Topic::OrderPaid => "order.paid",
             Topic::OrderFulfilled => "order.fulfilled",
             Topic::OrderCancelled => "order.cancelled",
+            Topic::PaymentAnomaly => "payment.anomaly",
         }
     }
 

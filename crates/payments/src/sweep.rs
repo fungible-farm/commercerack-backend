@@ -4,7 +4,8 @@
 //!   order is cancelled with Stripe, so a still-mounted Payment Element can no longer take money and an
 //!   authorization hold is released;
 //! - money a webhook captured but the order did not take (`payment_intents.refund_due_minor`, set by
-//!   `ledger::apply_event`) is refunded, once (idempotency key per intent + amount due).
+//!   `ledger::apply_event`) is refunded, once (idempotency key per intent + amount due), less what a
+//!   lost dispute already returned (`dispute_unapplied_minor`, review round 3 R3-1).
 //!
 //! Stripe is called outside any tx; the follow-up writes run in the shop's tenant tx. A failed call is
 //! logged and retried on the next sweep. The resulting webhooks (`payment_intent.canceled`,
@@ -75,8 +76,8 @@ impl Sweeper {
             .await
             .db()?;
             let owed: Vec<(Uuid, Uuid, String, i64, i64)> = sqlx::query_as(
-                "SELECT id, order_id, stripe_intent_id, refund_due_minor, refund_requested_minor FROM payment_intents \
-                 WHERE refund_due_minor > refund_requested_minor",
+                "SELECT id, order_id, stripe_intent_id, refund_due_minor - dispute_unapplied_minor, refund_requested_minor \
+                 FROM payment_intents WHERE refund_due_minor - dispute_unapplied_minor > refund_requested_minor",
             )
             .fetch_all(&mut *tx)
             .await

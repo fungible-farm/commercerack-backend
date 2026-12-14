@@ -3,6 +3,7 @@
 
 use commercerack_core::{Error, Id};
 use commercerack_db::{DbResultExt, Tx, tenant_tx};
+use commercerack_events::Topic;
 use commercerack_order::{Outcome, PaymentEvent};
 use serde::Serialize;
 use sqlx::PgPool;
@@ -136,10 +137,17 @@ pub async fn apply_event(
             ),
         };
         let ev = match ev {
-            Some(PaymentEvent::Refunded { amount_minor }) if x.kind == TxnKind::Refund => {
-                settle_auto_refund(&mut tx, shop_id, intent_id, order_id, amount_minor, t)
-                    .await?
-                    .map(|rest| PaymentEvent::Refunded { amount_minor: rest })
+            Some(PaymentEvent::Refunded { amount_minor }) => {
+                let rest = if x.kind == TxnKind::Dispute {
+                    settle_dispute(&mut tx, shop_id, intent_id, order_id, amount_minor, t).await?
+                } else {
+                    settle_auto_refund(&mut tx, shop_id, intent_id, order_id, amount_minor, t)
+                        .await?
+                };
+                if let Some(rest) = rest {
+                    add_order_reversed(&mut tx, intent_id, rest).await?;
+                }
+                rest.map(|rest| PaymentEvent::Refunded { amount_minor: rest })
             }
             ev => ev,
         };
@@ -211,6 +219,72 @@ async fn settle_auto_refund(
     }
     let rest = amount_minor - ours;
     Ok((rest > 0).then_some(rest))
+}
+
+/// A lost dispute of `amount_minor` (increment) on an intent (review round 3 R3-1). The order loses at
+/// most what this intent put into it and has not already given back: captured − `refund_due_minor`
+/// (money the order never took) − `order_reversed_minor`. The excess is a ledger anomaly: counted in
+/// `dispute_unapplied_minor` (which also stops the sweep refunding money the bank already returned),
+/// noted on the timeline and published as `payment.anomaly`. Returns the order's part, `None` if none.
+async fn settle_dispute(
+    tx: &mut Tx,
+    shop_id: Id,
+    intent_id: Id,
+    order_id: Id,
+    amount_minor: i64,
+    t: &Transition,
+) -> Result<Option<i64>, Error> {
+    // the intent row is locked (FOR UPDATE) by `apply_event`
+    let room: i64 = sqlx::query_scalar(
+        "SELECT GREATEST(0, COALESCE((SELECT sum(x.amount_minor) FROM payment_transactions x \
+           WHERE x.payment_intent_id = p.id AND x.kind IN ('sale', 'capture') AND x.status = 'success'), 0)::bigint \
+           - p.refund_due_minor - p.order_reversed_minor) \
+         FROM payment_intents p WHERE p.id = $1",
+    )
+    .bind(intent_id)
+    .fetch_one(&mut **tx)
+    .await
+    .db()?;
+    let to_order = amount_minor.min(room);
+    let excess = amount_minor - to_order;
+    if excess > 0 {
+        sqlx::query(
+            "UPDATE payment_intents SET dispute_unapplied_minor = dispute_unapplied_minor + $2 WHERE id = $1",
+        )
+        .bind(intent_id)
+        .bind(excess)
+        .execute(&mut **tx)
+        .await
+        .db()?;
+        let data = serde_json::json!({
+            "kind": "dispute_exceeds_applied",
+            "order_id": order_id,
+            "reference": t.stripe_intent_id,
+            "amount_minor": excess,
+        });
+        commercerack_order::annotate(tx, shop_id, order_id, "payment_anomaly", data.clone())
+            .await?;
+        commercerack_events::publish(tx, shop_id, Topic::PaymentAnomaly, order_id, &data).await?;
+        tracing::error!(
+            intent = t.stripe_intent_id,
+            amount_minor = excess,
+            "lost dispute exceeds what the order took: ledger anomaly"
+        );
+    }
+    Ok((to_order > 0).then_some(to_order))
+}
+
+/// Refunds and lost disputes of this intent passed on to the order.
+async fn add_order_reversed(tx: &mut Tx, intent_id: Id, amount_minor: i64) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE payment_intents SET order_reversed_minor = order_reversed_minor + $2 WHERE id = $1",
+    )
+    .bind(intent_id)
+    .bind(amount_minor)
+    .execute(&mut **tx)
+    .await
+    .db()?;
+    Ok(())
 }
 
 /// Upsert on `(stripe_object_id, kind)`; returns the previous `(status, amount)` if the row existed.
