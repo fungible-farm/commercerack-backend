@@ -1,0 +1,15 @@
+[
+  {"why": "png ok", "declared": "image/png", "hex": "89504e470d0a1a0a0000", "limit": 100, "want": "image/png"},
+  {"why": "jpeg ok, mime params + case ignored", "declared": "IMAGE/JPEG; charset=binary", "hex": "ffd8ffe000104a46", "limit": 100, "want": "image/jpeg"},
+  {"why": "image/jpg alias", "declared": "image/jpg", "hex": "ffd8ffdb", "limit": 100, "want": "image/jpeg"},
+  {"why": "gif87a", "declared": "image/gif", "hex": "474946383761", "limit": 100, "want": "image/gif"},
+  {"why": "gif89a", "declared": "image/gif", "hex": "474946383961", "limit": 100, "want": "image/gif"},
+  {"why": "webp", "declared": "image/webp", "hex": "524946460000000057454250", "limit": 100, "want": "image/webp"},
+  {"why": "riff but not webp (wav)", "declared": "image/webp", "hex": "524946460000000057415645", "limit": 100, "err": "content is not a jpeg, png, gif or webp image"},
+  {"why": "html pretending to be png", "declared": "image/png", "hex": "3c68746d6c3e", "limit": 100, "err": "content is not a jpeg, png, gif or webp image"},
+  {"why": "declared png, actually jpeg", "declared": "image/png", "hex": "ffd8ffe0", "limit": 100, "err": "declared image/png but content is image/jpeg"},
+  {"why": "svg not allowed (script vector)", "declared": "image/svg+xml", "hex": "3c737667", "limit": 100, "err": "unsupported content type \"image/svg+xml\" (jpeg, png, gif, webp)"},
+  {"why": "empty", "declared": "image/png", "hex": "", "limit": 100, "err": "file is empty"},
+  {"why": "over limit", "declared": "image/png", "hex": "89504e470d0a1a0a00", "limit": 8, "err": "file is 9 bytes; limit is 8"},
+  {"why": "exactly at limit", "declared": "image/png", "hex": "89504e470d0a1a0a", "limit": 8, "want": "image/png"}
+]
