@@ -1,2 +1,4 @@
 /target
 .env
+/mutants.out*
+/mutants.diff

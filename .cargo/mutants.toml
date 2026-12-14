@@ -1,0 +1,13 @@
+# cargo-mutants (https://mutants.rs). `just mutants` = pure crates; `just mutants-diff` = PR diff.
+# DB-bound code is covered by `just api-test` (ignored sqlx tests), which mutants does not run,
+# so repo/handler mutants would be false "missed"; exclude them and the binary/OpenAPI glue.
+exclude_globs = [
+    "crates/server/**",
+    "crates/api/**",
+    "crates/db/**",
+    "**/repo.rs",
+    "crates/core/src/config.rs",
+]
+# Skip trivial serde/Display-ish fns that mutate into noise.
+exclude_re = ["impl Debug", "<impl Serialize", "<impl Deserialize"]
+timeout_multiplier = 3.0

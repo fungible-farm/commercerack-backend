@@ -1,4 +1,4 @@
-# Rust workspace: fmt, clippy pedantic, unit tests, then DB-backed tests on Postgres 17.
+# Rust workspace: fmt, clippy pedantic, unit + proptest tests, then DB-backed tests on Postgres 17; mutants on PR diffs.
 name: rust
 on:
   push:
@@ -36,3 +36,24 @@ jobs:
       - uses: actions/checkout@v4
       - run: docker build -t commercerack:ci .
       - run: docker run --rm commercerack:ci openapi > /dev/null
+  # Mutation testing (cargo-mutants) of lines this PR changes; full pure-crate run: `just mutants`.
+  mutants:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just,cargo-mutants
+      - run: just mutants-diff origin/${{ github.base_ref }} -j 2
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutants.out
+          path: mutants.out
