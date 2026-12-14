@@ -241,8 +241,14 @@ async fn delete_product(
 ) -> Result<StatusCode, Error> {
     s.require(Role::Admin)?;
     let mut t = tx(&st, s.shop_id).await?;
+    let keys = repo::media_keys(&mut t, id).await?;
     repo::delete_product(&mut t, id).await?;
     commit(t).await?;
+    for k in keys {
+        if let Err(e) = st.media.delete(&k).await {
+            tracing::warn!(key = k, error = %e, "media object left behind");
+        }
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

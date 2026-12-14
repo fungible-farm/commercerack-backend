@@ -8,6 +8,7 @@
 //! `GET /openapi.json` serves the generated spec; `GET /docs` serves Scalar.
 
 pub mod admin;
+pub mod admin_media;
 pub mod admin_shipping;
 pub mod bootstrap;
 pub mod extract;
@@ -28,6 +29,22 @@ use utoipa_scalar::{Scalar, Servable};
 pub struct AppState {
     pub pool: PgPool,
     pub cfg: Arc<Config>,
+    pub media: commercerack_media::Store,
+}
+
+impl AppState {
+    /// Builds the media store from `cfg.media_store`.
+    ///
+    /// # Errors
+    /// Bad media store URL or unusable directory.
+    pub fn new(pool: PgPool, cfg: Config) -> Result<Self, commercerack_media::store::StoreError> {
+        let media = commercerack_media::Store::from_url(&cfg.media_store)?;
+        Ok(Self {
+            pool,
+            cfg: Arc::new(cfg),
+            media,
+        })
+    }
 }
 
 impl FromRef<AppState> for PgPool {
@@ -63,7 +80,9 @@ pub fn api() -> (Router<AppState>, utoipa::openapi::OpenApi) {
     let (router, spec) = OpenApiRouter::with_openapi(ApiDoc::openapi())
         .nest(
             "/admin/api/v1",
-            admin::routes().merge(admin_shipping::routes()),
+            admin::routes()
+                .merge(admin_shipping::routes())
+                .merge(admin_media::routes()),
         )
         .nest("/storefront/api/v1", storefront::routes())
         .split_for_parts();
@@ -96,6 +115,9 @@ pub fn app_with(state: AppState, payments: Option<commercerack_payments::Payment
         router = router
             .nest(PAYMENTS_PREFIX, pay)
             .merge(commercerack_payments::webhook_routes(p));
+    }
+    if state.media.local {
+        router = router.route("/media/{*key}", get(admin_media::serve));
     }
     let cors = cors(&state.cfg.cors_origins);
     let spec_json = spec.clone();

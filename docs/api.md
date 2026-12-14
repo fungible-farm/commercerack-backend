@@ -18,6 +18,7 @@ Headless Shopify-alternative backend. No Perl/legacy compatibility; the Perl tre
 | cart | carts + lines priced server-side; selected shipping rate + tax in `totals` |
 | order | checkout → order snapshot, financial state machine, cancel, fulfill |
 | payments | Stripe PaymentIntents (card, Apple Pay, Google Pay), signed webhooks → `order::record_payment` (`docs/payments.md`) |
+| media | upload checks (magic bytes vs declared type, size), bounded thumbnails (`image`), object_store (fs / S3 / memory) |
 | events | transactional outbox (`outbox_events`): `publish` in the state-change tx, relay `drain` (SKIP LOCKED) |
 | notify | minijinja email templates per topic + lettre transports (SMTP / file / stub) |
 | jobs | outbox relay → apalis-postgres queue `crk.notify` → email worker |
@@ -85,6 +86,19 @@ Financial states: `pending → authorized → partially_paid → paid → partia
 (`crates/order/src/state.rs`, cases in `tests/fixtures/financial_transitions.json`). A capture that would make
 `paid > total` is rejected. Verification layers (proptest, mutants): `docs/verification.md`.
 
+### Product media
+
+- `POST /admin/api/v1/products/{id}/media` (admin, `multipart/form-data`: `file` + optional `alt`) → 201 `Media`;
+  `DELETE /admin/api/v1/products/{id}/media/{media_id}` → 204. Deleting a product removes its objects too.
+- Accepted: jpeg, png, gif, webp. The part's `Content-Type` must match the magic bytes (SVG/HTML rejected),
+  ≤ `CRK_MEDIA_MAX_BYTES` (default 10 MiB, streamed; 422), ≤ 12000 px per side, decoder allocation capped.
+  Request bodies over 64 MiB → 413. Cases: `crates/media/tests/fixtures/check_cases.json`.
+- Product JSON (admin + storefront) gains additive `media: [{id, url, alt, width, height, thumbnail_url}]`
+  in upload order; thumbnails fit a `CRK_MEDIA_THUMB_PX` (400) box, PNG if alpha else JPEG.
+- Storage `CRK_MEDIA_STORE`: `file://<dir>` (default `./var/media`, served at `GET /media/{key}`, immutable cache
+  headers, `nosniff`), `s3://bucket[/prefix]` (AWS_* env; MinIO: `docker compose --profile s3 up`), `memory:`.
+  URLs are `CRK_MEDIA_PUBLIC_URL` + key, stored at upload time (changing the CDN base needs a backfill).
+
 ### Events + email
 
 Order checkout / payment-to-`paid` / fulfill / cancel each append one row to `outbox_events`
@@ -112,5 +126,5 @@ just openapi                            # openapi.json for frontend client gener
 
 ## Not yet (see plan §3/§7)
 
-Discounts/gift cards, carrier-calculated rates + handling fees, tax-inclusive pricing/exemptions, partial fulfillments + refunds tables, media, search ranking/facets, outgoing webhooks (outbox is in place),
+Discounts/gift cards, carrier-calculated rates + handling fees, tax-inclusive pricing/exemptions, partial fulfillments + refunds tables, media reorder/alt edit + orphan sweep, search ranking/facets, outgoing webhooks (outbox is in place),
 cancellation email, mail retry backoff, staff user management endpoints, multi-location allocation (checkout commits at the default location).

@@ -8,8 +8,6 @@
 //! commercerack openapi > openapi.json
 //! ```
 
-use std::sync::Arc;
-
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use commercerack_api::bootstrap::{NewShop, create_shop};
@@ -113,10 +111,7 @@ async fn main() -> anyhow::Result<()> {
             let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
             tracing::info!(addr = %cfg.bind, "listening");
             let payments = payments(&pool)?;
-            let state = AppState {
-                pool,
-                cfg: Arc::new(cfg),
-            };
+            let state = AppState::new(pool, cfg).context("media store (CRK_MEDIA_STORE)")?;
             axum::serve(listener, app_with(state, payments))
                 .with_graceful_shutdown(shutdown())
                 .await?;

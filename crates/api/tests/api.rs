@@ -1,8 +1,6 @@
 //! End-to-end API tests against a real Postgres (sqlx::test makes a fresh DB per test).
 //! Run: `just api-test` (needs DATABASE_URL).
 
-use std::sync::Arc;
-
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -18,6 +16,13 @@ use tower::ServiceExt;
 
 const PW: &str = "owner-password-123";
 
+fn mem_cfg() -> Config {
+    Config {
+        media_store: "memory:".into(),
+        ..Config::default()
+    }
+}
+
 struct T {
     app: Router,
     pool: PgPool,
@@ -25,6 +30,10 @@ struct T {
 
 impl T {
     async fn new(pool: PgPool) -> Self {
+        Self::with_cfg(pool, mem_cfg()).await
+    }
+
+    async fn with_cfg(pool: PgPool, cfg: Config) -> Self {
         for (h, d) in [("shop-a", "a.test"), ("shop-b", "b.test")] {
             create_shop(
                 &pool,
@@ -40,10 +49,7 @@ impl T {
             .await
             .expect("shop");
         }
-        let app = app(AppState {
-            pool: pool.clone(),
-            cfg: Arc::new(Config::default()),
-        });
+        let app = app(AppState::new(pool.clone(), cfg).expect("state"));
         T { app, pool }
     }
 
@@ -76,6 +82,46 @@ impl T {
             status,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         )
+    }
+
+    /// Raw request → (status, content-type, body bytes).
+    async fn raw(&self, req: Request<Body>) -> (StatusCode, String, Vec<u8>) {
+        let res = self.app.clone().oneshot(req).await.expect("response");
+        let ct = res
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        let status = res.status();
+        let b = res.into_body().collect().await.expect("body").to_bytes();
+        (status, ct, b.to_vec())
+    }
+
+    /// Multipart upload of `bytes` as part `file` (declared `ct`) + `alt`.
+    async fn upload(
+        &self,
+        product: &str,
+        tok: &str,
+        ct: &str,
+        bytes: &[u8],
+        alt: &str,
+    ) -> (StatusCode, Value) {
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!("--XB\r\nContent-Disposition: form-data; name=\"alt\"\r\n\r\n{alt}\r\n")
+                .as_bytes(),
+        );
+        body.extend_from_slice(format!("--XB\r\nContent-Disposition: form-data; name=\"file\"; filename=\"f\"\r\nContent-Type: {ct}\r\n\r\n").as_bytes());
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(b"\r\n--XB--\r\n");
+        let req = Request::post(format!("/admin/api/v1/products/{product}/media"))
+            .header("authorization", format!("Bearer {tok}"))
+            .header("content-type", "multipart/form-data; boundary=XB")
+            .body(Body::from(body))
+            .expect("req");
+        let (s, _, b) = self.raw(req).await;
+        (s, serde_json::from_slice(&b).unwrap_or(Value::Null))
     }
 
     /// Outbox topics for an aggregate, oldest first (superuser pool: bypasses RLS).
@@ -684,6 +730,8 @@ async fn openapi_served(pool: PgPool) {
         "/admin/api/v1/tax_rates/{id}",
         "/storefront/api/v1/payments/intents",
         "/storefront/api/v1/payments/config",
+        "/admin/api/v1/products/{id}/media",
+        "/admin/api/v1/products/{id}/media/{media_id}",
     ] {
         assert!(paths.contains_key(p), "missing {p}");
     }
@@ -932,10 +980,7 @@ async fn shipping_and_tax_flow_into_checkout(pool: PgPool) {
     )
     .expect("payments");
     let app = commercerack_api::app_with(
-        AppState {
-            pool: t.pool.clone(),
-            cfg: Arc::new(Config::default()),
-        },
+        AppState::new(t.pool.clone(), mem_cfg()).expect("state"),
         Some(pay),
     );
     let req = Request::post("/storefront/api/v1/payments/intents")
@@ -1100,10 +1145,7 @@ async fn collection_order_and_search(pool: PgPool) {
 #[sqlx::test(migrator = "MIGRATOR")]
 #[ignore = "needs DATABASE_URL"]
 async fn payments_mounted_only_when_configured(pool: PgPool) {
-    let state = AppState {
-        pool: pool.clone(),
-        cfg: Arc::new(Config::default()),
-    };
+    let state = AppState::new(pool.clone(), mem_cfg()).expect("state");
     let get = |app: Router| async move {
         let req = Request::get("/storefront/api/v1/payments/config")
             .body(Body::empty())
@@ -1128,4 +1170,182 @@ async fn payments_mounted_only_when_configured(pool: PgPool) {
         mounted.oneshot(hook).await.expect("resp").status(),
         StatusCode::BAD_REQUEST
     );
+}
+
+fn png(w: u32, h: u32) -> Vec<u8> {
+    let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+        w,
+        h,
+        image::Rgb([200, 30, 30]),
+    ));
+    let mut b = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut b), image::ImageFormat::Png)
+        .expect("png");
+    b
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn product_media_upload_serve_delete(pool: PgPool) {
+    let cfg = Config {
+        media_max_bytes: 64 * 1024,
+        ..mem_cfg()
+    };
+    let t = T::with_cfg(pool, cfg).await;
+    let tok = t.admin("shop-a").await;
+    let p = t.product(&tok).await;
+    let pid = p["id"].as_str().expect("id");
+    assert_eq!(p["media"], json!([]), "additive field present and empty");
+    let img = png(800, 400);
+
+    // rejections: type allow-list, magic bytes, size, auth, tenant
+    let jpeg_magic = [0xFF, 0xD8, 0xFF, 0xE0, 0, 0x10];
+    for (ct, bytes, why) in [
+        ("image/png", &jpeg_magic[..], "declared png, bytes jpeg"),
+        (
+            "image/svg+xml",
+            b"<svg onload=alert(1)>".as_slice(),
+            "svg not allowed",
+        ),
+        ("text/html", b"<html>".as_slice(), "html"),
+        ("image/png", b"<html>".as_slice(), "html claiming png"),
+        ("image/png", &[0u8; 0][..], "empty"),
+    ] {
+        let (s, e) = t.upload(pid, &tok, ct, bytes, "x").await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{why}: {e}");
+    }
+    let big = vec![0x89u8; 70 * 1024];
+    let (s, e) = t.upload(pid, &tok, "image/png", &big, "x").await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{e}");
+    assert!(
+        e["error"]["message"]
+            .as_str()
+            .expect("m")
+            .contains("limit is 65536"),
+        "{e}"
+    );
+    let (_, k) = t
+        .call(
+            "POST",
+            "/admin/api/v1/api-keys",
+            None,
+            Some(&tok),
+            Some(json!({"name": "s", "role": "staff"})),
+        )
+        .await;
+    let (s, _) = t
+        .upload(
+            pid,
+            k["token"].as_str().expect("key"),
+            "image/png",
+            &img,
+            "x",
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let b = t.admin("shop-b").await;
+    let (s, _) = t.upload(pid, &b, "image/png", &img, "x").await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "other shop's product");
+
+    // accepted
+    let (s, m) = t.upload(pid, &tok, "image/png", &img, "Red tee").await;
+    assert_eq!(s, StatusCode::CREATED, "{m}");
+    assert_eq!(
+        (m["width"].as_i64(), m["height"].as_i64(), m["alt"].as_str()),
+        (Some(800), Some(400), Some("Red tee"))
+    );
+    let url = m["url"].as_str().expect("url").to_owned();
+    assert!(
+        url.starts_with("/media/") && url.rsplit_once('.').map(|x| x.1) == Some("png"),
+        "{url}"
+    );
+    let (s, m2) = t.upload(pid, &tok, "image/png", &png(10, 10), "").await;
+    assert_eq!(s, StatusCode::CREATED, "{m2}");
+
+    // storefront JSON (Vue storefront): media in upload order, {url, alt, width, height}
+    let (s, sp) = t
+        .call(
+            "GET",
+            "/storefront/api/v1/products/organic-tee",
+            Some("a.test"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{sp}");
+    assert_eq!(sp["media"].as_array().map(Vec::len), Some(2));
+    assert_eq!(sp["media"][0], m);
+    let (_, list) = t
+        .call(
+            "GET",
+            "/storefront/api/v1/products",
+            Some("a.test"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(list["items"][0]["media"][1]["id"], m2["id"]);
+
+    // served from the local store
+    let (s, ct, body) = t
+        .raw(Request::get(&url).body(Body::empty()).expect("r"))
+        .await;
+    assert_eq!((s, ct.as_str()), (StatusCode::OK, "image/png"));
+    assert_eq!(body, img);
+    let thumb = m["thumbnail_url"].as_str().expect("thumb");
+    let (s, _, tb) = t
+        .raw(Request::get(thumb).body(Body::empty()).expect("r"))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        commercerack_media::dimensions(&tb, commercerack_media::sniff(&tb).expect("img")),
+        Ok((400, 200))
+    );
+    for bad in ["/media/../etc/passwd", "/media/x/y.txt", "/media/nope.png"] {
+        let (s, _, _) = t
+            .raw(Request::get(bad).body(Body::empty()).expect("r"))
+            .await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{bad}");
+    }
+
+    // delete removes row + objects
+    let mid = m["id"].as_str().expect("mid");
+    let del = format!("/admin/api/v1/products/{pid}/media/{mid}");
+    let (s, _) = t.call("DELETE", &del, None, Some(&tok), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _) = t.call("DELETE", &del, None, Some(&tok), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _, _) = t
+        .raw(Request::get(&url).body(Body::empty()).expect("r"))
+        .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (_, sp) = t
+        .call(
+            "GET",
+            "/storefront/api/v1/products/organic-tee",
+            Some("a.test"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(sp["media"].as_array().map(Vec::len), Some(1));
+    // deleting the product removes the remaining objects
+    let (s, _) = t
+        .call(
+            "DELETE",
+            &format!("/admin/api/v1/products/{pid}"),
+            None,
+            Some(&tok),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _, _) = t
+        .raw(
+            Request::get(m2["url"].as_str().expect("u"))
+                .body(Body::empty())
+                .expect("r"),
+        )
+        .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
 }

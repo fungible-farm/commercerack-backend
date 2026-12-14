@@ -35,7 +35,7 @@ commercerack-media = { path = "crates/media" }
 commercerack-api = { path = "crates/api" }
 anyhow = "1"
 argon2 = { version = "0.5", features = ["std"] }
-axum = "0.8"
+axum = { version = "0.8", features = ["multipart"] }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 clap = { version = "4", features = ["derive", "env"] }

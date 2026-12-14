@@ -70,6 +70,8 @@ pub struct Product {
     pub tags: Vec<String>,
     pub options: Vec<ProductOption>,
     pub variants: Vec<Variant>,
+    /// Images, by position (`POST /admin/api/v1/products/{id}/media`).
+    pub media: Vec<Media>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -222,4 +224,31 @@ pub struct Page<T> {
     pub items: Vec<T>,
     /// Pass as `after` for the next page; `null` at the end.
     pub next: Option<Uuid>,
+}
+
+/// Product image. Additive in Product JSON (`media`), ordered by position.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct Media {
+    pub id: Uuid,
+    pub url: String,
+    pub alt: String,
+    pub width: i32,
+    pub height: i32,
+    /// Bounded-size rendition (default 400 px box).
+    pub thumbnail_url: String,
+}
+
+/// What the API stores after validating + uploading the bytes.
+#[derive(Debug, Clone)]
+pub struct NewMedia {
+    pub id: Uuid,
+    pub alt: String,
+    pub content_type: String,
+    pub byte_size: i32,
+    pub width: i32,
+    pub height: i32,
+    pub key: String,
+    pub url: String,
+    pub thumb_key: String,
+    pub thumb_url: String,
 }
