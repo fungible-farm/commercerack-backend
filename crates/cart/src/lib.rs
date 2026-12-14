@@ -1,11 +1,15 @@
 //! commercerack-cart: carts and lines, priced live from the catalog (server-side; the client never sends prices).
-//! 🤓 pricing order (legacy CART2 checklist): subtotal → discounts → shipping → tax. Discounts are not yet
-//! implemented (always 0). Shipping = the selected rate if it still quotes for the address (commercerack-shipping);
-//! tax = destination rates on subtotal (+ shipping where taxable) (commercerack-tax). No address → both 0.
+//! 🤓 pricing order (legacy CART2 checklist): subtotal → discount → shipping → tax (`pricing`).
+//! Discount = the applied code if still eligible (commercerack-discount). Shipping = the selected rate if it
+//! still quotes for the address and discounted subtotal (commercerack-shipping); tax = destination rates on the
+//! discounted subtotal (+ shipping where taxable) (commercerack-tax). No address → both 0.
+//! Gift cards are tender: `totals.gift_cards` / `totals.due` preview what checkout will debit.
 
 use chrono::{DateTime, Utc};
 use commercerack_core::{Address, Currency, Error, Money, money::parse_currency};
 use commercerack_db::{DbResultExt, Tx};
+use commercerack_discount as discount;
+use commercerack_giftcard as giftcard;
 use commercerack_inventory as inventory;
 use commercerack_shipping as shipping;
 use commercerack_tax as tax;
@@ -15,7 +19,7 @@ use uuid::Uuid;
 use validator::Validate;
 
 mod pricing;
-pub use pricing::{subtotal, totals};
+pub use pricing::{discounted, subtotal, totals};
 
 pub const MAX_QTY: i32 = 1000;
 
@@ -41,6 +45,35 @@ pub struct Totals {
     pub shipping: Money,
     pub tax: Money,
     pub total: Money,
+    /// Gift card tender that checkout will debit (≤ total).
+    pub gift_cards: Money,
+    /// Left to pay by card/wallet: total − gift_cards.
+    pub due: Money,
+}
+
+/// Discount code on the cart (`POST /carts/{id}/discount_codes`).
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct AppliedDiscount {
+    #[serde(skip)]
+    pub discount_id: Uuid,
+    pub code: String,
+    pub kind: discount::Kind,
+    /// 0 when not applicable.
+    pub amount: Money,
+    pub applicable: bool,
+    /// Why it does not apply (e.g. subtotal below minimum); `null` when applicable.
+    pub message: Option<String>,
+}
+
+/// Gift card on the cart (`POST /carts/{id}/gift_cards`).
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct AppliedGiftCard {
+    pub id: Uuid,
+    pub last4: String,
+    pub balance: Money,
+    /// What checkout will debit from this card.
+    pub amount: Money,
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -59,6 +92,9 @@ pub struct Cart {
     pub shipping_rate: Option<shipping::RateQuote>,
     /// Breakdown of `totals.tax`.
     pub tax_lines: Vec<tax::TaxLine>,
+    /// At most one code (v1).
+    pub discount_codes: Vec<AppliedDiscount>,
+    pub gift_cards: Vec<AppliedGiftCard>,
     pub totals: Totals,
     pub updated_at: DateTime<Utc>,
 }
@@ -95,6 +131,7 @@ struct CartRow {
     currency: String,
     shipping_address: Option<sqlx::types::Json<Address>>,
     shipping_rate_id: Option<Uuid>,
+    discount_code_id: Option<Uuid>,
     status: String,
     updated_at: DateTime<Utc>,
 }
@@ -131,9 +168,9 @@ pub async fn create(
 /// Load a cart. A cart bound to a customer is only visible to that customer.
 async fn row(tx: &mut Tx, id: Uuid, who: Option<Uuid>, lock: bool) -> Result<CartRow, Error> {
     let sql = if lock {
-        "SELECT id, customer_id, email::text AS email, currency, shipping_address, shipping_rate_id, status, updated_at FROM carts WHERE id = $1 FOR UPDATE"
+        "SELECT id, customer_id, email::text AS email, currency, shipping_address, shipping_rate_id, discount_code_id, status, updated_at FROM carts WHERE id = $1 FOR UPDATE"
     } else {
-        "SELECT id, customer_id, email::text AS email, currency, shipping_address, shipping_rate_id, status, updated_at FROM carts WHERE id = $1"
+        "SELECT id, customer_id, email::text AS email, currency, shipping_address, shipping_rate_id, discount_code_id, status, updated_at FROM carts WHERE id = $1"
     };
     let r: CartRow = sqlx::query_as(sql)
         .bind(id)
@@ -215,40 +252,28 @@ async fn build(tx: &mut Tx, r: CartRow) -> Result<Cart, Error> {
         )
         .collect::<Result<Vec<_>, Error>>()?;
     let subtotal = subtotal(currency, &lines)?;
+    let (discount_codes, discount) =
+        applied_discount(tx, r.discount_code_id, subtotal, r.email.as_deref()).await?;
+    let base = discounted(subtotal, discount)?;
     let address = r.shipping_address.map(|j| j.0);
-    let (shipping_rate, tax) = match &address {
-        Some(a) => {
-            let rate = match r.shipping_rate_id {
-                Some(sel) => quotes(tx, a, subtotal, weight_g)
-                    .await?
-                    .into_iter()
-                    .find(|q| q.rate_id == sel),
-                None => None,
-            };
-            let ship = rate.as_ref().map_or(Money::zero(currency), |q| q.price);
-            let rates = tax::repo::for_country(tx, &a.country).await?;
-            (
-                rate,
-                tax::compute(subtotal, ship, &a.country, &a.region, &rates)?,
-            )
-        }
-        None => (
-            None,
-            tax::Tax {
-                lines: vec![],
-                total: Money::zero(currency),
-            },
-        ),
-    };
+    let (shipping_rate, tax) =
+        ship_and_tax(tx, address.as_ref(), r.shipping_rate_id, base, weight_g).await?;
     let ship = shipping_rate
         .as_ref()
         .map_or(Money::zero(currency), |q| q.price);
+    let before_cards = totals(subtotal, discount, ship, tax.total, Money::zero(currency))?;
+    let gift_cards = applied_gift_cards(tx, r.id, before_cards.total).await?;
+    let tender = gift_cards
+        .iter()
+        .try_fold(Money::zero(currency), |acc, g| acc.checked_add(g.amount))?;
     Ok(Cart {
         item_count: lines.iter().map(|l| i64::from(l.quantity)).sum(),
-        totals: totals(subtotal, ship, tax.total)?,
+        totals: totals(subtotal, discount, ship, tax.total, tender)?,
         weight_g,
         shipping_rate,
         tax_lines: tax.lines,
+        discount_codes,
+        gift_cards,
         id: r.id,
         customer_id: r.customer_id,
         email: r.email,
@@ -258,6 +283,105 @@ async fn build(tx: &mut Tx, r: CartRow) -> Result<Cart, Error> {
         lines,
         updated_at: r.updated_at,
     })
+}
+
+/// Selected rate re-quoted on the discounted subtotal, and destination tax. No address → none, 0.
+async fn ship_and_tax(
+    tx: &mut Tx,
+    address: Option<&Address>,
+    selected: Option<Uuid>,
+    base: Money,
+    weight_g: i64,
+) -> Result<(Option<shipping::RateQuote>, tax::Tax), Error> {
+    let currency = base.currency;
+    let Some(a) = address else {
+        return Ok((
+            None,
+            tax::Tax {
+                lines: vec![],
+                total: Money::zero(currency),
+            },
+        ));
+    };
+    let rate = match selected {
+        Some(sel) => quotes(tx, a, base, weight_g)
+            .await?
+            .into_iter()
+            .find(|q| q.rate_id == sel),
+        None => None,
+    };
+    let ship = rate.as_ref().map_or(Money::zero(currency), |q| q.price);
+    let rates = tax::repo::for_country(tx, &a.country).await?;
+    Ok((
+        rate,
+        tax::compute(base, ship, &a.country, &a.region, &rates)?,
+    ))
+}
+
+/// The cart's code with its live amount (0 + message when it no longer applies).
+async fn applied_discount(
+    tx: &mut Tx,
+    id: Option<Uuid>,
+    subtotal: Money,
+    email: Option<&str>,
+) -> Result<(Vec<AppliedDiscount>, Money), Error> {
+    let zero = Money::zero(subtotal.currency);
+    let Some(id) = id else {
+        return Ok((vec![], zero));
+    };
+    let d = discount::repo::get(tx, id).await?;
+    let mut res = discount::amount(&d.rule(), subtotal.amount_minor, Utc::now());
+    if res.is_ok()
+        && d.once_per_customer
+        && let Some(e) = email
+        && discount::repo::used_by(tx, d.id, e).await?
+    {
+        res = Err(discount::Ineligible::AlreadyUsed);
+    }
+    let amount = Money::new(*res.as_ref().unwrap_or(&0), subtotal.currency);
+    Ok((
+        vec![AppliedDiscount {
+            discount_id: d.id,
+            code: d.code,
+            kind: d.kind,
+            amount,
+            applicable: res.is_ok(),
+            message: res.err().map(|e| e.to_string()),
+        }],
+        amount,
+    ))
+}
+
+/// Gift cards on the cart with the amount each would cover (in order added).
+async fn applied_gift_cards(
+    tx: &mut Tx,
+    cart_id: Uuid,
+    total: Money,
+) -> Result<Vec<AppliedGiftCard>, Error> {
+    let cards = giftcard::repo::for_cart(tx, cart_id).await?;
+    let now = Utc::now();
+    let usable: Vec<i64> = cards
+        .iter()
+        .map(|c| {
+            if c.usable(now).is_ok() && c.balance.currency == total.currency {
+                c.balance.amount_minor
+            } else {
+                0
+            }
+        })
+        .collect();
+    let take = giftcard::allocate(total.amount_minor, &usable);
+    Ok(cards
+        .into_iter()
+        .zip(take)
+        .map(|(c, t)| AppliedGiftCard {
+            message: c.usable(now).err().map(str::to_owned),
+            amount: Money::new(t, total.currency),
+            id: c.id,
+            last4: c.last4,
+            balance: c.balance,
+        })
+        .collect())
 }
 
 /// Add (or increase) a line. Only variants of `active` products are purchasable.
@@ -357,7 +481,8 @@ pub async fn shipping_rates(
         .shipping_address
         .as_ref()
         .ok_or_else(|| Error::invalid("shipping_address is required"))?;
-    quotes(tx, a, c.totals.subtotal, c.weight_g).await
+    let base = discounted(c.totals.subtotal, c.totals.discount)?;
+    quotes(tx, a, base, c.weight_g).await
 }
 
 pub async fn update(tx: &mut Tx, id: Uuid, who: Option<Uuid>, p: CartPatch) -> Result<Cart, Error> {
@@ -384,6 +509,86 @@ pub async fn update(tx: &mut Tx, id: Uuid, who: Option<Uuid>, p: CartPatch) -> R
         ));
     }
     Ok(c)
+}
+
+/// Apply a discount code (replaces any previous one). Unknown code → 422; a known code that does
+/// not apply yet is rejected with its reason (422) so the shopper sees why.
+pub async fn apply_discount(
+    tx: &mut Tx,
+    id: Uuid,
+    who: Option<Uuid>,
+    code: &str,
+) -> Result<Cart, Error> {
+    open_row(tx, id, who).await?;
+    let d = discount::repo::find(tx, code)
+        .await?
+        .ok_or_else(|| Error::invalid("unknown discount code"))?;
+    sqlx::query("UPDATE carts SET discount_code_id = $2 WHERE id = $1")
+        .bind(id)
+        .bind(d.id)
+        .execute(&mut **tx)
+        .await
+        .db()?;
+    let c = get(tx, id, who).await?;
+    if let Some(msg) = c.discount_codes.first().and_then(|a| a.message.clone()) {
+        return Err(Error::invalid(msg));
+    }
+    Ok(c)
+}
+
+/// Remove the cart's discount code (404 if `code` is not the applied one).
+pub async fn remove_discount(
+    tx: &mut Tx,
+    id: Uuid,
+    who: Option<Uuid>,
+    code: &str,
+) -> Result<Cart, Error> {
+    open_row(tx, id, who).await?;
+    let n = sqlx::query(
+        "UPDATE carts c SET discount_code_id = NULL FROM discount_codes d \
+         WHERE c.id = $1 AND d.id = c.discount_code_id AND d.code = $2::citext",
+    )
+    .bind(id)
+    .bind(code.trim())
+    .execute(&mut **tx)
+    .await
+    .db()?
+    .rows_affected();
+    if n == 0 {
+        return Err(Error::NotFound);
+    }
+    get(tx, id, who).await
+}
+
+/// Add a gift card by code. Unknown, disabled, expired or empty cards → 422.
+pub async fn add_gift_card(
+    tx: &mut Tx,
+    shop_id: Uuid,
+    id: Uuid,
+    who: Option<Uuid>,
+    code: &str,
+) -> Result<Cart, Error> {
+    let r = open_row(tx, id, who).await?;
+    let g = giftcard::repo::find_by_code(tx, code)
+        .await?
+        .ok_or_else(|| Error::invalid("unknown gift card"))?;
+    g.usable(Utc::now()).map_err(Error::invalid)?;
+    if g.balance.currency.code() != r.currency {
+        return Err(Error::invalid("gift card currency does not match the cart"));
+    }
+    giftcard::repo::attach(tx, shop_id, id, g.id).await?;
+    get(tx, id, who).await
+}
+
+pub async fn remove_gift_card(
+    tx: &mut Tx,
+    id: Uuid,
+    who: Option<Uuid>,
+    gift_card_id: Uuid,
+) -> Result<Cart, Error> {
+    open_row(tx, id, who).await?;
+    giftcard::repo::detach(tx, id, gift_card_id).await?;
+    get(tx, id, who).await
 }
 
 pub async fn mark_completed(tx: &mut Tx, id: Uuid) -> Result<(), Error> {
@@ -429,7 +634,7 @@ mod tests {
         let sub = subtotal(Currency::USD, &[line(1999, 2), line(500, 1)]).expect("subtotal");
         assert_eq!(sub.amount_minor, 4498);
         let usd = |m| Money::new(m, Currency::USD);
-        let t = totals(sub, usd(500), usd(999)).expect("totals");
+        let t = totals(sub, usd(0), usd(500), usd(999), usd(0)).expect("totals");
         assert_eq!(
             (
                 t.shipping.amount_minor,
@@ -439,6 +644,6 @@ mod tests {
             (500, 999, 5997)
         );
         assert_eq!(subtotal(Currency::USD, &[]).expect("empty").amount_minor, 0);
-        assert!(totals(sub, usd(i64::MAX), usd(0)).is_err());
+        assert!(totals(sub, usd(0), usd(i64::MAX), usd(0), usd(0)).is_err());
     }
 }

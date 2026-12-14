@@ -15,7 +15,9 @@ Headless Shopify-alternative backend. No Perl/legacy compatibility; the Perl tre
 | customer | customers (guest or registered), addresses |
 | shipping | zones (countries, optional provinces) + rates (flat / weight / price tiers, free-over threshold); pure `quote()` |
 | tax | destination tax rates (country + province stack), half-even rounding; pure `compute()` |
-| cart | carts + lines priced server-side; selected shipping rate + tax in `totals` |
+| discount | discount codes: pure `amount` (percentage bps / fixed, min subtotal, window, usage limit) + repo with atomic `redeem` |
+| giftcard | gift cards: hashed codes, ledger + cached balance, row-locked `redeem`, `refund_order` |
+| cart | carts + lines priced server-side; discount → shipping → tax in `totals`, gift card tender in `totals.due` |
 | order | checkout → order snapshot, financial state machine, cancel, fulfill |
 | payments | Stripe PaymentIntents (card, Apple Pay, Google Pay), signed webhooks → `order::record_payment` (`docs/payments.md`) |
 | media | upload checks (magic bytes vs declared type, size), bounded thumbnails (`image`), object_store (fs / S3 / memory) |
@@ -58,9 +60,28 @@ sequenceDiagram
   Note over API: Stripe webhook → order::record_payment → paid
 ```
 
-Totals: `total = subtotal + shipping + tax` (discount not yet, always 0); the order snapshots them.
+Totals: `total = (subtotal − discount) + shipping + tax`; the order snapshots them.
 If the shop has any shipping rate, checkout requires a `shipping_rate_id` that still quotes for the address (422 otherwise);
 shops with no rates ship free. Cart JSON adds `weight_g`, `shipping_rate`, `tax_lines`.
+
+### Discounts + gift cards
+
+- Storefront: `POST /carts/{id}/discount_codes {code}` (one per cart, replaces; case-insensitive) and
+  `DELETE /carts/{id}/discount_codes/{code}`; `POST /carts/{id}/gift_cards {code}` (dashes/spaces/case ignored)
+  and `DELETE /carts/{id}/gift_cards/{gift_card_id}`. Unknown or ineligible → 422 with the reason.
+- Admin: `/discount_codes` (GET, POST, `GET|PUT|DELETE /{id}`); `/gift_cards` (GET, POST → `code` shown once,
+  `GET /{id}` with ledger, `PATCH /{id} {active}`, `POST /{id}/adjustments {amount_minor, note}`).
+- Pricing order **discount → shipping → tax**: shipping tiers / free-over and tax use `subtotal − discount`.
+  Percentage = basis points, rounded down; fixed is capped at the subtotal. Cases:
+  `crates/discount/tests/fixtures/amount_cases.json`, `crates/api/tests/fixtures/promo.json`.
+- Cart JSON (additive): `discount_codes: [{code, kind, amount, applicable, message}]`,
+  `gift_cards: [{id, last4, balance, amount, message}]`, `totals.gift_cards`, `totals.due` (= total − gift cards).
+- Checkout (one tx): a code that no longer applies → 409; `UPDATE … usage_count + 1 WHERE usage_count < usage_limit`
+  row-locks the code so concurrent checkouts never exceed the limit (loser 409); once-per-customer = unique
+  `(discount_id, customer email)`. Gift cards are debited under row lock (a card spent concurrently covers less;
+  never overspent) and recorded as one `captured` payment (`gift_card:<last4>`), so Stripe `amount_due` is the rest.
+  Cancelling an order credits gift card debits back (ledger `refund`) and records the refund. Usage counts are not
+  given back on cancel.
 
 ### Shipping + tax rules
 
@@ -126,5 +147,5 @@ just openapi                            # openapi.json for frontend client gener
 
 ## Not yet (see plan §3/§7)
 
-Discounts/gift cards, carrier-calculated rates + handling fees, tax-inclusive pricing/exemptions, partial fulfillments + refunds tables, media reorder/alt edit + orphan sweep, search ranking/facets, outgoing webhooks (outbox is in place),
+Automatic/BOGO/product-scoped discounts, stacking, gift card purchase as a product + rate limiting code guesses, carrier-calculated rates + handling fees, tax-inclusive pricing/exemptions, partial fulfillments + refunds tables, media reorder/alt edit + orphan sweep, search ranking/facets, outgoing webhooks (outbox is in place),
 cancellation email, mail retry backoff, staff user management endpoints, multi-location allocation (checkout commits at the default location).

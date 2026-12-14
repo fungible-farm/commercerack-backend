@@ -22,6 +22,8 @@ commercerack-cart.workspace = true
 commercerack-inventory.workspace = true
 commercerack-shipping.workspace = true
 commercerack-customer.workspace = true
+commercerack-discount.workspace = true
+commercerack-giftcard.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
