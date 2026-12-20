@@ -531,7 +531,7 @@ flowchart LR
 
 | Component | Where | Plugins / config | Standing cost |
 |---|---|---|---|
-| `spire-server` | **Existing design** ([infra docs/spire-workload-identity.md](https://github.com/PromptExecution/infrastructure/blob/main/docs/spire-workload-identity.md)): trust domain `promptexecution.com`, OIDC at `spire-oidc.promptexecution.com`, agents on `sm3lly` and `fung1` (`fleet/spire-agents.json`). **HA: 3 servers (fung1, sm3lly, rock-5c), §7a.3.1** | Today: SQLite, `join_token`, KeyManager `disk`, single server (vultr1, gone). Target: DataStore `sql` → shared Postgres (primary fung1, replica sm3lly). KeyManager `disk`. UpstreamAuthority `disk`: an offline root CA signs the intermediate. NodeAttestor `x509pop` (each host gets a cert from the offline CA), plus `join_token` for bootstrap. If any host is EC2, also `aws_iid`. **Not `aws_pca`**: AWS Private CA costs about $400/month standing | none |
+| `spire-server` | **Existing design** ([infra docs/spire-workload-identity.md](https://github.com/PromptExecution/infrastructure/blob/main/docs/spire-workload-identity.md)): trust domain `promptexecution.com`, OIDC at `spire-oidc.promptexecution.com`, agents on `sm3lly` and `fung1` (`fleet/spire-agents.json`). **HA: 3 servers (fung1, sm3lly, rock-5c), §7a.3.1** | Today: SQLite, `join_token`, KeyManager `disk`, single server (`vultr1-1`, live, the SPOF; migration §7a.3.2). Target: DataStore `sql` → shared Postgres (primary fung1, replica sm3lly). KeyManager `disk`. UpstreamAuthority `disk`: an offline root CA signs the intermediate. NodeAttestor `x509pop` (each host gets a cert from the offline CA), plus `join_token` for bootstrap. If any host is EC2, also `aws_iid`. **Not `aws_pca`**: AWS Private CA costs about $400/month standing | none |
 | `spire-agent` | Every server | NodeAttestor `x509pop`. WorkloadAttestor `unix` (uid, path, sha256) and `systemd` (unit). Add `docker` if services are containerized | none |
 | **SVID push to SSM** (Q15: $0) | fung1 **and** sm3lly, both active (node alias, §7a.3.1) | No SVIDStore plugin exists for SSM, so the push is assembled from parts:<br>- One `spiffe-helper` per Lambda identity, running as its own unix user. The `unix:user:svid-crk-api` selector gives exactly one SVID per user.<br>- `spiffe-helper` writes the cert and key and calls `cmd` on every rotation: `aws ssm put-parameter --type SecureString --overwrite --name /crk/{env}/svid/{fn}`.<br>- There's no new Rust code.<br>- AWS credentials come from **JWT-SVID → IAM OIDC federation** (`AssumeRoleWithWebIdentity` against `spire-oidc.promptexecution.com`; free).<br>- Cert, key and chain for P-256 are about 2–3 KB, under the 4 KB standard-tier limit | **$0**: standard parameters are free, and the `aws/ssm` key is free |
 | `spire-oidc-discovery-provider` | Servers, public HTTPS `oidc.aws.promptexecution.com` | Publishes JWKS so AWS IAM (OIDC provider), zot (`bearer.oidc`) and GitHub/others can verify JWT-SVIDs | none |
@@ -561,13 +561,13 @@ The flow, step by step:
 
 #### 7a.3.1 SPIRE HA: no single server (Q26, owner 2026-12-20)
 
-vultr1 was the only SPIRE server, so it was a single point of failure. Target: **3 servers on hosts we already run, $0 extra.**
+`vultr1-1` (rebuilt after vultr1 was destroyed) is today the only SPIRE server, so it is a single point of failure. Target: **3 servers on hosts we already run, $0 extra.**
 
 | Host | Role |
 |---|---|
 | `fung1` | spire-server + Postgres **primary** (SPIRE datastore) + oidc-discovery-provider + cloudflared connector |
 | `sm3lly` | spire-server + Postgres **streaming replica** + oidc-discovery-provider + cloudflared connector |
-| `rock-5c` (or any 3rd host) | spire-server only (talks to the primary). Gives a quorum of servers while one host is down for maintenance |
+| `rock-5c` (confirmed by owner) | spire-server only (talks to the primary). Gives a quorum of servers while one host is down for maintenance |
 
 Design, per [Scaling SPIRE](https://spiffe.io/docs/latest/planning/scaling_spire/) (HA servers in one trust domain share one SQL datastore; each server keeps its own CA):
 1. **Datastore:** `sql` plugin → Postgres on fung1, async streaming replica on sm3lly. SQLite can't be shared. 🚩 Bottom turtle: SPIRE's own DB connection MUST NOT depend on SVIDs; use a static client cert from the offline root (or scram password from SSM), not spiffe-helper.
@@ -592,6 +592,26 @@ Alerts: SVID remaining TTL < 30 min in SSM (CloudWatch metric from the Lambda, f
 **Later (watch):** the spiffe.io blog "Bottom Turtle That Heals Itself" (2026-08-23) pattern (two fully independent servers, own SQLite each, `spire-trust-sync` federation, `spire-ha-agent`) removes the shared-DB failure mode entirely. Its client side is young; re-evaluate at M8 and move if it is stable.
 
 **Infra work (separate PR in `PromptExecution/infrastructure`):** server config on 3 hosts, `agent.conf.tpl` address + x509pop, Route 53 records, node-alias entry, cloudflared replica, promote runbook, failover drill as a `just spire-ha-drill` recipe.
+
+#### 7a.3.2 Migration runbook: vultr1 → fung1/sm3lly/rock-5c, then retire vultr1 (plan only)
+
+**Current state (verified 2026-12-20, infra `main` f81eb3b):** the original vultr1 was destroyed 2026-10-07 (infra#265). It was rebuilt as **`vultr1-1`** ($5/mo, 1 GB), which is the **only live SPIRE server**. It runs, as podman containers under `spire.service`: `spire-spire-server` (SQLite + `keys.json` on `/mnt/hub-data/spire-server`, self-signed CA rotating about every 12 h), `spire-oidc-discovery-provider` and `cloudflared-spire` (tunnel for `spire-oidc.promptexecution.com`), plus a nightly age→R2 backup. Agents are `fung1` and `sm3lly` (join_token). Sources: infra `docs/nats-topology.md`, `docs/journal/2026-12-06.md`. Its Terraform (`terraform/vultr-hub`, PR #267) was closed unmerged; Vultr state was removed and `terraform/b00t/vultr_node.tf` still defines the old node (never `apply`).
+
+**Why a cutover and not a live join:** SPIRE can't share a SQLite file, and there's no supported SQLite → Postgres datastore migration. The new cluster also moves from a self-signed, 12-hour-rotating CA to a stable offline root (§7a.3.1), so the X.509 anchor changes once. Only 2 agents trust it today, and AWS IAM, Entra and Tailscale trust the **JWKS** at the same issuer URL, which they re-fetch. One planned window is cheaper and safer than running two clusters side by side.
+
+🚩 Bottom turtle: `tofu`, the AWS console and Entra all sign in through SPIRE (`AWS_PROFILE=spire-agent`). Before the window, confirm a **break-glass login that does not use SPIRE** (AWS root or an IAM user with MFA, plus the Vultr and Cloudflare API tokens), or a failed cutover locks us out of the tools needed to roll back.
+
+| Phase | Steps | Verify | Rollback |
+|---|---|---|---|
+| P0 Prep | Break-glass check. Fresh vultr1-1 backup to R2 (`spire-backup.service`) and test the restore on a scratch host. `entry show -output json` → file. Inventory every relying party: AWS IAM OIDC provider + `spire-agent-*` roles, Entra federated credentials, Tailscale federation, anything else reading the JWKS. Make the offline root and the x509pop host certs for fung1, sm3lly and rock-5c | Restore test boots with the same bundle | n/a |
+| P1 Build (no traffic) | Postgres primary on fung1, replica on sm3lly (§7a.3.1). spire-server on fung1, sm3lly and rock-5c: `sql` datastore, UpstreamAuthority `disk`, same `trust_domain` and `jwt_issuer = https://spire-oidc.promptexecution.com`. Port 8081 on the tailnet only. oidc-discovery-provider on fung1 and sm3lly, **not yet on the tunnel**. Import the entries, re-parented to the `svid-pushers` node alias or to the new x509pop agent IDs | `healthcheck` OK on all 3. A test agent on rock-5c attests with x509pop and fetches an SVID. The local JWKS has keys | Stop the new units |
+| P2 Agent dry run | Second agent instance on sm3lly (new socket path, new data dir) points at `spire.aws.promptexecution.com` | Gets an SVID with the expected SPIFFE ID | Stop it |
+| P3 Cutover window (~30 min) | (a) Add cloudflared connectors on fung1 and sm3lly to the `spire-oidc` tunnel, routed to the new providers. Remove the vultr1-1 connector. (b) On fung1 and sm3lly: stop the agent, move `agent-data.json` aside (2026-12-06 lesson: the cached bundle wins over `trust_bundle_path`), install the new `agent.conf` (server address, x509pop, offline root bundle; drop the `--add-host vultr1-1` line from `container-spire-agent.service.tpl`), then start. (c) Stop `spire.service` on vultr1-1, **without deleting anything** | `AWS_PROFILE=spire-agent aws sts get-caller-identity` = `spire-agent-<host>` on both. Entra and Tailscale federation logins work. `curl https://spire-oidc.promptexecution.com/keys` shows the new `kid`s. `tofu plan` works through SPIRE | Start `spire.service` on vultr1-1, restore the old connector, old agent.conf and the moved `agent-data.json` |
+| P4 Failover drill | Stop the server and Postgres on fung1. Promote the sm3lly replica. Then stop rock-5c's server | Agents keep SVIDs, AWS sts works, and Lambda SVIDs in SSM keep refreshing (§7a.3.1 table) | Restart and re-sync |
+| P5 Bake (7 days) | vultr1-1 stays powered on with SPIRE stopped. Watch the alerts from §7a.3.1 | No SVID-TTL alerts | P3 rollback still possible |
+| P6 Retire vultr1-1 | Final age→R2 archive of `/mnt/hub-data` (keep 90 days). Update infra docs and config: `fleet/tailscale-ips.json` and the `vultr1-1.ts.promptexecution.com` record, `spire-agent/agent.conf.tpl`, `docs/spire-workload-identity.md`, `docs/ENTRA-ONBOARDING.md`, the `nats-topology.md` banner, and remove `terraform/b00t/vultr_node.tf`. Remove the tailnet node. Destroy the instance and its block volume in Vultr (not in Terraform state, so this is a one-off API call or console action, logged in `docs/journal/`) | `dig` and tailnet show no vultr1-1. Vultr bill is $0 | Archive restore onto a new host (same `keys.json` = same old CA) |
+
+All infra changes go through one PR in `PromptExecution/infrastructure` (server configs, agent template, DNS, tunnel connectors, a `just spire-ha-drill` recipe, this runbook). Saving: −$5/mo, and the single point of failure is gone.
 
 ### 7a.4 Terraform layout (OpenTofu ≥ 1.10)
 
@@ -764,7 +784,7 @@ The review bar for every PR is the same: draft PR, then review-council, gauntlet
     3. Putting entitlements into Zitadel tokens through Actions (complement token) means an HTTP call to the middleware on every token issuance, stale grants until expiry after a refund, and token bloat with large critter collections.
   - Flow: the app logs in with Zitadel → calls the middleware's zot token realm with its Zitadel access token → the middleware checks entitlements (fed by commercerack outbox events) → mints a short-lived zot JWT with the `access` claim, signed by the middleware's own key (`bearer.cert`).
   - commercerack stays the source of purchase truth.
-- ~~**Q26.**~~ **Resolved (owner 2026-12-20): multiple SPIRE servers, no SPOF.** Design in §7a.3.1. Still open: is `rock-5c` available as the 3rd host?
+- ~~**Q26.**~~ **Resolved (owner 2026-12-20): multiple SPIRE servers, no SPOF.** Design in §7a.3.1. rock-5c confirmed as the 3rd host; vultr1-1 retired after cutover (§7a.3.2).
 - ~~**Q14.**~~ **Resolved:** FURT is an internal points ledger with an adapter trait. Earn and conversion rates are set per shop.
 - **Q17.** Partly resolved: critters are NFTs. Still wanted: the "app4.dog" or "crypt0" notes.
 - **Q19.** Which chain/pallet: Polkadot Asset Hub `nfts`, or a specific Kusama parachain (from the notes)?
