@@ -5,7 +5,7 @@ use figment::Figment;
 use figment::providers::{Env, Serialized};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub struct Config {
     /// `sk_test_…` / `rk_test_…`. 🚩 never commit; inject via env / secret store.
     pub stripe_secret_key: String,
@@ -17,6 +17,19 @@ pub struct Config {
     pub stripe_api_base: Option<String>,
     /// `manual` = authorize now, capture later; anything else = automatic capture.
     pub payments_capture: Option<String>,
+}
+
+/// 🚩 manual Debug: `{:?}` of Config (or anything embedding it, e.g. jobs::Sweeps) must never print secrets.
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("stripe_secret_key", &"<redacted>")
+            .field("stripe_publishable_key", &self.stripe_publishable_key)
+            .field("stripe_webhook_secret", &"<redacted>")
+            .field("stripe_api_base", &self.stripe_api_base)
+            .field("payments_capture", &self.payments_capture)
+            .finish()
+    }
 }
 
 impl Config {
@@ -70,5 +83,18 @@ mod tests {
             assert_eq!(c.stripe_publishable_key, "");
             Ok(())
         });
+    }
+
+    #[test]
+    fn debug_redacts_secrets() {
+        let c = super::Config {
+            stripe_secret_key: "sk_test_SECRET".into(),
+            stripe_webhook_secret: "whsec_SECRET".into(),
+            stripe_publishable_key: "pk_test_ok".into(),
+            ..Default::default()
+        };
+        let d = format!("{c:?}");
+        assert!(!d.contains("SECRET"), "{d}");
+        assert!(d.contains("pk_test_ok"));
     }
 }

@@ -207,6 +207,13 @@ async fn webhook(State(st): St, headers: HeaderMap, body: Bytes) -> Response {
     };
     let event = match Webhook::construct_event(payload, sig, &st.0.cfg.stripe_webhook_secret) {
         Ok(e) => e,
+        // authentic (signature + timestamp verified) but the SDK can't parse it (API-version drift / unknown
+        // type): ack so Stripe doesn't retry for 3 days and disable the endpoint; loud log for follow-up.
+        Err(stripe_webhook::WebhookError::BadParse(m)) => {
+            tracing::error!(error = %m, "webhook authentic but unparseable; acked");
+            return Json(serde_json::json!({ "result": { "applied": "unparseable" } }))
+                .into_response();
+        }
         Err(e) => {
             tracing::warn!(error = %e, "webhook rejected");
             return bad("invalid signature or payload");

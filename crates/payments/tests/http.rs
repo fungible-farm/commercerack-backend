@@ -292,6 +292,69 @@ async fn cumulative_refunds_become_order_increments(pool: PgPool) {
     assert_eq!(refunds, 1, "one ledger row per charge, upserted");
 }
 
+/// A correctly signed event the SDK cannot parse (API-version drift) must not 400-loop for 3 days.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn signed_but_unparseable_event_is_acked(pool: PgPool) {
+    let t = setup(pool).await;
+    let (s, _) = t
+        .hook(
+            &event(
+                "evt_drift",
+                "payment_intent.succeeded",
+                json!({ "id": 5, "object": "payment_intent" }),
+            ),
+            WHSEC,
+        )
+        .await;
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "authentic payload, unknown shape: ack + log"
+    );
+    let (s, _) = t
+        .hook(
+            &event("evt_x", "payment_intent.succeeded", pi(&t, "succeeded")),
+            "whsec_wrong",
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "bad signature still rejected");
+}
+
+/// Stripe may deliver refund totals out of order; an older (smaller) running total must not roll the ledger back.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn out_of_order_cumulative_refund_does_not_regress(pool: PgPool) {
+    let t = setup(pool).await;
+    t.hook(
+        &event("evt_1", "payment_intent.succeeded", pi(&t, "succeeded")),
+        WHSEC,
+    )
+    .await;
+    let mut c = object("charge");
+    c["payment_intent"] = json!(PI);
+    c["metadata"] = json!({ "shop_id": t.shop });
+    c["amount_refunded"] = json!(1500);
+    t.hook(&event("evt_b", "charge.refunded", c.clone()), WHSEC)
+        .await;
+    c["amount_refunded"] = json!(500); // older event, delivered late
+    t.hook(&event("evt_a", "charge.refunded", c.clone()), WHSEC)
+        .await;
+    assert_eq!(
+        t.order_fin().await,
+        ("partially_refunded".into(), 1999, 1500)
+    );
+    c["amount_refunded"] = json!(1999);
+    t.hook(&event("evt_c", "charge.refunded", c), WHSEC).await;
+    assert_eq!(t.order_fin().await, ("refunded".into(), 1999, 1999));
+    let amount: i64 =
+        sqlx::query_scalar("SELECT amount_minor FROM payment_transactions WHERE kind = 'refund'")
+            .fetch_one(&t.pool)
+            .await
+            .expect("amount");
+    assert_eq!(amount, 1999);
+}
+
 #[sqlx::test(migrator = "MIGRATOR")]
 #[ignore = "needs DATABASE_URL"]
 async fn lost_dispute_refunds_order(pool: PgPool) {
