@@ -14,7 +14,7 @@ flowchart LR
   sf -->|proxy| api[api<br/>commercerack serve :8080]
   lb -. admin host, restricted .-> api
   stripe[Stripe] -->|POST /webhooks/stripe| lb
-  api --> pg[(Postgres ≥ 15<br/>17 in compose/CI)]
+  api --> pg[(Postgres 16<br/>compose default, CRK_PG_IMAGE)]
   worker[worker<br/>commercerack worker] --> pg
   worker -->|SMTP| smtp[SMTP relay]
   worker -->|sweeps| stripe
@@ -74,9 +74,10 @@ Config = defaults ← `CRK_*` env (figment). Stripe vars are **unprefixed** (`CR
 
 ## 3. Postgres
 
-- Version ≥ 15 (CI and compose: 17). Extension `citext` (created by migration 1).
-- First migration creates cluster roles `crk_app`, `crk_relay` (NOLOGIN) → the migrating login needs
-  `CREATEROLE` once (or a DBA pre-creates both roles; the migration tolerates existing roles).
+- Compose default `postgres:16` (override `CRK_PG_IMAGE`, e.g. the shared infra `custom-postgres` PG16 image); CI service: see `.github/workflows/rust.yml`. Only extension needed: `citext` (created by migration 1).
+- First migration creates cluster roles `crk_app`, `crk_relay` (NOLOGIN) and grants `crk_app` to the
+  migrating login `WITH SET TRUE` (PG16+ needs it) → that login needs `CREATEROLE` once, or a DBA pre-creates
+  the roles and runs `GRANT crk_app TO <login>`; otherwise migration 1 fails with "must be a member of crk_app".
 - Login role: owns the schema, **not superuser**, member of `crk_app` and `crk_relay`. Requests do
   `SET LOCAL ROLE crk_app`; RLS is forced on every tenant table (tested by `non_superuser_login_role_serves_admin_and_checkout`).
   ```sql

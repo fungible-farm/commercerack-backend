@@ -24,7 +24,7 @@ api-test:
 
 # throwaway Postgres for api-test on :55432 (docker), prints DATABASE_URL to export
 test-db:
-    docker run -d --rm --name crk-test-pg -p 127.0.0.1:55432:5432 -e POSTGRES_HOST_AUTH_METHOD=trust postgres:17
+    docker run -d --rm --name crk-test-pg -p 127.0.0.1:55432:5432 -e POSTGRES_HOST_AUTH_METHOD=trust postgres:16
     @echo 'export DATABASE_URL=postgres://postgres@127.0.0.1:55432/postgres'
 
 # pure (no-I/O) sources under mutation test; DB code is proven by api-test instead

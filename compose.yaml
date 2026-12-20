@@ -1,8 +1,12 @@
-# `just up` → Postgres 17 + API on :8080 + worker + Mailpit (SMTP :1025, UI http://localhost:8025).
-# `just demo-shop` bootstraps a shop on domain localhost.
+# `just up` → Postgres 16 + API on :8080. Same major as the shared infra image
+# (PromptExecution/infrastructure pods/postgres: PG16 + pgvecto-rs + PostGIS + SSL). To run against it:
+#   just -f <infra>/pods/postgres/justfile build   # builds local image `custom-postgres`
+#   CRK_PG_IMAGE=custom-postgres just up
+# (plain postgres:16 is the default so CI/new clones work without the infra repo; no migration needs extensions beyond citext.)
+# Also: worker + Mailpit (SMTP :1025, UI http://localhost:8025). `just demo-shop` bootstraps a shop on domain localhost.
 services:
   db:
-    image: postgres:17
+    image: ${CRK_PG_IMAGE:-postgres:16}
     environment:
       POSTGRES_PASSWORD: ${PGPASSWORD:-commercerack}
       POSTGRES_DB: commercerack
