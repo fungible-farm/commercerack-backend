@@ -77,6 +77,25 @@ Facts checked 2026-12-20:
 | NFTs | No Amazon NFT policy found (UNVERIFIED) | Default to the iOS-like rule (no NFT unlocks) until confirmed (Q22) |
 | Physical twins | Physical goods outside IAP (Stripe) | Same as Android |
 
+**Fire tablets, the owner's real Amazon target** (checked 2026-12-20):
+- **Fire OS 8** is at feature parity with **Android 11 (API 30)**. There are **no Google services** (Play Billing, FCM, Maps); use Amazon's SDKs instead ([Fire OS 8](https://developer.amazon.com/docs/fire-tablets/fire-os-8.html)).
+- **Hardware access** uses standard Android runtime permissions:
+  - Microphone, camera and location work, with one-time permissions.
+  - Foreground services that use the camera or mic must declare `camera` / `microphone` service types.
+  - Audio uses standard Android audio.
+  - Bluetooth/BLE (for the IoT toy) uses the standard `android.bluetooth.le` API. Amazon's Fire OS 8 page doesn't call it out, so **verify per model**.
+- **Our builds.** Godot 4 Android export (minSdk 24) and Capacitor (minSdk 23) both target API 30 fine. Fire builds need the Amazon IAP plugin instead of Play Billing. Sideloading the APK works on Fire OS for testing.
+- ⚠️ **Market reality.**
+  - IDC puts Amazon at **1.9% of global tablet shipments in Q2 2026** (about 640k units, down 79% year on year) ([ctol.digital, citing IDC](https://ctol.digital/news/amazon-alexa-tablets-share-idc-fire-os-android/)).
+  - Amazon's new **"Alexa Tablets"** (8/11/12 Pro, shipping from 14 Oct 2026) **run Android with full Google Play**. Amazon hasn't said whether Fire OS or its Appstore continues.
+  - **So a Google Play build reaches new Amazon tablets, and the Amazon Appstore provider (M12) only serves the legacy Fire OS installed base.** The owner's doubt is justified (Q27).
+
+**Samsung TV (Tizen) comes before Vega** (owner sequencing):
+- Tizen TV apps are **web apps**. **WebAssembly is supported from Tizen 5.5 (2020 models)** ([Samsung WebAssembly](https://developer.samsung.com/smarttv/develop/extension-libraries/webassembly/webassembly.html)), so the Vue + Rust/wasm storefront maps directly. Packaging uses Tizen Studio with the TV Extension, and publishing goes through the Samsung TV Seller Office.
+- **IAP = Samsung Checkout** (TVs from 2016 on) ([Samsung Checkout](https://developer.samsung.com/tv/develop/guides/samsung-checkout)). Its **dynamic products** let *our* catalog set the item, title and price: one representative DPI item, then `buyItem(OrderItemID, OrderTitle, OrderTotal, DynmcProductID)`, plus **our Verify URI** that checks product, price and currency. That matches §4.1 (our prices) far better than Amazon's fixed SKUs.
+- Server side: a `samsung` StoreProvider (Verify Purchase plus our Verify URI endpoint).
+- ⚠️ Revenue share and contract terms aren't on the page, and a Samsung Account is mandatory for the buyer.
+
 **Vega OS port options** (owner question, 2026-12-20). Vega is built on Linux components. App types are React Native for Vega (RN 0.72, Hermes, JSI Turbo Modules), **web apps in Vega WebView**, and **Vega Native**, a C++ lane that talks to system IDLs and is exposed to JS as a Turbo Module ([announcement](https://developer.amazon.com/apps-and-games/blogs/2025/09/announcing-vega-os.html), [Vega Native](https://developer.amazon.com/docs/vega-native/2.0/vega-overview)). Amazon IAP on Vega uses the **same RVS/RTN** backend ([Vega RVS](https://developer.amazon.com/docs/vega/2.0/vega-rvs-overview)), so the server side (`amazon` StoreProvider) needs no change.
 
 | Path | Reuse | Rust? | Effort / risk |
@@ -655,6 +674,8 @@ secret-put env name file:      # put a secret value out-of-band (never in tfstat
 | M10 | FURT loyalty ledger + redeem (§4b) | T-loyalty green |
 | M11 | `platform_policy` (§0.2), NFT mint via `ChainAnchor` (`subxt`), `TwinFabricator` (manual → jlc_custom) | T-policy green; mint on testnet (Paseo/Westend) |
 | M12 | `stores` generalization + Amazon provider (RVS/RTN), Fire OS build flavor | T-amazon (fixtures: RTN SNS envelope, RVS responses via wiremock, `betaProductTransaction` routing) green; Live App Testing purchase reaches the test store |
+| M13 | Samsung Tizen TV: wasm storefront as a Tizen web app + `samsung` StoreProvider (Checkout dynamic products, Verify URI) | Purchase on a 2020+ Samsung TV reaches the test store |
+| M14 | Vega (Fire TV Stick 4K Select): Vega CLI / Vega Studio, spike path A, then B. **After M13** (owner) | Q24 spike result |
 | M7 (opt) | Multiseat, bundles (sandbox only today), upstream `bundleItems/details` PR | Upstream PR link |
 
 The review bar for every PR is the same: draft PR, then review-council, gauntlet and mutants, then owner sign-off.
@@ -700,7 +721,14 @@ The review bar for every PR is the same: draft PR, then review-council, gauntlet
 - ~~**Q13.**~~ **Resolved:** zot, on the servers (§4a).
 - ~~**Q15.**~~ **Resolved:** SSM Parameter Store standard tier, $0 (§7a.5).
 - ~~**Q16.**~~ **Resolved:** found in `PromptExecution/infrastructure` #294/#296/#361–#364/#372 and `app4dog/workspace` #387/#388/#413; assessed in §4a.
-- **Q25.** Who mints the zot access token: the App4.Dog middleware (recommended, it owns family entitlements), or commercerack?
+- ~~**Q25.**~~ **Evaluated: Zitadel authenticates, the middleware authorizes and mints zot tokens.**
+  - Zitadel is already deployed (`PromptExecution/infrastructure/terraform/app4dog-zitadel`: Cloud Run with `min_instances` and `cpu_idle`, plus Neon with autosuspend, so standing cost is near $0).
+  - Zitadel is the right **identity** source: users and families, Apple/Microsoft IdPs, OIDC for the apps. It is the wrong **zot access-token** minter, for three reasons:
+    1. zot's `bearer.oidc` mode treats tokens as identity only and ignores the per-repo `access` claim, so per-critter grants would need static `accessControl` config.
+    2. zot's `bearer.cert` mode wants a fixed public key, while Zitadel rotates its signing keys (JWKS).
+    3. Putting entitlements into Zitadel tokens through Actions (complement token) means an HTTP call to the middleware on every token issuance, stale grants until expiry after a refund, and token bloat with large critter collections.
+  - Flow: the app logs in with Zitadel → calls the middleware's zot token realm with its Zitadel access token → the middleware checks entitlements (fed by commercerack outbox events) → mints a short-lived zot JWT with the `access` claim, signed by the middleware's own key (`bearer.cert`).
+  - commercerack stays the source of purchase truth.
 - **Q26.** SPIRE server home: vultr1 was destroyed (infra#265), and the rock-5c replacement (infra#266) was closed unmerged. Where does it run now? Lambda SVIDs, zot mTLS and DB mTLS all depend on it.
 - ~~**Q14.**~~ **Resolved:** FURT is an internal points ledger with an adapter trait. Earn and conversion rates are set per shop.
 - **Q17.** Partly resolved: critters are NFTs. Still wanted: the "app4.dog" or "crypt0" notes.
@@ -711,6 +739,7 @@ The review bar for every PR is the same: draft PR, then review-council, gauntlet
 - **Q22.** Amazon's NFT/tokenized-asset policy: confirm with Amazon before enabling NFT unlocks on Fire.
 - **Q23.** Add Google Play Billing (RTDN) as the third `StoreProvider` now, since Android critters already need it?
 - **Q24.** Vega (new Fire TV Sticks): approve a 1-day spike of path A (wasm storefront in Vega WebView + IAP bridge)? A Vega Fire TV Stick 4K Select is needed for testing.
+- **Q27.** Amazon Appstore (M12): keep it for legacy Fire OS tablets, or drop it, now that new Amazon tablets ship Google Play? I recommend deferring it until after the Google Play provider.
 
 ## Sources
 
