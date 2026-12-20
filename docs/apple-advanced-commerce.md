@@ -85,6 +85,18 @@ Facts checked 2026-12-20:
 | **B. React Native for Vega UI + Rust core** | Domain logic: Rust `staticlib` → C ABI → C++ Turbo Module via the `cxx` crate | Yes, native | Medium. Needs the Vega SDK sysroot and target triple (not published in the overview; UNVERIFIED) and a custom `rustup` target or `cargo-zigbuild`. No official Rust support |
 | **C. Godot game client** | None: Godot has no Vega port | n/a | High (port the engine). Not recommended. On Vega, ship A or B as a companion "critter viewer/shop", and keep the game on Fire tablets, Android, iOS and web |
 
+**How independent developers build for Vega** (checked 2026-12-20):
+- **Model.** It is the normal Amazon Appstore developer model: an Amazon Developer account, the Vega SDK, and publishing through the Amazon Developer Console. Amazon describes the SDK as "Open Beta"; one tutorial uses SDK 0.23.x with Vega CLI 1.3.2, while the docs tree already has 2.0. No partner gate was found. Fees: the Amazon developer account has historically been free (UNVERIFIED for Vega).
+- **Language.** **TypeScript/JavaScript with React Native for Vega**, an out-of-tree RN port (RN 0.72, Hermes). There are also **web apps in Vega WebView**. **C++** is used only for Turbo Modules or Vega Native. There's no Kotlin/Java and no Android APKs, and the docs mention no game engines (Unity, Godot, Flutter).
+- **Tooling.**
+  - Vega CLI.
+  - **Vega Studio**, a VS Code extension.
+  - **Vega Virtual Device** (emulator), or a Fire TV Stick 4K Select in developer mode.
+  - Amazon's "Devices Builder Tools" MCP server for Claude Code, Cursor and others.
+- **Host OS.** **macOS or Linux only**; Windows and WSL are not supported.
+- **Sources:** [Get started](https://developer.amazon.com/docs/vega/2.0/vega-get-started.html), [guide to building for Fire TV on Vega OS (2026-07)](https://developer.amazon.com/apps-and-games/blogs/2026/07/guide-to-building-for-fire-tv-on-vega-os).
+- **For us:** Path A (wasm in WebView) or path B (RN + Rust via a C++ Turbo Module) both fit the indie model. CI can build on the Linux runners, but signing and submission remain manual in the Developer Console (UNVERIFIED: whether a CLI submission API exists).
+
 Recommendation: **spike A** (one day: load the wasm storefront in a Vega WebView, check IAP reachability). Fall back to **B** for anything native. Q24.
 
 **Code shape: generalize, don't fork.**
