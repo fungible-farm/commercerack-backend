@@ -236,3 +236,45 @@ async fn worker_sweeps_payments(pool: PgPool) {
     );
     assert_eq!(payments_tick(&sweeper).await.expect("tick"), None);
 }
+
+/// PR 6 follow-up: expired sessions are deleted (more than one batch), live ones stay.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn expired_sessions_are_purged(pool: PgPool) {
+    let shop = new_id();
+    sqlx::query("INSERT INTO shops (id, handle, name) VALUES ($1, 'purge', 'Purge Shop')")
+        .bind(shop)
+        .execute(&pool)
+        .await
+        .expect("shop");
+    // 2500 expired (three batches) + 2 live
+    sqlx::query(
+        "INSERT INTO sessions (token_hash, shop_id, kind, subject_id, expires_at) \
+         SELECT sha256(i::text::bytea), $1, 'customer', gen_random_uuid(), \
+                CASE WHEN i <= 2500 THEN now() - interval '1 minute' ELSE now() + interval '1 hour' END \
+         FROM generate_series(1, 2502) i",
+    )
+    .bind(shop)
+    .execute(&pool)
+    .await
+    .expect("sessions");
+    let n = commercerack_jobs::purge_sessions(&pool)
+        .await
+        .expect("purge");
+    assert_eq!(n, 2500);
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions WHERE expires_at > now()")
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    let all: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions")
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    assert_eq!((left, all), (2, 2), "live sessions kept");
+    assert_eq!(
+        commercerack_jobs::purge_sessions(&pool)
+            .await
+            .expect("again"),
+        0
+    );
+}

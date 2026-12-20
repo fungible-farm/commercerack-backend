@@ -62,7 +62,7 @@ fn invalid(e: &validator::ValidationErrors) -> Error {
 /// so its guest orders are never adopted (review B1; linking needs a verified-email flow).
 pub async fn register(tx: &mut Tx, shop_id: Uuid, r: Register) -> Result<CustomerProfile, Error> {
     r.validate().map_err(|e| invalid(&e))?;
-    let hash = password::hash(&r.password)?;
+    let hash = password::hash_async(&r.password).await?;
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "INSERT INTO customers (id, shop_id, email, password_hash, first_name, last_name, accepts_marketing) \
          VALUES ($1, $2, $3, $4, $5, $6, $7) \
@@ -91,7 +91,7 @@ pub async fn authenticate(tx: &mut Tx, email: &str, pw: &str) -> Result<Option<U
             .await
             .db()?;
     let (id, hash) = row.map_or((None, None), |(id, h)| (Some(id), h));
-    Ok(if password::verify(pw, hash.as_deref()) {
+    Ok(if password::verify_async(pw, hash.as_deref()).await {
         id
     } else {
         None
