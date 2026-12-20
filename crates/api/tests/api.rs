@@ -2986,3 +2986,46 @@ async fn giveaway_toy_free_shipping_charged(pool: PgPool) {
     .expect_err("address already redeemed");
     assert!(err.to_string().contains("shipping address"), "{err}");
 }
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn fulfilled_order_cannot_be_cancelled(pool: PgPool) {
+    let t = T::new(pool).await;
+    let tok = t.admin("shop-a").await;
+    let p = t.product(&tok).await;
+    let small = p["variants"][0]["id"].as_str().expect("v").to_owned();
+    let cart = t.cart("a.test", None, &small, 1).await;
+    let (s, o) = t
+        .call(
+            "POST",
+            &format!("/storefront/api/v1/carts/{cart}/checkout"),
+            Some("a.test"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{o}");
+    let oid = o["id"].as_str().expect("id");
+    let (s, v) = t
+        .call(
+            "POST",
+            &format!("/admin/api/v1/orders/{oid}/fulfill"),
+            None,
+            Some(&tok),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = t
+        .call(
+            "POST",
+            &format!("/admin/api/v1/orders/{oid}/cancel"),
+            None,
+            Some(&tok),
+            Some(json!({"reason": "oops"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let (_, committed) = t.available(&tok, &small).await;
+    assert_eq!(committed, 0, "shipped stock not double-counted");
+}

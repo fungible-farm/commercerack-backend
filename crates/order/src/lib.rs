@@ -583,12 +583,16 @@ async fn open_qty(tx: &mut Tx, id: Uuid) -> Result<Vec<(Uuid, i32)>, Error> {
 /// by the worker's payments sweep (`commercerack_payments::sweep`): it cancels the order's open intents,
 /// and a capture that still arrives is flagged by the webhook and refunded.
 pub async fn cancel(tx: &mut Tx, shop_id: Uuid, id: Uuid, reason: &str) -> Result<Order, Error> {
-    let (status, _, fin) = lock(tx, id).await?;
+    let (status, fstatus, fin) = lock(tx, id).await?;
     if status == "cancelled" {
         return get(tx, id).await;
     }
     if status != "open" {
         return Err(Error::conflict("only open orders can be cancelled"));
+    }
+    // shipped stock can't be un-shipped by a status flip (would also skip the restock): refund/return flow instead
+    if fstatus != "unfulfilled" {
+        return Err(Error::conflict("fulfilled orders cannot be cancelled"));
     }
     let qty = open_qty(tx, id).await?;
     inventory::release(tx, shop_id, &qty, &format!("order:{id}")).await?;
