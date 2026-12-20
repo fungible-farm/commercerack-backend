@@ -501,6 +501,8 @@ Notes:
 ### 7a.2 Postgres from Lambda
 
 **Owner decision: SPIRE runs on our own servers (Q8).** That makes **option B** the fit: Postgres, PgBouncer, SPIRE and zot share those servers.
+- **Recycle, don't build (owner 2026-12-20).** The database is the existing `PromptExecution/infrastructure` `pods/postgres` container: PG16 + pgvecto-rs (`vectors`) + PostGIS (app4dog geo tables), with Apache AGE and TimescaleDB stubbed, a podman pod, `ssl.conf` with `ssl_ca_file` (point it at the SPIRE bundle, with `spiffe-helper` rotating `server.crt` and the key) and a postgres-exporter. commercerack migrations run against it, and no new database server is created.
+  - The Azure server `pe-mcp-pg` (B1ms, created 2026-03-21 for the MCP stack's pgwire sidecar) is **not** the target. Running it 24/7 conflicts with "SPIRE/DB on our servers", it depends on the Azure free tier, and it only has an empty `mcp` database.
 - Lambda runs **outside any VPC**. A NAT gateway costs about $32/month standing and each interface endpoint about $7/month per AZ, so both are avoided.
 - Lambda reaches PgBouncer over the internet using **SVID mTLS only**. Postgres listens only on localhost or the private network. PgBouncer requires a client certificate verified against the SPIRE bundle and uses no passwords.
 - 🚩 Port 6432 is internet-facing, protected only by mTLS. Lambda egress IPs aren't fixed, so there is no IP allow-list. Mitigations:
