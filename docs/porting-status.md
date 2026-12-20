@@ -8,13 +8,17 @@ Legend: ✅ done · 🔄 in progress (PR/branch) · ⏳ not started · 🗑 prop
 
 | Stream | Status | Where |
 |---|---|---|
-| MySQL → Postgres schema | 🔄 | PR #1 `feat/postgres-schema` (sqlx migrations, pgloader-generated) |
-| Perl inventory / port plan | 🔄 | separate work stream |
-| Containerization (backend + Postgres) | 🔄 | separate work stream |
-| Payments: Stripe + Google Pay + Apple Pay | 🔄 | PR #2, see [payments.md](payments.md) |
-| CI (build + tests green) | 🔄 | separate work stream; no `.github/workflows` on `master` yet |
-| Rust workspace / first crate | ⏳ | — |
-| Documentation | 🔄 | this branch |
+| Postgres schema | ✅ greenfield sqlx migrations + forced RLS | PR #6 (PRs #1/#3 pgloader approach closed) |
+| Rust core API (catalog, inventory, customers, cart, checkout, orders) | ✅ draft, reviewed | PR #6 |
+| Containerization (Dockerfile, compose, Postgres 16) | ✅ | PR #6 (PR #7 legacy-Perl containers closed as superseded) |
+| Payments: Stripe + Google Pay + Apple Pay | 🔄 reviewed, fixes in PR #8 branch | PR #5 (ancestor of #8), see [payments.md](payments.md) |
+| Zero-Perl: shipping, tax, discounts, gift cards, jobs/email, media | 🔄 ready for owner sign-off | PR #8 (stacked on #6; deletes Perl) |
+| CI (fmt, clippy, tests, mutants, e2e) | ✅ in #6/#8 | `.github/workflows/rust.yml` |
+| Apple Advanced Commerce API | ⏳ plan | PR #10 |
+| App4.Dog giveaway, deploy runbook, Godot client | 🔄 | PR #9 |
+| Documentation | 🔄 | this branch (PR #4) |
+
+Merge order: #6 → #5 → #8 (then #9/#10 as rebased).
 
 ## Subsystems (Perl LOC, `.pm`+`.pl`)
 
@@ -61,4 +65,4 @@ Committed TLS keys, cloud/gateway credentials and auth bypasses exist in the tre
 
 ## Database query porting
 
-Perl SQL is **not** converted. MySQL-isms inventory lives in `docs/postgres-migration.md` (PR #1). Queries MUST be rewritten as `sqlx` queries in the owning Rust crate, not patched in Perl.
+Perl SQL is **not** converted (the Perl tree is deleted in PR #8). Queries MUST be rewritten as `sqlx` queries in the owning Rust crate, not patched in Perl.
