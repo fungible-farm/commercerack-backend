@@ -846,6 +846,7 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "wiremock",
 ]
 
 [[package]]
@@ -923,6 +924,7 @@ dependencies = [
  "figment",
  "form_urlencoded",
  "http-body-util",
+ "proptest",
  "serde",
  "serde_json",
  "sqlx",

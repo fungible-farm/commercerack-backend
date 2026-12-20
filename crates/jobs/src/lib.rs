@@ -22,6 +22,7 @@ use apalis::prelude::{BoxDynError, Data, TaskBuilder, WorkerBuilder};
 use apalis_postgres::{PgTask, PostgresStorage};
 use commercerack_events::{self as events, OutboxEvent, Topic};
 use commercerack_notify::{Mailer, render};
+use commercerack_payments::sweep::{SweepReport, Sweeper};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -164,7 +165,7 @@ pub async fn run(
         .map(|ttl| tokio::spawn(expire_loop(pool.clone(), ttl, sweep_every(ttl))));
     let payments = match &sweeps.stripe {
         Some(cfg) => {
-            let s = commercerack_payments::sweep::Sweeper::new(pool.clone(), cfg)
+            let s = Sweeper::new(pool.clone(), cfg)
                 .map_err(|e| JobsError::Worker(format!("stripe client: {e}")))?;
             Some(tokio::spawn(payments_loop(s, idle.max(PAYMENTS_SWEEP_MIN))))
         }
@@ -201,21 +202,29 @@ pub async fn run(
 const PAYMENTS_SWEEP_MIN: Duration = Duration::from_secs(5);
 
 /// Cancel Stripe intents of cancelled orders and refund captures the order did not take, forever.
-async fn payments_loop(s: commercerack_payments::sweep::Sweeper, every: Duration) {
+async fn payments_loop(s: Sweeper, every: Duration) {
     loop {
-        match s.run_once().await {
-            Ok(r) if r != commercerack_payments::sweep::SweepReport::default() => {
-                tracing::info!(
-                    cancelled = r.cancelled,
-                    refunded = r.refunded,
-                    "payments sweep"
-                );
-            }
-            Ok(_) => {}
+        match payments_tick(&s).await {
+            Ok(Some(r)) => tracing::info!(
+                cancelled = r.cancelled,
+                refunded = r.refunded,
+                "payments sweep"
+            ),
+            Ok(None) => {}
             Err(e) => tracing::error!(error = %e, "payments sweep"),
         }
         tokio::time::sleep(every).await;
     }
+}
+
+/// One payments sweep (`Sweeper::run_once`). `Some` only when it cancelled or refunded something,
+/// which is what `payments_loop` logs; an idle sweep is `None` and stays quiet.
+///
+/// # Errors
+/// Database failure (Stripe failures are logged by the sweeper and retried next sweep).
+pub async fn payments_tick(s: &Sweeper) -> Result<Option<SweepReport>, commercerack_core::Error> {
+    let r = s.run_once().await?;
+    Ok((r != SweepReport::default()).then_some(r))
 }
 
 /// Periodic sweeps `run` starts besides the mail worker.
