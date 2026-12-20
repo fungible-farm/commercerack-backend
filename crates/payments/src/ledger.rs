@@ -178,6 +178,14 @@ pub async fn apply_event(
     Ok(res)
 }
 
+/// Splits `amount_minor` at `cap`: `(head, tail)` with `head = min(amount, cap)` and
+/// `tail = amount - head`, each `None` unless positive (so a zero part triggers no write).
+fn split_at_cap(amount_minor: i64, cap: i64) -> (Option<i64>, Option<i64>) {
+    let head = amount_minor.min(cap);
+    let tail = amount_minor - head;
+    ((head > 0).then_some(head), (tail > 0).then_some(tail))
+}
+
 /// A refund of `amount_minor` (increment) reported for an intent: the part still covered by the
 /// intent's `refund_due_minor` is our own auto-refund of money the order never took (review round 2
 /// F1). It is counted in `auto_refunded_minor` and noted on the timeline; only the rest (if any) is the
@@ -198,8 +206,8 @@ async fn settle_auto_refund(
     .fetch_one(&mut **tx)
     .await
     .db()?;
-    let ours = amount_minor.min(open);
-    if ours > 0 {
+    let (ours, rest) = split_at_cap(amount_minor, open);
+    if let Some(ours) = ours {
         sqlx::query(
             "UPDATE payment_intents SET auto_refunded_minor = auto_refunded_minor + $2 WHERE id = $1",
         )
@@ -217,8 +225,7 @@ async fn settle_auto_refund(
         )
         .await?;
     }
-    let rest = amount_minor - ours;
-    Ok((rest > 0).then_some(rest))
+    Ok(rest)
 }
 
 /// A lost dispute of `amount_minor` (increment) on an intent (review round 3 R3-1). The order loses at
@@ -245,9 +252,8 @@ async fn settle_dispute(
     .fetch_one(&mut **tx)
     .await
     .db()?;
-    let to_order = amount_minor.min(room);
-    let excess = amount_minor - to_order;
-    if excess > 0 {
+    let (to_order, excess) = split_at_cap(amount_minor, room);
+    if let Some(excess) = excess {
         sqlx::query(
             "UPDATE payment_intents SET dispute_unapplied_minor = dispute_unapplied_minor + $2 WHERE id = $1",
         )
@@ -271,7 +277,7 @@ async fn settle_dispute(
             "lost dispute exceeds what the order took: ledger anomaly"
         );
     }
-    Ok((to_order > 0).then_some(to_order))
+    Ok(to_order)
 }
 
 /// Refunds and lost disputes of this intent passed on to the order.
@@ -354,4 +360,34 @@ async fn flag_refund(
         "capture not taken by order: refund queued"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_at_cap;
+    use proptest::prelude::*;
+
+    #[test]
+    fn split_at_cap_boundaries() {
+        assert_eq!(split_at_cap(500, 0), (None, Some(500)));
+        assert_eq!(split_at_cap(500, 200), (Some(200), Some(300)));
+        assert_eq!(split_at_cap(500, 500), (Some(500), None));
+        assert_eq!(split_at_cap(500, 900), (Some(500), None));
+        assert_eq!(split_at_cap(0, 0), (None, None));
+        assert_eq!(split_at_cap(1, 1), (Some(1), None));
+        assert_eq!(split_at_cap(1, 0), (None, Some(1)));
+    }
+
+    proptest! {
+        #[test]
+        fn split_at_cap_partitions(amount in 0i64..1_000_000_000, cap in 0i64..1_000_000_000) {
+            let (head, tail) = split_at_cap(amount, cap);
+            let (h, t) = (head.unwrap_or(0), tail.unwrap_or(0));
+            prop_assert_eq!(h + t, amount);
+            prop_assert!(h <= cap);
+            prop_assert!(head.is_none_or(|x| x > 0));
+            prop_assert!(tail.is_none_or(|x| x > 0));
+            prop_assert_eq!(tail.is_some(), amount > cap);
+        }
+    }
 }
