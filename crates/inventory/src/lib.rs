@@ -391,8 +391,8 @@ async fn allocation(tx: &mut Tx, item: Uuid, qty: i32) -> Result<Option<Vec<(Uui
 }
 
 /// Move what `reference` still holds committed back: `a` = +1 to available (cancel) or 0 (shipped).
-/// Pre-multi-location orders hold nothing in per-location terms beyond the default: the remainder
-/// goes to the default location as before.
+/// Orders placed before this change have their ledger rows at the default location, so they are
+/// covered the same way.
 async fn give_back(
     tx: &mut Tx,
     shop_id: Uuid,
@@ -414,10 +414,10 @@ async fn give_back(
         .fetch_all(&mut **tx)
         .await
         .db()?;
-        let (mut parts, rest) = alloc::take_back(&held, qty);
-        if rest > 0 {
-            parts.push((default_location(tx).await?, rest));
-        }
+        // Only what this reference committed comes back: every checkout writes per-location ledger
+        // rows, so a remainder means the stock was never committed here (e.g. the item was created
+        // after the order) and must not touch other orders' committed counts.
+        let (parts, _never_committed) = alloc::take_back(&held, qty);
         for (loc, n) in parts {
             adjust(tx, shop_id, item, loc, a * n, -n, reason, Some(reference))
                 .await

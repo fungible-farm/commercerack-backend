@@ -35,8 +35,8 @@ pub fn allocate(levels: &[(Uuid, i32)], qty: i32, oversell: bool) -> Option<Vec<
 }
 
 /// Give back up to `qty` from what a reference still holds per location (`(location, held)`), in
-/// order. Returns the parts and the remainder no location holds (orders placed before multi-location
-/// allocation was recorded: the caller puts it on the default location).
+/// order. Returns the parts and the remainder no location holds (never committed under this
+/// reference: the caller gives nothing back for it).
 #[must_use]
 pub fn take_back(held: &[(Uuid, i32)], qty: i32) -> (Vec<(Uuid, i32)>, i32) {
     let mut out = Vec::new();
