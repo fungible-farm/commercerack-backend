@@ -458,7 +458,7 @@ async fn shipping_rates(
 }
 
 /// Place the order. Idempotent: repeating it for the same cart returns the same order.
-/// Next step: `POST /storefront/api/v1/payments/intents` with the order id.
+/// Next step: `POST /storefront/api/v1/payments/intents` with the order id (+ `cart_id` for guests).
 #[utoipa::path(post, path = "/carts/{id}/checkout", tag = "storefront",
     responses((status = 201, body = order::Order), (status = 409, description = "insufficient inventory"), (status = 422)))]
 async fn checkout(

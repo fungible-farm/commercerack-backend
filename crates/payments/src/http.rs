@@ -2,7 +2,6 @@
 //! registered with Stripe (`just payments-register-domain <domain>`).
 
 use std::collections::HashMap;
-use std::str::FromStr;
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -10,7 +9,7 @@ use axum::extract::{FromRef, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use commercerack_auth::Shop;
+use commercerack_auth::MaybeCustomer;
 use commercerack_core::{Error, new_id};
 use commercerack_db::{DbResultExt, tenant_tx};
 use serde::{Deserialize, Serialize};
@@ -26,6 +25,7 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 use uuid::Uuid; // concrete type: utoipa derives see through `Uuid`, not the `Id` alias
 
+use crate::amount;
 use crate::config::Config;
 use crate::ledger::{self, NewIntent};
 use crate::status::{self, IntentStatus};
@@ -49,7 +49,7 @@ impl PaymentsState {
     }
 }
 
-// `Shop` extractor needs the pool.
+// `MaybeCustomer` (shop + session) extractor needs the pool.
 impl FromRef<PaymentsState> for PgPool {
     fn from_ref(s: &PaymentsState) -> PgPool {
         s.0.pool.clone()
@@ -102,6 +102,10 @@ async fn get_config(State(st): St) -> Json<ConfigBody> {
 #[derive(Deserialize, Serialize, ToSchema)]
 pub struct CreateIntentReq {
     pub order_id: Uuid,
+    /// Guests: the cart the order was placed from (the cart id is the guest's capability).
+    /// Signed-in customers may omit it and authenticate with `Authorization: Bearer`.
+    #[serde(default)]
+    pub cart_id: Option<Uuid>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -114,20 +118,26 @@ pub struct CreateIntentRes {
 }
 
 /// Create (or replay) the PaymentIntent for an order. Amount comes from the order, never the client.
+/// Caller: the order's signed-in customer (`Authorization: Bearer`), or a guest presenting `cart_id`.
 #[utoipa::path(post, path = "/intents", tag = "payments", request_body = CreateIntentReq,
     params(("X-Shop-Domain" = Option<String>, Header, description = "shop domain; defaults to Host")),
     responses(
         (status = 200, body = CreateIntentRes),
-        (status = 404, description = "order not found"),
+        (status = 401, description = "invalid customer session"),
+        (status = 404, description = "order not found, or caller is neither its signed-in owner nor holds its cart id"),
         (status = 409, description = "order not payable (paid, authorized, cancelled)"),
+        (status = 422, description = "currency unsupported by Stripe, or amount not chargeable exactly (3-decimal currencies: multiples of 10)"),
     ))]
 async fn create_intent(
     State(st): St,
-    shop: Shop,
+    m: MaybeCustomer,
     Json(req): Json<CreateIntentReq>,
 ) -> Result<Json<CreateIntentRes>, Error> {
     let s = &st.0;
+    let shop = m.shop;
     let mut tx = tenant_tx(&s.pool, shop.id).await.db()?;
+    // payments gap 3: only the order's owner (session) or the guest holding its cart id may pay it
+    commercerack_order::authorize_payer(&mut tx, req.order_id, m.customer_id, req.cart_id).await?;
     let due = commercerack_order::amount_due(&mut tx, req.order_id)
         .await?
         .ok_or_else(|| Error::conflict("order not payable"))?;
@@ -140,12 +150,8 @@ async fn create_intent(
         return Err(Error::conflict("order already paid or authorized"));
     }
     let code = due.currency.code().to_owned(); // "USD"
-    let Ok(currency) = stripe_types::Currency::from_str(&code.to_ascii_lowercase());
-    if matches!(currency, stripe_types::Currency::Unknown(_)) {
-        return Err(Error::invalid(format!(
-            "currency {code} not supported by Stripe"
-        )));
-    }
+    let currency = amount::stripe_currency(&code)?;
+    let stripe_amount = amount::to_stripe(&code, due.amount_minor)?; // ISK/UGX ×100, KWD… steps of 10
     let capture = if s.cfg.manual_capture() {
         PaymentIntentCaptureMethod::Manual
     } else {
@@ -156,7 +162,7 @@ async fn create_intent(
         ("order_id".to_owned(), req.order_id.to_string()),
     ]);
     // automatic_payment_methods: Dashboard-enabled methods → card + Apple Pay + Google Pay wallets.
-    let create = CreatePaymentIntent::new(due.amount_minor, currency)
+    let create = CreatePaymentIntent::new(stripe_amount, currency)
         .automatic_payment_methods(CreatePaymentIntentAutomaticPaymentMethods::new(true))
         .capture_method(capture)
         .metadata(meta);
