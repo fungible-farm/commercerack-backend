@@ -992,7 +992,9 @@ async fn shipping_and_tax_flow_into_checkout(pool: PgPool) {
     let req = Request::post("/storefront/api/v1/payments/intents")
         .header("x-shop-domain", "a.test")
         .header("content-type", "application/json")
-        .body(Body::from(json!({ "order_id": order_id }).to_string()))
+        .body(Body::from(
+            json!({ "order_id": order_id, "cart_id": cart }).to_string(), // guest: cart id is the capability
+        ))
         .expect("req");
     let res = app.oneshot(req).await.expect("resp");
     let st = res.status();

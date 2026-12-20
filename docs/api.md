@@ -88,7 +88,7 @@ sequenceDiagram
   SF->>API: POST /carts/{id}/checkout
   API->>DB: lock cart, reprice, inventory available→committed, insert order, take order number last (one tx)
   API-->>SF: 201 Order (financial_status=pending, or paid when the total is 0)
-  SF->>API: POST /payments/intents {order_id}  (amount = order total − paid)
+  SF->>API: POST /payments/intents {order_id, cart_id}  (amount = order total − paid; owner or cart holder only)
   Note over API: Stripe webhook → order::record_payment → paid
 ```
 
