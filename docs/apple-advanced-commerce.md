@@ -296,7 +296,16 @@ The `appstore_prices` table is removed. T-price tests the layer: FX × rounding 
 - **Ownership.** On a successful charge (`ONE_TIME_CHARGE`, a Stripe `payment_intent.succeeded`, or a claim-code redemption), `entitlements` gets a row with `source` = app_store | stripe | phygital_claim | grant. Ownership is an **ownership attestation** (in-toto statement: subject = artifact digest; predicate = {shop_id, customer_id (uuid), source, transaction ref, issued_at}). The backend signs it and pushes it as a referrer of the critter (see below).
   - 🚩 No PII in the attestation.
   - Revoke or refund marks the entitlement and pushes a revocation attestation. Clients check the latest one.
-- **Registry = zot (Q13 resolved).** zot already provides most of the critter platform, so the backend only mints tokens. Features are per the zot v2.1.24 docs ([authn/authz](https://zotregistry.dev/v2.1.24/articles/authn-authz/)):
+- **Registry decision (owner 2026-12-20, [app4dog/workspace#462](https://github.com/app4dog/workspace/pull/462), `docs/architecture/critter-r2-backup.md` ACCEPTED). This supersedes the zot recommendation below for now:**
+  - **GAR is the source of truth** (#413 staging/backup/release) while the registry stabilises. **R2 is the durable backup** at the lowest storage cost: blobs in Infrequent Access, bucket lock on `critter-package/`. Making R2 the primary is not a priority.
+  - #462 adds `tools/critter-oci/mirror.py` + `just critter-mirror SRC@sha256 R2`: copies by digest only (`oras cp -r` → `rclone --immutable`), add-only and idempotent, and backs up every referrer (signatures, in-toto/SLSA provenance, approvals). Releases are treated like commits; model and pipeline attribution is stored with every asset.
+  - It keeps the OCI standard with our own logic (`worker.mjs`, `project.py`), not `cloudflare/serverless-registry`. zot is used only as a GAR stand-in in tests.
+  - **What changes in this plan:**
+    1. Paid access is enforced at the **read edge**, not in a registry. `worker.mjs` (GET/HEAD only, served from R2) checks a short-lived JWT minted by the middleware: `sub` = customer or family, `access` = critter repo + digest. The middleware decides from commercerack `entitlement.granted/revoked` outbox events. That is about 30 lines in the Worker, zero servers and $0 standing.
+    2. Entitlements and NFT metadata reference the **manifest digest** (`@sha256`), never a tag. #462 guarantees a digest is never rewritten or dropped.
+    3. Publishing (`critter-registry.sh promote` → mirror) stays in the app4dog pipeline. commercerack only reads the catalog and digests to list sellable critters (`products.critter_digest`).
+    4. zot on the servers is **deferred**. Re-evaluate if GAR is retired or per-tenant registries are needed. The table below is kept as that option.
+- *(Deferred option)* **Registry = zot.** zot already provides most of the critter platform, so the backend only mints tokens. Features are per the zot v2.1.24 docs ([authn/authz](https://zotregistry.dev/v2.1.24/articles/authn-authz/)):
 
 | Need | zot provides (config, no code) | Our code |
 |---|---|---|
@@ -773,9 +782,9 @@ The review bar for every PR is the same: draft PR, then review-council, gauntlet
 - ~~**Q8.**~~ **Resolved:** SPIRE runs on our servers (§7a.3 plugin table). ~~**Q6.**~~ follows from that: option B.
 - ~~**Q11.**~~ **Resolved:** creator-designed critters, on Android and web only. Creator payouts will need Stripe Connect (KYC/tax) when monetized; YAGNI until then.
 - ~~**Q12.**~~ **Resolved:** ECB daily reference rates. The default rounding policy per shop is still open (recommend `nearest`).
-- ~~**Q13.**~~ **Resolved:** zot, on the servers (§4a).
+- ~~**Q13.**~~ **Revised (owner 2026-12-20, workspace#462):** GAR stays the source of truth, R2 is the add-only backup, and the Worker enforces paid access with middleware-minted JWTs. zot is deferred (§4a).
 - ~~**Q15.**~~ **Resolved:** SSM Parameter Store standard tier, $0 (§7a.5).
-- ~~**Q16.**~~ **Resolved:** found in `PromptExecution/infrastructure` #294/#296/#361–#364/#372 and `app4dog/workspace` #387/#388/#413; assessed in §4a.
+- ~~**Q16.**~~ **Resolved:** found in `PromptExecution/infrastructure` #294/#296/#361–#364/#372 and `app4dog/workspace` #387/#388/#413/**#462** (GAR → R2 mirror, the Cloudflare/R2 work); assessed in §4a.
 - ~~**Q25.**~~ **Evaluated: Zitadel authenticates, the middleware authorizes and mints zot tokens.**
   - Zitadel is already deployed (`PromptExecution/infrastructure/terraform/app4dog-zitadel`: Cloud Run with `min_instances` and `cpu_idle`, plus Neon with autosuspend, so standing cost is near $0).
   - Zitadel is the right **identity** source: users and families, Apple/Microsoft IdPs, OIDC for the apps. It is the wrong **zot access-token** minter, for three reasons:
