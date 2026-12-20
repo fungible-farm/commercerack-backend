@@ -299,7 +299,8 @@ pub async fn expire_loop(pool: PgPool, ttl: Duration, every: Duration) {
     }
 }
 
-/// Expired sessions deleted per statement (short row locks; the loop repeats until one is not full).
+/// Expired sessions deleted per statement (short row locks; the loop repeats while a batch is full).
+/// 🤓 `!=` not `<`: a flipped comparison then ends the loop instead of spinning (mutants timeout).
 const PURGE_BATCH: i64 = 1000;
 /// How often the worker purges expired sessions.
 pub const PURGE_SESSIONS_EVERY: Duration = Duration::from_mins(15);
@@ -322,7 +323,7 @@ pub async fn purge_sessions(pool: &PgPool) -> Result<u64, JobsError> {
         .await?
         .rows_affected();
         n += k;
-        if k < u64::try_from(PURGE_BATCH).unwrap_or(u64::MAX) {
+        if k != u64::try_from(PURGE_BATCH).unwrap_or(u64::MAX) {
             return Ok(n);
         }
     }

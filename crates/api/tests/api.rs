@@ -2878,6 +2878,33 @@ async fn sellable_stock_spans_active_locations(pool: PgPool) {
         (3, 0),
         "back where it came from"
     );
+    let (_, inv) = t
+        .call(
+            "GET",
+            &format!("/admin/api/v1/variants/{medium}/inventory"),
+            None,
+            Some(&tok),
+            None,
+        )
+        .await;
+    let back: Vec<(String, i64)> = inv["history"]
+        .as_array()
+        .expect("history")
+        .iter()
+        .filter(|a| a["reason"] == "order_cancelled")
+        .map(|a| {
+            (
+                a["location_id"].as_str().expect("loc").to_owned(),
+                a["committed_delta"].as_i64().expect("c"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        back.len(),
+        2,
+        "one ledger row per drawn location, no empty rows: {back:?}"
+    );
+    assert!(back.contains(&(home.clone(), -1)) && back.contains(&(wh.clone(), -3)));
 
     // fulfillment ships from the locations the order drew from
     let cart = t.cart("a.test", None, &medium, 3).await;
