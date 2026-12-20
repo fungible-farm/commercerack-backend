@@ -19,6 +19,7 @@ api-test:
 # same tests as a NON-superuser login role (RLS/SET ROLE/grant paths a superuser would mask). needs createrole+createdb
 api-test-nonsuper:
     psql "${ADMIN_DATABASE_URL:-$DATABASE_URL}" -v ON_ERROR_STOP=1 -c "DO \$\$ BEGIN CREATE ROLE crk_login LOGIN CREATEDB CREATEROLE; EXCEPTION WHEN duplicate_object THEN NULL; END \$\$"
+    psql "${ADMIN_DATABASE_URL:-$DATABASE_URL}" -v ON_ERROR_STOP=1 -c "GRANT CONNECT, CREATE ON DATABASE postgres TO crk_login"
     DATABASE_URL="$(echo "$DATABASE_URL" | sed -E 's#//[^@]*@#//crk_login@#')" cargo test --workspace -- --ignored
 
 # throwaway Postgres for api-test on :55432 (docker), prints DATABASE_URL to export
