@@ -19,5 +19,5 @@ ZONE=$(post /shipping_zones '{"name":"US","countries":["US"]}' | jq -r .id)
 post /shipping_rates "$(jq -n --arg z "$ZONE" --argjson p "$SH_MINOR" '{zone_id:$z, name:"Shipping & handling", kind:"flat", price_minor:$p}')" >/dev/null
 
 post /discount_codes "$(jq -n --arg c "$CODE" --arg t "$TOY" --argjson v "$TOY_PRICE_MINOR" --argjson l "$LIMIT" \
-  '{code:$c, kind:"fixed", value:$v, product_ids:[$t], once_per_customer:true, usage_limit:$l}')" | jq -c '{code, kind, value, product_ids, usage_limit}'
+  '{code:$c, kind:"fixed", value:$v, product_ids:[$t], once_per_customer:true, once_per_address:true, usage_limit:$l}')" | jq -c '{code, kind, value, product_ids, once_per_customer, once_per_address, usage_limit}'
 echo "toy product $TOY"

@@ -116,6 +116,10 @@ fn messages_and_codes() {
             Ineligible::AlreadyUsed,
             "discount code already used by this customer",
         ),
+        (
+            Ineligible::AddressAlreadyUsed,
+            "discount code already used for this shipping address",
+        ),
     ] {
         assert_eq!(i.to_string(), m);
     }
@@ -149,5 +153,29 @@ proptest! {
         r.usage_limit = Some(limit);
         r.usage_count = used;
         prop_assert_eq!(amount(&r, 1000, now()).is_ok(), used < limit);
+    }
+}
+
+/// Once-per-customer / once-per-address keys: aliases of one inbox or one street address collide.
+#[test]
+fn once_keys() {
+    let f: Value = serde_json::from_str(include_str!("fixtures/once_keys.json")).expect("fixture");
+    for c in f["emails"].as_array().expect("emails") {
+        assert_eq!(
+            commercerack_discount::email_key(c["in"].as_str().expect("in")),
+            c["want"].as_str().expect("want"),
+            "{}",
+            c["why"]
+        );
+    }
+    for c in f["addresses"].as_array().expect("addresses") {
+        let a: commercerack_core::Address =
+            serde_json::from_value(c["in"].clone()).expect("address");
+        assert_eq!(
+            commercerack_discount::address_key(&a),
+            c["want"].as_str().expect("want"),
+            "{}",
+            c["why"]
+        );
     }
 }

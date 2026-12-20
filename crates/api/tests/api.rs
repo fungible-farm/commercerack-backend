@@ -2831,7 +2831,7 @@ async fn giveaway_toy_free_shipping_charged(pool: PgPool) {
 
     // other product only: code refused
     let tee_cart = t.cart("a.test", None, &tee_v, 1).await;
-    let (s, v) = apply(tee_cart).await;
+    let (s, v) = apply(tee_cart.clone()).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
     assert!(
         v["error"]["message"]
@@ -2878,4 +2878,111 @@ async fn giveaway_toy_free_shipping_charged(pool: PgPool) {
     let again = t.cart("a.test", None, &toy_v, 1).await;
     let (s, v) = apply(again).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+
+    // re-address a fresh toy cart: (email, shipping_address) patch → apply code status
+    let attempt = |email: Value, addr: Option<Value>| {
+        let t = &t;
+        let toy_v = toy_v.clone();
+        let apply = &apply;
+        async move {
+            let cart = t.cart("a.test", None, &toy_v, 1).await;
+            let mut patch = json!({"email": email});
+            if let Some(a) = addr {
+                patch["shipping_address"] = a;
+            }
+            let (s, v) = t
+                .call(
+                    "PATCH",
+                    &format!("/storefront/api/v1/carts/{cart}"),
+                    Some("a.test"),
+                    None,
+                    Some(patch),
+                )
+                .await;
+            assert_eq!(s, StatusCode::OK, "{v}");
+            let (s, v) = apply(cart.clone()).await;
+            (s, v, cart)
+        }
+    };
+    // aliases of the same inbox (+tag, case, spaces) are the same customer
+    for e in f["alias_emails"].as_array().expect("aliases") {
+        let (s, v, _) = attempt(e.clone(), None).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{e}: {v}");
+        assert!(v.to_string().contains("already used"), "{v}");
+    }
+    // a new email at the same shipping address: once per address
+    let (s, v, _) = attempt(f["same_address_other_email"].clone(), None).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert!(v.to_string().contains("shipping address"), "{v}");
+    // a genuinely new household gets its toy
+    let h = &f["second_household"];
+    let (s, c, cart) = attempt(h["email"].clone(), Some(h["shipping_address"].clone())).await;
+    assert_eq!(s, StatusCode::OK, "{c}");
+    assert_eq!(totals4(&c), want4(&f["toy_only"]), "{c}");
+    let (s, o) = t
+        .call(
+            "POST",
+            &format!("/storefront/api/v1/carts/{cart}/checkout"),
+            Some("a.test"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{o}");
+
+    // race: two emails, one address, concurrent checkouts both pass preflight → the address unique
+    // index lets one order through; the other is 409 "… for this shipping address"
+    let r = &f["race_household"];
+    let mut carts = vec![];
+    for e in r["emails"].as_array().expect("emails") {
+        let (s, c, cart) = attempt(e.clone(), Some(r["shipping_address"].clone())).await;
+        assert_eq!(s, StatusCode::OK, "{c}");
+        carts.push(cart);
+    }
+    let (u0, u1) = (
+        format!("/storefront/api/v1/carts/{}/checkout", carts[0]),
+        format!("/storefront/api/v1/carts/{}/checkout", carts[1]),
+    );
+    let (a, b) = tokio::join!(
+        t.call("POST", &u0, Some("a.test"), None, None),
+        t.call("POST", &u1, Some("a.test"), None, None)
+    );
+    let mut got = [(a.0, a.1.to_string()), (b.0, b.1.to_string())];
+    got.sort_by_key(|g| g.0.as_u16()); // 201 before 409
+    assert_eq!(got[0].0, StatusCode::CREATED, "{}", got[0].1);
+    assert_eq!(got[1].0, StatusCode::CONFLICT, "{}", got[1].1);
+    assert!(got[1].1.contains("shipping address"), "{}", got[1].1);
+
+    // the unique index itself (what a checkout racing past preflight hits): redeeming for another order
+    // at a used address → 409 naming the address, not the email
+    let (s, tee_order) = t
+        .call(
+            "POST",
+            &format!("/storefront/api/v1/carts/{tee_cart}/checkout"),
+            Some("a.test"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{tee_order}");
+    let shop: uuid::Uuid = sqlx::query_scalar("SELECT id FROM shops WHERE handle = 'shop-a'")
+        .fetch_one(&t.pool)
+        .await
+        .expect("shop");
+    let id = |v: &Value| v.as_str().expect("id").parse::<uuid::Uuid>().expect("uuid");
+    let addr: commercerack_core::Address =
+        serde_json::from_value(r["shipping_address"].clone()).expect("addr");
+    let mut tx = commercerack_db::tenant_tx(&t.pool, shop).await.expect("tx");
+    let err = commercerack_discount::repo::redeem(
+        &mut tx,
+        shop,
+        id(&d["id"]),
+        id(&tee_order["id"]),
+        "zed@q.test",
+        &addr,
+        0,
+    )
+    .await
+    .expect_err("address already redeemed");
+    assert!(err.to_string().contains("shipping address"), "{err}");
 }

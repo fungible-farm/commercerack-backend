@@ -126,7 +126,8 @@ shops with no rates ship free. Cart JSON adds `weight_g`, `shipping_rate`, `tax_
   `gift_cards: [{id, last4, balance, amount, message}]`, `totals.gift_cards`, `totals.due` (= total − gift cards).
 - Checkout (one tx): a code that no longer applies → 409; `UPDATE … usage_count + 1 WHERE usage_count < usage_limit`
   row-locks the code so concurrent checkouts never exceed the limit (loser 409); once-per-customer = unique
-  `(discount_id, customer email)`. Gift cards are debited under row lock (a card spent concurrently covers less;
+  `(discount_id, email_key(email))` (canonical: case, `+tag`, Gmail dots); `once_per_address` = unique
+  `(discount_id, address_key(shipping address))`. Gift cards are debited under row lock (a card spent concurrently covers less;
   never overspent) and recorded as one `captured` payment (`gift_card:<last4>`), so Stripe `amount_due` is the rest.
   Cancelling (or expiring) an order credits gift card debits back (ledger `refund`) and records the refund, and
   gives the discount use back (redemption deleted, `usage_count − 1`, once-per-customer slot freed).

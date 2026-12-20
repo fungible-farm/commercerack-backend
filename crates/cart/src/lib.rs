@@ -252,10 +252,17 @@ async fn build(tx: &mut Tx, r: CartRow) -> Result<Cart, Error> {
         )
         .collect::<Result<Vec<_>, Error>>()?;
     let subtotal = subtotal(currency, &lines)?;
-    let (discount_codes, discount) =
-        applied_discount(tx, r.discount_code_id, &lines, subtotal, r.email.as_deref()).await?;
-    let base = discounted(subtotal, discount)?;
     let address = r.shipping_address.map(|j| j.0);
+    let (discount_codes, discount) = applied_discount(
+        tx,
+        r.discount_code_id,
+        &lines,
+        subtotal,
+        r.email.as_deref(),
+        address.as_ref(),
+    )
+    .await?;
+    let base = discounted(subtotal, discount)?;
     let (shipping_rate, tax) =
         ship_and_tax(tx, address.as_ref(), r.shipping_rate_id, base, weight_g).await?;
     let ship = shipping_rate
@@ -325,6 +332,7 @@ async fn applied_discount(
     lines: &[CartLine],
     subtotal: Money,
     email: Option<&str>,
+    address: Option<&Address>,
 ) -> Result<(Vec<AppliedDiscount>, Money), Error> {
     let zero = Money::zero(subtotal.currency);
     let Some(id) = id else {
@@ -348,6 +356,13 @@ async fn applied_discount(
         && discount::repo::used_by(tx, d.id, e).await?
     {
         res = Err(discount::Ineligible::AlreadyUsed);
+    }
+    if res.is_ok()
+        && d.once_per_address
+        && let Some(a) = address
+        && discount::repo::used_at(tx, d.id, a).await?
+    {
+        res = Err(discount::Ineligible::AddressAlreadyUsed);
     }
     let amount = Money::new(*res.as_ref().unwrap_or(&0), subtotal.currency);
     Ok((
