@@ -22,6 +22,8 @@ pub struct DiscountCode {
     pub usage_limit: Option<i32>,
     pub usage_count: i32,
     pub once_per_customer: bool,
+    /// One redemption per shipping address (`address_key`): giveaways.
+    pub once_per_address: bool,
     pub starts_at: Option<DateTime<Utc>>,
     pub ends_at: Option<DateTime<Utc>>,
     pub active: bool,
@@ -64,6 +66,9 @@ pub struct DiscountInput {
     pub usage_limit: Option<i32>,
     #[serde(default)]
     pub once_per_customer: bool,
+    /// One redemption per shipping address (country + postcode + street line), any email.
+    #[serde(default)]
+    pub once_per_address: bool,
     pub starts_at: Option<DateTime<Utc>>,
     pub ends_at: Option<DateTime<Utc>>,
     #[serde(default = "yes")]
@@ -88,6 +93,7 @@ struct Row {
     usage_limit: Option<i32>,
     usage_count: i32,
     once_per_customer: bool,
+    once_per_address: bool,
     starts_at: Option<DateTime<Utc>>,
     ends_at: Option<DateTime<Utc>>,
     active: bool,
@@ -107,6 +113,7 @@ impl From<Row> for DiscountCode {
             usage_limit: r.usage_limit,
             usage_count: r.usage_count,
             once_per_customer: r.once_per_customer,
+            once_per_address: r.once_per_address,
             starts_at: r.starts_at,
             ends_at: r.ends_at,
             active: r.active,
@@ -118,7 +125,7 @@ impl From<Row> for DiscountCode {
 }
 
 const COLS: &str = "id, code::text AS code, kind, value, min_subtotal_minor, usage_limit, usage_count, \
-    once_per_customer, starts_at, ends_at, active, product_ids, created_at, updated_at";
+    once_per_customer, once_per_address, starts_at, ends_at, active, product_ids, created_at, updated_at";
 
 fn check(d: &DiscountInput) -> Result<(), Error> {
     d.validate()
@@ -179,6 +186,7 @@ async fn check_products(tx: &mut Tx, d: &mut DiscountInput) -> Result<(), Error>
     }
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM products WHERE id = ANY($1)")
         .bind(&d.product_ids)
+        .bind(d.once_per_address)
         .fetch_one(&mut **tx)
         .await
         .db()?;
@@ -196,8 +204,8 @@ pub async fn create(
     check(&d)?;
     check_products(tx, &mut d).await?;
     let r: Row = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO discount_codes (id, shop_id, code, kind, value, min_subtotal_minor, usage_limit, once_per_customer, starts_at, ends_at, active, product_ids) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING {COLS}"
+        "INSERT INTO discount_codes (id, shop_id, code, kind, value, min_subtotal_minor, usage_limit, once_per_customer, starts_at, ends_at, active, product_ids, once_per_address) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING {COLS}"
     )))
     .bind(new_id())
     .bind(shop_id)
@@ -211,6 +219,7 @@ pub async fn create(
     .bind(d.ends_at)
     .bind(d.active)
     .bind(&d.product_ids)
+    .bind(d.once_per_address)
     .fetch_one(&mut **tx)
     .await
     .db()?;
@@ -223,7 +232,7 @@ pub async fn update(tx: &mut Tx, id: Uuid, mut d: DiscountInput) -> Result<Disco
     check_products(tx, &mut d).await?;
     let r: Row = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "UPDATE discount_codes SET code = $2, kind = $3, value = $4, min_subtotal_minor = $5, usage_limit = $6, \
-         once_per_customer = $7, starts_at = $8, ends_at = $9, active = $10, product_ids = $11 WHERE id = $1 RETURNING {COLS}"
+         once_per_customer = $7, starts_at = $8, ends_at = $9, active = $10, product_ids = $11, once_per_address = $12 WHERE id = $1 RETURNING {COLS}"
     )))
     .bind(id)
     .bind(normalize(&d.code))
@@ -236,6 +245,7 @@ pub async fn update(tx: &mut Tx, id: Uuid, mut d: DiscountInput) -> Result<Disco
     .bind(d.ends_at)
     .bind(d.active)
     .bind(&d.product_ids)
+    .bind(d.once_per_address)
     .fetch_optional(&mut **tx)
     .await
     .db()?
@@ -260,7 +270,7 @@ pub async fn used_by(tx: &mut Tx, id: Uuid, email: &str) -> Result<bool, Error> 
         "SELECT EXISTS (SELECT 1 FROM discount_redemptions WHERE discount_id = $1 AND once_key = $2::citext)",
     )
     .bind(id)
-    .bind(email)
+    .bind(crate::email_key(email))
     .fetch_one(&mut **tx)
     .await
     .db()
@@ -270,25 +280,42 @@ pub async fn used_by(tx: &mut Tx, id: Uuid, email: &str) -> Result<bool, Error> 
 /// The conditional UPDATE row-locks the code, so concurrent checkouts serialize and never exceed
 /// `usage_limit`; the `(discount_id, once_key)` unique index enforces once-per-customer.
 /// Errors are `Conflict` with the shopper-facing reason (the checkout tx rolls back).
+/// Whether a once-per-address code was redeemed for this shipping address (`address_key`).
+pub async fn used_at(
+    tx: &mut Tx,
+    id: Uuid,
+    address: &commercerack_core::Address,
+) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM discount_redemptions WHERE discount_id = $1 AND address_key = $2)",
+    )
+    .bind(id)
+    .bind(crate::address_key(address))
+    .fetch_one(&mut **tx)
+    .await
+    .db()
+}
+
 pub async fn redeem(
     tx: &mut Tx,
     shop_id: Uuid,
     id: Uuid,
     order_id: Uuid,
     email: &str,
+    address: &commercerack_core::Address,
     amount_minor: i64,
 ) -> Result<(), Error> {
-    let once: Option<bool> = sqlx::query_scalar(
+    let once: Option<(bool, bool)> = sqlx::query_as(
         "UPDATE discount_codes SET usage_count = usage_count + 1 \
          WHERE id = $1 AND active AND (usage_limit IS NULL OR usage_count < usage_limit) \
            AND (starts_at IS NULL OR starts_at <= now()) AND (ends_at IS NULL OR ends_at > now()) \
-         RETURNING once_per_customer",
+         RETURNING once_per_customer, once_per_address",
     )
     .bind(id)
     .fetch_optional(&mut **tx)
     .await
     .db()?;
-    let Some(once) = once else {
+    let Some((once, per_address)) = once else {
         let d = get(tx, id).await?;
         let why = crate::amount(&d.rule(), i64::MAX, Utc::now())
             .err()
@@ -296,21 +323,27 @@ pub async fn redeem(
         return Err(Error::conflict(why.to_string()));
     };
     let res = sqlx::query(
-        "INSERT INTO discount_redemptions (id, shop_id, discount_id, order_id, once_key, amount_minor) \
-         VALUES ($1, $2, $3, $4, $5, $6)",
+        "INSERT INTO discount_redemptions (id, shop_id, discount_id, order_id, once_key, address_key, amount_minor) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
     )
     .bind(new_id())
     .bind(shop_id)
     .bind(id)
     .bind(order_id)
-    .bind(once.then_some(email))
+    .bind(once.then(|| crate::email_key(email)))
+    .bind(per_address.then(|| crate::address_key(address)))
     .bind(amount_minor)
     .execute(&mut **tx)
     .await;
     match res {
         Ok(_) => Ok(()),
         Err(sqlx::Error::Database(d)) if d.code().as_deref() == Some("23505") => {
-            Err(Error::conflict(Ineligible::AlreadyUsed.to_string()))
+            let why = if d.constraint() == Some("discount_redemptions_address_key") {
+                Ineligible::AddressAlreadyUsed
+            } else {
+                Ineligible::AlreadyUsed
+            };
+            Err(Error::conflict(why.to_string()))
         }
         Err(e) => Err(commercerack_db::map_err(e)),
     }

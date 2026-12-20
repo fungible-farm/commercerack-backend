@@ -5,14 +5,86 @@
     "description": "Bluetooth tug toy (giveaway)",
     "status": "active",
     "vendor": "App4.Dog",
-    "tags": ["giveaway", "iot"],
-    "options": [{"name": "Color", "values": ["Orange"]}],
-    "variants": [{"sku": "A4D-TUG-OR", "price_minor": 4900, "options": ["Orange"], "inventory_quantity": 10}]
+    "tags": [
+      "giveaway",
+      "iot"
+    ],
+    "options": [
+      {
+        "name": "Color",
+        "values": [
+          "Orange"
+        ]
+      }
+    ],
+    "variants": [
+      {
+        "sku": "A4D-TUG-OR",
+        "price_minor": 4900,
+        "options": [
+          "Orange"
+        ],
+        "inventory_quantity": 10
+      }
+    ]
   },
-  "zone": {"name": "UK", "countries": ["GB"]},
-  "rate": {"name": "Shipping & handling", "kind": "flat", "price_minor": 995},
-  "discount": {"code": "FREETOY", "kind": "fixed", "value": 4900, "once_per_customer": true, "usage_limit": 10},
-  "toy_only": {"subtotal": 4900, "discount": 4900, "shipping": 995, "total": 995},
-  "toy_and_tee": {"subtotal": 7400, "discount": 4900, "shipping": 995, "total": 3495},
-  "tee_only_error": "applies to no item in the cart"
+  "zone": {
+    "name": "UK",
+    "countries": [
+      "GB"
+    ]
+  },
+  "rate": {
+    "name": "Shipping & handling",
+    "kind": "flat",
+    "price_minor": 995
+  },
+  "discount": {
+    "code": "FREETOY",
+    "kind": "fixed",
+    "value": 4900,
+    "once_per_customer": true,
+    "usage_limit": 10,
+    "once_per_address": true
+  },
+  "toy_only": {
+    "subtotal": 4900,
+    "discount": 4900,
+    "shipping": 995,
+    "total": 995
+  },
+  "toy_and_tee": {
+    "subtotal": 7400,
+    "discount": 4900,
+    "shipping": 995,
+    "total": 3495
+  },
+  "tee_only_error": "applies to no item in the cart",
+  "alias_emails": [
+    "ADA+freetoy2@x.test",
+    "Ada@X.test"
+  ],
+  "second_household": {
+    "email": "bob@y.test",
+    "shipping_address": {
+      "first_name": "Bob",
+      "line1": "2 Other Road",
+      "city": "Leeds",
+      "postal_code": "LS1 1AA",
+      "country": "GB"
+    }
+  },
+  "same_address_other_email": "carol@z.test",
+  "race_household": {
+    "emails": [
+      "dan@w.test",
+      "erin@w.test"
+    ],
+    "shipping_address": {
+      "line1": "3 Race Lane",
+      "city": "York",
+      "postal_code": "YO1 7HH",
+      "country": "GB"
+    }
+  }
 }
