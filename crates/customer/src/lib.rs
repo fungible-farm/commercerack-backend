@@ -61,6 +61,9 @@ fn invalid(e: &validator::ValidationErrors) -> Error {
 pub async fn register(tx: &mut Tx, shop_id: Uuid, r: Register) -> Result<CustomerProfile, Error> {
     r.validate().map_err(|e| invalid(&e))?;
     let hash = password::hash(&r.password)?;
+    // 🚩 email is unverified: a pre-existing guest row's history (orders/carts/addresses) must NOT pass to
+    // whoever registers the address first. Detach it; the orders keep their own email copy.
+    detach_guest_history(tx, shop_id, r.email.trim()).await?;
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "INSERT INTO customers (id, shop_id, email, password_hash, first_name, last_name, accepts_marketing) \
          VALUES ($1, $2, $3, $4, $5, $6, $7) \
@@ -82,6 +85,28 @@ pub async fn register(tx: &mut Tx, shop_id: Uuid, r: Register) -> Result<Custome
     .ok_or_else(|| Error::conflict("email already registered"))
 }
 
+/// Unlink orders/carts and drop saved addresses of an unregistered (guest) row with this email.
+async fn detach_guest_history(tx: &mut Tx, shop_id: Uuid, email: &str) -> Result<(), Error> {
+    let guest: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM customers WHERE shop_id = $1 AND email = $2::citext AND password_hash IS NULL",
+    )
+    .bind(shop_id)
+    .bind(email)
+    .fetch_optional(&mut **tx)
+    .await
+    .db()?;
+    if let Some(id) = guest {
+        for q in [
+            "UPDATE orders SET customer_id = NULL WHERE customer_id = $1",
+            "UPDATE carts SET customer_id = NULL WHERE customer_id = $1",
+            "DELETE FROM customer_addresses WHERE customer_id = $1",
+        ] {
+            sqlx::query(q).bind(id).execute(&mut **tx).await.db()?;
+        }
+    }
+    Ok(())
+}
+
 /// Verify credentials; `None` on any mismatch (no user enumeration).
 pub async fn authenticate(tx: &mut Tx, email: &str, pw: &str) -> Result<Option<Uuid>, Error> {
     let row: Option<(Uuid, Option<String>)> =
@@ -98,16 +123,18 @@ pub async fn authenticate(tx: &mut Tx, email: &str, pw: &str) -> Result<Option<U
     })
 }
 
-/// Find-or-create a guest customer for checkout.
-pub async fn ensure_guest(tx: &mut Tx, shop_id: Uuid, email: &str) -> Result<Uuid, Error> {
+/// Find-or-create a guest customer for checkout. `None` when the email belongs to a registered account:
+/// an unverified checkout email must not attach the order to that account (the order keeps its email).
+pub async fn ensure_guest(tx: &mut Tx, shop_id: Uuid, email: &str) -> Result<Option<Uuid>, Error> {
     sqlx::query_scalar(
         "INSERT INTO customers (id, shop_id, email) VALUES ($1, $2, $3) \
-         ON CONFLICT (shop_id, email) DO UPDATE SET email = customers.email RETURNING id",
+         ON CONFLICT (shop_id, email) DO UPDATE SET email = customers.email WHERE customers.password_hash IS NULL \
+         RETURNING id",
     )
     .bind(new_id())
     .bind(shop_id)
     .bind(email.trim())
-    .fetch_one(&mut **tx)
+    .fetch_optional(&mut **tx)
     .await
     .db()
 }

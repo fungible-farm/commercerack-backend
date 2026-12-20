@@ -140,7 +140,7 @@ pub async fn checkout(
         return Err(Error::invalid("cart contains unavailable products"));
     }
     let customer_id = match c.customer_id.or(who) {
-        Some(id) => id,
+        Some(id) => Some(id),
         None => customer::ensure_guest(tx, shop_id, &email).await?,
     };
     let id = new_id();
@@ -424,12 +424,16 @@ async fn open_qty(tx: &mut Tx, id: Uuid) -> Result<Vec<(Uuid, i32)>, Error> {
 /// Cancel an open order: release committed stock; void the payment if no money moved.
 /// Paid orders stay paid (refund separately) — the `cancelled` event tells the payment provider to act.
 pub async fn cancel(tx: &mut Tx, shop_id: Uuid, id: Uuid, reason: &str) -> Result<Order, Error> {
-    let (status, _, fin) = lock(tx, id).await?;
+    let (status, fstatus, fin) = lock(tx, id).await?;
     if status == "cancelled" {
         return get(tx, id).await;
     }
     if status != "open" {
         return Err(Error::conflict("only open orders can be cancelled"));
+    }
+    // shipped stock can't be un-shipped by a status flip (would also skip the restock): refund/return flow instead
+    if fstatus != "unfulfilled" {
+        return Err(Error::conflict("fulfilled orders cannot be cancelled"));
     }
     let qty = open_qty(tx, id).await?;
     inventory::release(tx, shop_id, &qty, &format!("order:{id}")).await?;

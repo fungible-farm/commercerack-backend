@@ -58,7 +58,7 @@ Financial states: `pending → authorized → partially_paid → paid → partia
 ```sh
 just test-db && export DATABASE_URL=…   # or any Postgres ≥ 15
 just rust-ci api-test
-just up && CRK_OWNER_PASSWORD=… just demo-shop   # compose: Postgres 17 + API :8080
+just up && CRK_OWNER_PASSWORD=… just demo-shop   # compose: Postgres 16 + API :8080
 just openapi                            # openapi.json for frontend client generation
 ```
 

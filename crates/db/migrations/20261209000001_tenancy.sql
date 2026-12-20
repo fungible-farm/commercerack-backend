@@ -4,9 +4,21 @@ CREATE EXTENSION IF NOT EXISTS citext;
 -- 🤓 crk_app: unprivileged role the API assumes per request (SET LOCAL ROLE) so RLS applies even when
 -- the login user owns the tables. Roles are cluster-global → guard for re-runs (sqlx::test makes many DBs).
 -- Concurrent migrations (parallel sqlx::test DBs) can race on CREATE ROLE → swallow the duplicate.
+-- The login role MUST be a member of crk_app (SET ROLE is superuser-or-member only). Deploy options:
+--   a) login role has CREATEROLE: this migration creates + grants everything, or
+--   b) infra pre-creates it:  CREATE ROLE crk_app NOLOGIN; GRANT crk_app TO <login role>;
 DO $$ BEGIN
-    CREATE ROLE crk_app NOLOGIN;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'crk_app') THEN
+        CREATE ROLE crk_app NOLOGIN;
+    END IF;
 EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL;
+END $$;
+DO $$ BEGIN
+    IF NOT pg_has_role(current_user, 'crk_app', 'SET') THEN  -- PG16+: CREATEROLE creator gets ADMIN but SET FALSE
+        EXECUTE format('GRANT crk_app TO %I WITH SET TRUE', current_user);
+    END IF;
+EXCEPTION WHEN insufficient_privilege THEN
+    RAISE EXCEPTION 'login role % must be a member of crk_app (GRANT crk_app TO %)', current_user, current_user;
 END $$;
 GRANT USAGE ON SCHEMA public TO crk_app;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO crk_app;

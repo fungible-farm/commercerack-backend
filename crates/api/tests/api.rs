@@ -650,3 +650,111 @@ async fn openapi_served(pool: PgPool) {
     }
     assert!(spec["components"]["schemas"]["Money"].is_object());
 }
+
+async fn register_ada(t: &T, pw: &str) -> (StatusCode, Value) {
+    let body = json!({"email": "ada@x.test", "password": pw, "first_name": "Eve"});
+    t.call(
+        "POST",
+        "/storefront/api/v1/customers",
+        Some("a.test"),
+        None,
+        Some(body),
+    )
+    .await
+}
+
+async fn my_orders(t: &T, tok: &str) -> usize {
+    let (s, v) = t
+        .call(
+            "GET",
+            "/storefront/api/v1/customers/me/orders",
+            Some("a.test"),
+            Some(tok),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    v.as_array().expect("array").len()
+}
+
+async fn guest_checkout(t: &T, variant: &str) {
+    let cart = t.cart("a.test", None, variant, 1).await;
+    let (s, o) = t
+        .call(
+            "POST",
+            &format!("/storefront/api/v1/carts/{cart}/checkout"),
+            Some("a.test"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{o}");
+}
+
+/// Unverified email must never link order history across accounts (guest ↔ registered).
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn guest_email_cannot_be_claimed_or_preempted(pool: PgPool) {
+    let t = T::new(pool).await;
+    let tok = t.admin("shop-a").await;
+    let p = t.product(&tok).await;
+    let small = p["variants"][0]["id"].as_str().expect("v").to_owned();
+
+    // A: victim checks out as guest first, attacker registers the same email afterwards.
+    guest_checkout(&t, &small).await;
+    let (s, b) = register_ada(&t, "attacker-pw-1").await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let eve = b["token"].as_str().expect("t").to_owned();
+    assert_eq!(my_orders(&t, &eve).await, 0, "claimed guest history");
+
+    // B: the email is now registered; a later guest checkout must not attach to that account.
+    guest_checkout(&t, &small).await;
+    assert_eq!(
+        my_orders(&t, &eve).await,
+        0,
+        "guest order leaked to registered account"
+    );
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn fulfilled_order_cannot_be_cancelled(pool: PgPool) {
+    let t = T::new(pool).await;
+    let tok = t.admin("shop-a").await;
+    let p = t.product(&tok).await;
+    let small = p["variants"][0]["id"].as_str().expect("v").to_owned();
+    let cart = t.cart("a.test", None, &small, 1).await;
+    let (s, o) = t
+        .call(
+            "POST",
+            &format!("/storefront/api/v1/carts/{cart}/checkout"),
+            Some("a.test"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{o}");
+    let oid = o["id"].as_str().expect("id");
+    let (s, v) = t
+        .call(
+            "POST",
+            &format!("/admin/api/v1/orders/{oid}/fulfill"),
+            None,
+            Some(&tok),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = t
+        .call(
+            "POST",
+            &format!("/admin/api/v1/orders/{oid}/cancel"),
+            None,
+            Some(&tok),
+            Some(json!({"reason": "oops"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let (_, committed) = t.available(&tok, &small).await;
+    assert_eq!(committed, 0, "shipped stock not double-counted");
+}

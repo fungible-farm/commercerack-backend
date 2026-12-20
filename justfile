@@ -16,9 +16,14 @@ rust-ci:
 api-test:
     cargo test --workspace -- --ignored
 
+# same tests as a NON-superuser login role (RLS/SET ROLE/grant paths a superuser would mask). needs createrole+createdb
+api-test-nonsuper:
+    psql "${ADMIN_DATABASE_URL:-$DATABASE_URL}" -v ON_ERROR_STOP=1 -c "DO \$\$ BEGIN CREATE ROLE crk_login LOGIN CREATEDB CREATEROLE; EXCEPTION WHEN duplicate_object THEN NULL; END \$\$"
+    DATABASE_URL="$(echo "$DATABASE_URL" | sed -E 's#//[^@]*@#//crk_login@#')" cargo test --workspace -- --ignored
+
 # throwaway Postgres for api-test on :55432 (docker), prints DATABASE_URL to export
 test-db:
-    docker run -d --rm --name crk-test-pg -p 127.0.0.1:55432:5432 -e POSTGRES_HOST_AUTH_METHOD=trust postgres:17
+    docker run -d --rm --name crk-test-pg -p 127.0.0.1:55432:5432 -e POSTGRES_HOST_AUTH_METHOD=trust postgres:16
     @echo 'export DATABASE_URL=postgres://postgres@127.0.0.1:55432/postgres'
 
 # apply migrations to CRK_DATABASE_URL
