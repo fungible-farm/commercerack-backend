@@ -88,7 +88,7 @@ Facts checked 2026-12-20:
 - ⚠️ **Market reality.**
   - IDC puts Amazon at **1.9% of global tablet shipments in Q2 2026** (about 640k units, down 79% year on year) ([ctol.digital, citing IDC](https://ctol.digital/news/amazon-alexa-tablets-share-idc-fire-os-android/)).
   - Amazon's new **"Alexa Tablets"** (8/11/12 Pro, shipping from 14 Oct 2026) **run Android with full Google Play**. Amazon hasn't said whether Fire OS or its Appstore continues.
-  - **So a Google Play build reaches new Amazon tablets, and the Amazon Appstore provider (M12) only serves the legacy Fire OS installed base.** The owner's doubt is justified (Q27).
+  - **So a Google Play build reaches new Amazon tablets, and the Amazon Appstore provider (M15, last) only serves the legacy Fire OS installed base.** The owner's doubt is justified (Q27).
 
 **Samsung TV (Tizen) comes before Vega** (owner sequencing):
 - Tizen TV apps are **web apps**. **WebAssembly is supported from Tizen 5.5 (2020 models)** ([Samsung WebAssembly](https://developer.samsung.com/smarttv/develop/extension-libraries/webassembly/webassembly.html)), so the Vue + Rust/wasm storefront maps directly. Packaging uses Tizen Studio with the TV Extension, and publishing goes through the Samsung TV Seller Office.
@@ -531,9 +531,9 @@ flowchart LR
 
 | Component | Where | Plugins / config | Standing cost |
 |---|---|---|---|
-| `spire-server` | **Existing design** ([infra docs/spire-workload-identity.md](https://github.com/PromptExecution/infrastructure/blob/main/docs/spire-workload-identity.md)): trust domain `promptexecution.com`, OIDC at `spire-oidc.promptexecution.com`, agents on `sm3lly` and `fung1` (`fleet/spire-agents.json`). Host to be decided (Q26) | Today: SQLite, `join_token`, KeyManager `disk`. Target: DataStore `sql` → Postgres. KeyManager `disk`. UpstreamAuthority `disk`: an offline root CA signs the intermediate. NodeAttestor `x509pop` (each host gets a cert from the offline CA), plus `join_token` for bootstrap. If any host is EC2, also `aws_iid`. **Not `aws_pca`**: AWS Private CA costs about $400/month standing | none |
+| `spire-server` | **Existing design** ([infra docs/spire-workload-identity.md](https://github.com/PromptExecution/infrastructure/blob/main/docs/spire-workload-identity.md)): trust domain `promptexecution.com`, OIDC at `spire-oidc.promptexecution.com`, agents on `sm3lly` and `fung1` (`fleet/spire-agents.json`). **HA: 3 servers (fung1, sm3lly, rock-5c), §7a.3.1** | Today: SQLite, `join_token`, KeyManager `disk`, single server (vultr1, gone). Target: DataStore `sql` → shared Postgres (primary fung1, replica sm3lly). KeyManager `disk`. UpstreamAuthority `disk`: an offline root CA signs the intermediate. NodeAttestor `x509pop` (each host gets a cert from the offline CA), plus `join_token` for bootstrap. If any host is EC2, also `aws_iid`. **Not `aws_pca`**: AWS Private CA costs about $400/month standing | none |
 | `spire-agent` | Every server | NodeAttestor `x509pop`. WorkloadAttestor `unix` (uid, path, sha256) and `systemd` (unit). Add `docker` if services are containerized | none |
-| **SVID push to SSM** (Q15: $0) | fung1 (sm3lly as standby) | No SVIDStore plugin exists for SSM, so the push is assembled from parts:<br>- One `spiffe-helper` per Lambda identity, running as its own unix user. The `unix:user:svid-crk-api` selector gives exactly one SVID per user.<br>- `spiffe-helper` writes the cert and key and calls `cmd` on every rotation: `aws ssm put-parameter --type SecureString --overwrite --name /crk/{env}/svid/{fn}`.<br>- There's no new Rust code.<br>- AWS credentials come from **JWT-SVID → IAM OIDC federation** (`AssumeRoleWithWebIdentity` against `spire-oidc.promptexecution.com`; free).<br>- Cert, key and chain for P-256 are about 2–3 KB, under the 4 KB standard-tier limit | **$0**: standard parameters are free, and the `aws/ssm` key is free |
+| **SVID push to SSM** (Q15: $0) | fung1 **and** sm3lly, both active (node alias, §7a.3.1) | No SVIDStore plugin exists for SSM, so the push is assembled from parts:<br>- One `spiffe-helper` per Lambda identity, running as its own unix user. The `unix:user:svid-crk-api` selector gives exactly one SVID per user.<br>- `spiffe-helper` writes the cert and key and calls `cmd` on every rotation: `aws ssm put-parameter --type SecureString --overwrite --name /crk/{env}/svid/{fn}`.<br>- There's no new Rust code.<br>- AWS credentials come from **JWT-SVID → IAM OIDC federation** (`AssumeRoleWithWebIdentity` against `spire-oidc.promptexecution.com`; free).<br>- Cert, key and chain for P-256 are about 2–3 KB, under the 4 KB standard-tier limit | **$0**: standard parameters are free, and the `aws/ssm` key is free |
 | `spire-oidc-discovery-provider` | Servers, public HTTPS `oidc.aws.promptexecution.com` | Publishes JWKS so AWS IAM (OIDC provider), zot (`bearer.oidc`) and GitHub/others can verify JWT-SVIDs | none |
 | `spiffe-helper` | Next to SPIFFE-unaware daemons | Writes and rotates SVID cert files, then reloads the daemon: PgBouncer, Postgres server cert, zot TLS | none |
 | `ghostunnel` (optional) | Server edge | SPIFFE-native mTLS proxy in front of PgBouncer or zot | none |
@@ -546,7 +546,7 @@ Workload SPIFFE IDs:
 
 The flow, step by step:
 1. **SPIFFE IDs** are `spiffe://promptexecution.com/{env}/lambda/{fn}`, for example `spiffe://promptexecution.com/prod/lambda/crk-webhooks`. Add `…/{env}/reporting/{consumer}` for analytics readers.
-2. **Registration entries.** One per Lambda identity: parent = the fung1 agent, selector `unix:user:svid-{env}-{fn}`. Each environment gets its own entries.
+2. **Registration entries.** One per Lambda identity: parent = the `svid-pushers` node alias (fung1 + sm3lly), selector `unix:user:svid-{env}-{fn}`. Each environment gets its own entries.
 3. **The pusher's IAM role** (assumed with the JWT-SVID) can only `ssm:PutParameter` on `/crk/*/svid/*`.
 4. **Each Lambda's execution role** can `ssm:GetParameter` on **its own** `/crk/{env}/svid/{fn}` and nothing else, so a function is entitled to exactly one SVID.
 5. **Rotation.** The agent re-pushes before expiry. The function re-reads when the extension's cache TTL (≤ ¼ of the SVID TTL) runs out, and reconnects the DB pool when the certificate changes.
@@ -558,6 +558,40 @@ The flow, step by step:
 8. **Watch:** AWS IAM "agent and workload identity" (SPIFFE, in preview since 2026-12-04) currently covers EKS and AgentCore, **not Lambda**. If Lambda support arrives, it could replace the svidstore push. Re-evaluate at M8.
 
 🚩 An SVID stored in SSM is a bearer credential while it is valid. Keep the TTL short (≤ 1 h), use one parameter per function (`aws/ssm` managed key, no $1/month CMK), and have CloudTrail alert on any `GetParameter` from a principal that isn't the matching function role.
+
+#### 7a.3.1 SPIRE HA: no single server (Q26, owner 2026-12-20)
+
+vultr1 was the only SPIRE server, so it was a single point of failure. Target: **3 servers on hosts we already run, $0 extra.**
+
+| Host | Role |
+|---|---|
+| `fung1` | spire-server + Postgres **primary** (SPIRE datastore) + oidc-discovery-provider + cloudflared connector |
+| `sm3lly` | spire-server + Postgres **streaming replica** + oidc-discovery-provider + cloudflared connector |
+| `rock-5c` (or any 3rd host) | spire-server only (talks to the primary). Gives a quorum of servers while one host is down for maintenance |
+
+Design, per [Scaling SPIRE](https://spiffe.io/docs/latest/planning/scaling_spire/) (HA servers in one trust domain share one SQL datastore; each server keeps its own CA):
+1. **Datastore:** `sql` plugin → Postgres on fung1, async streaming replica on sm3lly. SQLite can't be shared. 🚩 Bottom turtle: SPIRE's own DB connection MUST NOT depend on SVIDs; use a static client cert from the offline root (or scram password from SSM), not spiffe-helper.
+2. **Trust anchor:** UpstreamAuthority `disk` with one offline root; each server's intermediate is signed by it. The trust bundle (root) stays the same whichever server signs, so agents, PgBouncer, zot and AWS IAM Roles Anywhere never see an anchor change. KeyManager `disk` per server.
+3. **Agent addressing:** `server_address = spire.aws.promptexecution.com`, one A record per server (tailnet 100.x addresses; Route 53 records in the existing zone are free). This replaces `vultr1-1.tail66c8ec.ts.net` in `spire-agent/agent.conf.tpl`. Failover when one record is dead must be proven in the drill below (gRPC re-dial behaviour).
+4. **Node attestation:** `x509pop` (host cert from the offline root) replaces `join_token`, so a re-provisioned agent needs no manual token. `join_token` stays only for first bootstrap.
+5. **Lambda SVID push:** one **node alias** (`spiffe://promptexecution.com/node-alias/svid-pushers`, selector = x509pop subject of fung1 and sm3lly). Each Lambda entry's parent is the alias, so spiffe-helper runs on **both** hosts and both push to `/crk/{env}/svid/{fn}`. Both SVIDs are valid; last writer wins. One host down = no gap.
+6. **OIDC:** oidc-discovery-provider on fung1 and sm3lly behind one Cloudflare tunnel with two connectors (cloudflared replicas, free). The JWKS is read from the shared datastore, so both return the same keys.
+7. **Backups:** nightly `pg_dump` of the SPIRE DB + offline root kept offline; age-encrypted copy to R2 (pattern from infra#266).
+
+Failure behaviour (SVID TTL 1 h, agents renew at ½ TTL):
+
+| Failure | Effect | Recovery |
+|---|---|---|
+| 1 SPIRE server down | None. Agents reach another A record | Restart host |
+| fung1 down (DB primary + 1 pusher) | Agents keep cached SVIDs. Servers can't write → no new or renewed SVIDs. sm3lly keeps pushing until its SVIDs expire. **≈30–60 min before workloads break** | Promote the sm3lly replica (`pg_ctl promote`, runbook), point the servers' `connection_string` at it. Target < 15 min |
+| sm3lly down | None (replica + 2nd pusher lost) | Restart, re-sync replica |
+| Offline root compromised | Full re-key | Runbook: new root, bundle rotation |
+
+Alerts: SVID remaining TTL < 30 min in SSM (CloudWatch metric from the Lambda, free tier), replica lag, fewer than 2 servers healthy.
+
+**Later (watch):** the spiffe.io blog "Bottom Turtle That Heals Itself" (2026-08-23) pattern (two fully independent servers, own SQLite each, `spire-trust-sync` federation, `spire-ha-agent`) removes the shared-DB failure mode entirely. Its client side is young; re-evaluate at M8 and move if it is stable.
+
+**Infra work (separate PR in `PromptExecution/infrastructure`):** server config on 3 hosts, `agent.conf.tpl` address + x509pop, Route 53 records, node-alias entry, cloudflared replica, promote runbook, failover drill as a `just spire-ha-drill` recipe.
 
 ### 7a.4 Terraform layout (OpenTofu ≥ 1.10)
 
@@ -673,9 +707,10 @@ secret-put env name file:      # put a secret value out-of-band (never in tfstat
 | M9 | Critter OCI ownership (§4a), claim codes (phygital), price translation layer (§4.1) | T-critter, T-price green; a phygital claim unlocks the critter in a TestFlight build |
 | M10 | FURT loyalty ledger + redeem (§4b) | T-loyalty green |
 | M11 | `platform_policy` (§0.2), NFT mint via `ChainAnchor` (`subxt`), `TwinFabricator` (manual → jlc_custom) | T-policy green; mint on testnet (Paseo/Westend) |
-| M12 | `stores` generalization + Amazon provider (RVS/RTN), Fire OS build flavor | T-amazon (fixtures: RTN SNS envelope, RVS responses via wiremock, `betaProductTransaction` routing) green; Live App Testing purchase reaches the test store |
+| M12 | `stores` generalization + **Google Play Billing** provider (RTDN via Pub/Sub push, `purchases.products` verify/acknowledge). **Priority #1 after Apple** (owner) | T-google (fixtures: RTDN envelope, Play Developer API via wiremock) green; license-tester purchase reaches the test store |
 | M13 | Samsung Tizen TV: wasm storefront as a Tizen web app + `samsung` StoreProvider (Checkout dynamic products, Verify URI) | Purchase on a 2020+ Samsung TV reaches the test store |
 | M14 | Vega (Fire TV Stick 4K Select): Vega CLI / Vega Studio, spike path A, then B. **After M13** (owner) | Q24 spike result |
+| M15 | Amazon Appstore provider (RVS/RTN), Fire OS build flavor | T-amazon (fixtures: RTN SNS envelope, RVS responses via wiremock, `betaProductTransaction` routing) green; Live App Testing purchase reaches the test store. **Last** (owner) |
 | M7 (opt) | Multiseat, bundles (sandbox only today), upstream `bundleItems/details` PR | Upstream PR link |
 
 The review bar for every PR is the same: draft PR, then review-council, gauntlet and mutants, then owner sign-off.
@@ -729,7 +764,7 @@ The review bar for every PR is the same: draft PR, then review-council, gauntlet
     3. Putting entitlements into Zitadel tokens through Actions (complement token) means an HTTP call to the middleware on every token issuance, stale grants until expiry after a refund, and token bloat with large critter collections.
   - Flow: the app logs in with Zitadel → calls the middleware's zot token realm with its Zitadel access token → the middleware checks entitlements (fed by commercerack outbox events) → mints a short-lived zot JWT with the `access` claim, signed by the middleware's own key (`bearer.cert`).
   - commercerack stays the source of purchase truth.
-- **Q26.** SPIRE server home: vultr1 was destroyed (infra#265), and the rock-5c replacement (infra#266) was closed unmerged. Where does it run now? Lambda SVIDs, zot mTLS and DB mTLS all depend on it.
+- ~~**Q26.**~~ **Resolved (owner 2026-12-20): multiple SPIRE servers, no SPOF.** Design in §7a.3.1. Still open: is `rock-5c` available as the 3rd host?
 - ~~**Q14.**~~ **Resolved:** FURT is an internal points ledger with an adapter trait. Earn and conversion rates are set per shop.
 - **Q17.** Partly resolved: critters are NFTs. Still wanted: the "app4.dog" or "crypt0" notes.
 - **Q19.** Which chain/pallet: Polkadot Asset Hub `nfts`, or a specific Kusama parachain (from the notes)?
@@ -737,9 +772,9 @@ The review bar for every PR is the same: draft PR, then review-council, gauntlet
 - **Q18.** Storefront currencies the ECB doesn't publish: disable them, or add a secondary feed?
 - **Q21.** Amazon pricing: one SKU per critter (bulk upload), or price-tier SKUs with the critter chosen server-side?
 - **Q22.** Amazon's NFT/tokenized-asset policy: confirm with Amazon before enabling NFT unlocks on Fire.
-- **Q23.** Add Google Play Billing (RTDN) as the third `StoreProvider` now, since Android critters already need it?
+- ~~**Q23.**~~ **Resolved (owner 2026-12-20):** Google Play is #1 after Apple (M12).
 - **Q24.** Vega (new Fire TV Sticks): approve a 1-day spike of path A (wasm storefront in Vega WebView + IAP bridge)? A Vega Fire TV Stick 4K Select is needed for testing.
-- **Q27.** Amazon Appstore (M12): keep it for legacy Fire OS tablets, or drop it, now that new Amazon tablets ship Google Play? I recommend deferring it until after the Google Play provider.
+- ~~**Q27.**~~ **Resolved (owner 2026-12-20):** Amazon Appstore is last (M15).
 
 ## Sources
 
