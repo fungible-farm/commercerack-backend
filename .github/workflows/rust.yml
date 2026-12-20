@@ -1,4 +1,4 @@
-# Rust workspace: fmt, clippy pedantic, unit tests, then DB-backed tests on Postgres 17.
+# Rust workspace: fmt, clippy pedantic, unit tests, then DB-backed tests on Postgres 16 (matches infra image).
 name: rust
 on:
   push:
@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:17
+        image: postgres:16
         env:
           POSTGRES_HOST_AUTH_METHOD: trust
         ports: ["5432:5432"]
@@ -29,6 +29,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@just
       - run: just rust-ci
+      - run: just api-test-nonsuper # first: sqlx owns its _sqlx_test schema as the creating role
       - run: just api-test
   docker:
     runs-on: ubuntu-latest
