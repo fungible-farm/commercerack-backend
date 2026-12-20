@@ -1,6 +1,6 @@
 # Apple Advanced Commerce API (ACA): implementation candidate plan
 
-Status: **PLAN, not built.** Rev 6: FURT, ECB, Polkadot extension point, crowdsourcing deferred. Rev 5: SPIRE on servers, zot, cost audit. Rev 4 (2026-12-20): critters as signed OCI artifacts, phygital, FURT loyalty, FX price layer. Rev 3: multi-store shared PromptExecution backend on AWS Lambda + Terraform + SPIRE (§7a). Apple docs were checked on 2026-12-20, against ACA 1.3 (2026-11-17), which added V2 request types and multiseat.
+Status: **PLAN, not built.** Rev 7: critters are NFTs, platform matrix, phygital twins. Rev 6: FURT, ECB, Polkadot extension point, crowdsourcing deferred. Rev 5: SPIRE on servers, zot, cost audit. Rev 4 (2026-12-20): critters as signed OCI artifacts, phygital, FURT loyalty, FX price layer. Rev 3: multi-store shared PromptExecution backend on AWS Lambda + Terraform + SPIRE (§7a). Apple docs were checked on 2026-12-20, against ACA 1.3 (2026-11-17), which added V2 request types and multiseat.
 Scope: `commercerack-backend` server side. iOS/Godot/Capacitor client work is listed only where the server depends on it.
 Conventions are the ones the repo already uses: `i64` minor units, uuid v7, `shop_id` + RLS via `commercerack_db::tenant_tx`, axum + utoipa, `#[sqlx::test] #[ignore]`, apalis jobs, and `commercerack_order::record_payment`.
 
@@ -23,13 +23,40 @@ App4.Dog fit (Q1 resolved): a **large catalog of critters** (model 1, one-time c
 |---|---|---|
 | **Critter** | A digital good. Purchase grants access to and ownership of a **signed OCI artifact** (§4a) | iOS: ACA one-time charge (large catalog, model 1), guideline 3.1.1. Web/Android: Stripe. Bought elsewhere, it can still be used in iOS under 3.1.3(b) multiplatform, provided it is also sold via IAP |
 | **Phygital toy** | A physical toy plus a bundled critter | Toy: Stripe/Apple Pay (3.1.3(e)). The bundled critter is unlocked by a claim code under **3.1.4** (an optional physical companion product may unlock app features without IAP, *provided an IAP option is also available*), so every claimable critter must also be an ACA SKU |
-| Crowdsourcing | **Deferred (YAGNI)**: the monetization strategy is unclear (Q11) | n/a |
+| Creator-designed critters | Yes (Q11), **not on iOS** | Android/web only (§0.2) |
+| Phygital twins | Robotic twin kits of owned critters (§0.3) | Physical: Stripe (3.1.3(e)) |
 | **Vendor critters** | Specialized critters for vendors who advertise in the game. A critter product with a `sponsor_vendor_id` is the only addition, until campaigns are designed | Same as critters |
 | Polkadot/Kusama | Investigation only (§4c) | 3.1.1 / 3.1.5 limits apply |
 | **FURT loyalty points** | Convert points into retailer **discount codes** or **gift cards** (§4b) | See §4b for the Apple limits |
 | Prices (Q3) | **Our catalog stays the only price source**, in the shop's currency. A translation layer converts to Apple's currency and decimals at request time (§4.1). No Apple price-point tables | ACA lets the server set the price on each request |
 | Orders (Q4) | **Regular orders** | |
 
+
+## 0.2 Platform matrix: critters are NFTs (owner, 2026-12-20)
+
+**What Apple 3.1.1 means.** The quoted text: *"Apps may allow users to view their own NFTs, provided that NFT ownership does not unlock features or functionality within the app."* In practice, the iOS app may not check a wallet or chain and then turn something on because of what it finds. It may still sell NFT **services** (minting, listing, transferring) through IAP. And something bought through IAP/ACA may unlock features, because then the **App Store purchase** does the unlocking, not the token.
+
+| Capability | iOS | Android (Google Play) | Web |
+|---|---|---|---|
+| Buy a critter | ACA one-time charge. The DB entitlement unlocks it; minting the NFT is a side effect, sold as an IAP "minting service" | Play Billing; the product is flagged a **Tokenized Digital Asset** + Financial features declaration | Stripe |
+| Use a critter in game | Only if the entitlement comes from an App Store purchase or a 3.1.4 phygital claim. An NFT obtained elsewhere is **view-only** | NFT ownership may be used in game (Play: NFTs "should be consumed or used in the game") | Yes |
+| View owned NFT critters | Yes | Yes | Yes |
+| Creator-designed critters (Q11) | **Not offered** (owner decision) | Yes | Yes |
+| Order a phygital twin | Allowed for critters the customer owns via an **App Store entitlement** (a physical good paid via Stripe/Apple Pay, 3.1.3(e)). NFT-only holders: link out to the web on the US storefront only (3.1.1(a)); hidden elsewhere | Yes (Stripe) | Yes (Stripe) |
+| Mystery or random critter packs | ⚠️ Apple loot-box odds disclosure (3.1.1) | **Banned** for NFTs of unknown value (Play) | Avoid |
+
+This creates a `platform_policy` module: one pure function `can(capability, platform, entitlement_source) -> Allow | ViewOnly | LinkOut | Deny`. It is unit-tested from a fixture table (T-policy). Clients ask the API; they never hard-code the rules.
+
+### 0.3 Phygital twins (JLCPCB): investigation
+
+The owner's flow: upload a rigged `.glb`, and get back a self-assembly kit (3D-printed and laser-cut parts, PCB, motors). What JLCPCB actually offers, verified 2026-12-20:
+- **JLC3DP API.** A Pricing API, plus an Ordering API (upload, quote, order, status) that is **partner-gated by monthly volume**; apply via support@jlcpcb.com. Formats are **STL/STEP/OBJ/3MF, not GLB**. ([JLC3DP API](https://jlc3dp.com/help/article/JLC3DP-API))
+- **PCB/PCBA** has a separate API (api.jlcpcb.com). **Laser cutting and CNC: no API found.**
+- So "glb → kit" is **our pipeline**, not a JLCPCB service:
+  1. glb → part meshes → 3MF/STL (Blender headless or `trimesh`).
+  2. Armature → motor/servo placement → a KiCad template PCB.
+  3. BOM → JLC orders.
+- That is M11+ research. Until then, twin orders are **manual fulfillment**: a Stripe order with `fulfillment = jlc_manual`, plus an admin task.
 
 ## 1. Requirements (left side of the V)
 
@@ -223,7 +250,7 @@ The `appstore_prices` table is removed. T-price tests the layer: FX × rounding 
   - Put a Worker in front of zot as a read-through cache. The Worker only forwards the bearer token; zot validates it.
 - **Ownership attestation** (optional at M9). `cosign attest --type custom` or `oras attach` runs from the worker using the backend's signing key, so no Rust OCI code is needed. The DB `entitlements` row is the source of truth for access; the attestation is a portable proof.
 - **Rust OCI crates are no longer needed** for M9 (`oci-client`, `sigstore`). Reach for them only if attestation must run inside Lambda without CLIs.
-- ⚠️ Guideline 3.1.1 says owning an NFT may not unlock app features. Critters are **not** NFTs: they are a database entitlement plus a signed attestation, with no on-chain token. Keep it that way; a crypto-wallet unlock is explicitly banned.
+- **Critters are NFTs** (owner). The DB `entitlements` row is still the **authority for access**: it decides zot tokens and iOS unlocks. The NFT is the portable ownership record, minted through `ChainAnchor` (§4c), and its token metadata points at the OCI digest. Per platform: §0.2.
 
 ### 4b. FURT loyalty points → discounts / gift cards
 
@@ -238,21 +265,21 @@ The `appstore_prices` table is removed. T-price tests the layer: FX × rounding 
   - **Gift card balance cannot pay for digital goods in the iOS app.** Gift cards redeemable for digital goods may only be sold via IAP (3.1.1), and spending outside value in-app is an unlock mechanism outside IAP. Gift cards apply to Stripe checkouts (web, physical, phygital) only. The API returns 409 `giftcard_not_allowed_for_app_store`.
   - Points bought for money would be an in-app currency. Out of scope: points are only earned.
 
-### 4c. Polkadot/Kusama parachain interface: an investigation and extension point only
+### 4c. Polkadot/Kusama: NFT minting and provenance (extension point)
 
 The owner says notes exist in their Claude project notes ("app4.dog" or "crypt0"). **Not found** in this project's memory, either repo (all branches) or the project files. Bring those notes in before scoping further.
 
 **Shape** (YAGNI until the notes are in):
 - A trait `ChainAnchor { anchor(digest) -> TxRef; verify(digest, TxRef) }` in `commercerack-core`. The default impl is `NoopAnchor`.
 - A future Substrate impl uses **`subxt`** (Parity's Rust client), the library route rather than hand-written RPC.
-- Candidate use: anchor the **hash** of critter ownership attestations (§4a) or FURT ledger checkpoints on a parachain for public, tamper-evident provenance. Nothing in the app is unlocked by chain state.
+- Use: **mint critter NFTs** (metadata = OCI digest + attestation hash), and transfer them on resale. Candidates: Polkadot Asset Hub `nfts` pallet, or a Kusama/Polkadot NFT parachain. Chain choice is Q19. On iOS, nothing is unlocked by chain state (§0.2).
 
 **Apple constraints** (App Review Guidelines 3.1.1 / 3.1.5):
 
 | Idea | iOS verdict |
 |---|---|
 | Anchor attestation hashes on-chain (proof only) | OK. No unlock, no currency |
-| Mint or transfer critters as NFTs | Allowed only as an **IAP-sold service** (3.1.1). **NFT ownership may not unlock features**, so the DB `entitlements` row stays the source of truth on iOS |
+| Mint or transfer critters as NFTs | **Planned.** On iOS only as an IAP-sold service (3.1.1), and ownership may not unlock features (§0.2). Android: declare as Tokenized Digital Assets |
 | Unlock critters with a wallet or crypto | **Banned** (3.1.1: crypto/wallets can't be an unlock mechanism) |
 | FURT as an on-chain token earned for in-app actions | **Banned** on iOS (3.1.5: crypto apps may not give currency for completing tasks). FURT stays off-chain on iOS |
 | Wallet features | Only if the app is published by an organization (3.1.5) |
@@ -503,6 +530,7 @@ Write each test first and keep it failing until its milestone lands. DB tests us
 | T-milli | unit + proptest | Minor ↔ milli round trip for every ISO currency. Values that are not exact are rejected. Apple 0-decimal overrides |
 | T-price | unit + proptest | Price layer: catalog price → discount/loyalty → FX (`rust_decimal`) → Apple rounding → milli; quote frozen and expires after 15 min; client price never accepted. Field length and period validation |
 | T-critter | sqlx + real zot in CI (single binary) | Entitlement from each `source`; a non-owner gets 403 on `/token`; token scope = one repo, pull only; revoke pushes a revocation attestation; attestation verifies with the KMS public key and contains no PII |
+| T-policy | unit | `can()` table from `tests/fixtures/platform_policy.json`: iOS never unlocks from an NFT source; iOS hides creator features; Android allows NFT use |
 | T-loyalty | sqlx + proptest | Earn/burn ledger never goes negative; redeem is atomic (points burned ⇔ code/card issued); replay of the same `source_ref` is a no-op; gift card rejected for App Store checkout |
 | T-sign | unit | Golden V2 JSON for all 4 ops. JWS decodes with a test P-256 key: `aud=advanced-commerce-api`, `kid`, `bid`, `nonce` unique, **no `exp`**, `request` b64 equals the golden JSON |
 | T-verify | unit | rcgen chain: valid notification accepted; wrong root, wrong bundleId, wrong environment, tampered payload and expired leaf each rejected |
@@ -555,6 +583,7 @@ secret-put env name file:      # put a secret value out-of-band (never in tfstat
 | M8 | `crates/lambda` + `infra/` modules: dev stack, then the prod shared backend with stores `sh0p.aws.promptexecution.com` → `sh0p.app4.dog` (Apple sandbox) → `shop.app4.dog` (Apple production). SPIRE svidstore + per-fn secrets | T-lambda green; `tofu plan` clean in CI; sandbox `TEST` notification reaches `sh0p.app4.dog`; SVID rotation drill passes |
 | M9 | Critter OCI ownership (§4a), claim codes (phygital), price translation layer (§4.1) | T-critter, T-price green; a phygital claim unlocks the critter in a TestFlight build |
 | M10 | FURT loyalty ledger + redeem (§4b) | T-loyalty green |
+| M11 | `platform_policy` (§0.2), NFT mint via `ChainAnchor` (`subxt`), twin orders (manual JLC fulfillment) | T-policy green; mint on testnet (Paseo/Westend) |
 | M7 (opt) | Multiseat, bundles (sandbox only today), upstream `bundleItems/details` PR | Upstream PR link |
 
 The review bar for every PR is the same: draft PR, then review-council, gauntlet and mutants, then owner sign-off.
@@ -595,13 +624,15 @@ The review bar for every PR is the same: draft PR, then review-council, gauntlet
 - ~~**Q9.**~~ **Resolved:** S3 + Athena, usage-only, under $1/month (§7a.5).
 - **Q10.** Do all endeavors share one Apple developer team, or does each have its own? Each team means its own Addendum and IAP key.
 - ~~**Q8.**~~ **Resolved:** SPIRE runs on our servers (§7a.3 plugin table). ~~**Q6.**~~ follows from that: option B.
-- ~~**Q11.**~~ **Deferred (YAGNI):** crowdsourcing monetization is unclear.
+- ~~**Q11.**~~ **Resolved:** creator-designed critters, on Android and web only. Creator payouts will need Stripe Connect (KYC/tax) when monetized; YAGNI until then.
 - ~~**Q12.**~~ **Resolved:** ECB daily reference rates. The default rounding policy per shop is still open (recommend `nearest`).
 - ~~**Q13.**~~ **Resolved:** zot, on the servers (§4a).
 - **Q15.** Do the ~$1.20–3.20/month of Secrets Manager standing costs fit the budget? The alternative is SSM Parameter Store for the Apple and Stripe keys.
 - **Q16.** Where does the Cloudflare critter-package code live? Diffing it against zot's features decides what to delete.
 - ~~**Q14.**~~ **Resolved:** FURT is an internal points ledger with an adapter trait. Earn and conversion rates are set per shop.
-- **Q17.** Polkadot/Kusama: share the "app4.dog" or "crypt0" notes; what should the chain do (provenance anchoring, NFTs, payments)?
+- **Q17.** Partly resolved: critters are NFTs. Still wanted: the "app4.dog" or "crypt0" notes.
+- **Q19.** Which chain/pallet: Polkadot Asset Hub `nfts`, or a specific Kusama parachain (from the notes)?
+- **Q20.** Phygital twin pipeline: apply for the JLC3DP Ordering API now (volume-gated), or start with manual fulfillment?
 - **Q18.** Storefront currencies the ECB doesn't publish: disable them, or add a secondary feed?
 
 ## Sources
