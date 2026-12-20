@@ -42,6 +42,8 @@ struct Owed {
     id: Uuid,
     order_id: Uuid,
     stripe_intent_id: String,
+    /// ISO 4217 of the intent; refund amounts go to Stripe in its units (`amount::to_stripe`).
+    currency: String,
     due: i64,
     requested: i64,
 }
@@ -82,8 +84,8 @@ impl Sweeper {
             .fetch_all(&mut *tx)
             .await
             .db()?;
-            let owed: Vec<(Uuid, Uuid, String, i64, i64)> = sqlx::query_as(
-                "SELECT id, order_id, stripe_intent_id, refund_due_minor - dispute_unapplied_minor, refund_requested_minor \
+            let owed: Vec<(Uuid, Uuid, String, String, i64, i64)> = sqlx::query_as(
+                "SELECT id, order_id, stripe_intent_id, currency::text, refund_due_minor - dispute_unapplied_minor, refund_requested_minor \
                  FROM payment_intents WHERE refund_due_minor - dispute_unapplied_minor > refund_requested_minor",
             )
             .fetch_all(&mut *tx)
@@ -93,11 +95,12 @@ impl Sweeper {
             for (id, pi) in open {
                 r.cancelled += usize::from(self.cancel(shop, id, &pi).await?);
             }
-            for (id, order_id, stripe_intent_id, due, requested) in owed {
+            for (id, order_id, stripe_intent_id, currency, due, requested) in owed {
                 let o = Owed {
                     id,
                     order_id,
                     stripe_intent_id,
+                    currency,
                     due,
                     requested,
                 };
@@ -132,6 +135,13 @@ impl Sweeper {
 
     async fn refund(&self, shop: Uuid, o: &Owed) -> Result<bool, Error> {
         let amount = o.outstanding();
+        let stripe_amount = match crate::amount::to_stripe(&o.currency, amount) {
+            Ok(a) => a,
+            Err(e) => {
+                tracing::error!(intent = o.stripe_intent_id, error = %e, "auto refund amount");
+                return Ok(false);
+            }
+        };
         let key = IdempotencyKey::new(format!("crk-refund-{}-{}", o.stripe_intent_id, o.due))
             .map_err(|e| Error::Internal(e.to_string()))?;
         let meta = HashMap::from([
@@ -141,7 +151,7 @@ impl Sweeper {
         ]);
         let res = CreateRefund::new()
             .payment_intent(o.stripe_intent_id.clone())
-            .amount(amount)
+            .amount(stripe_amount)
             .metadata(meta)
             .customize()
             .request_strategy(RequestStrategy::Idempotent(key))
@@ -192,6 +202,7 @@ mod tests {
             id: Uuid::nil(),
             order_id: Uuid::nil(),
             stripe_intent_id: "pi_x".into(),
+            currency: "USD".into(),
             due: 1000,
             requested: 300,
         };

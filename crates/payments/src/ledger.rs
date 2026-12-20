@@ -9,7 +9,7 @@ use serde::Serialize;
 use sqlx::PgPool;
 use utoipa::ToSchema;
 
-use crate::status::{IntentStatus, Transition, Txn, TxnKind, order_event};
+use crate::status::{IntentStatus, Transition, Txn, TxnKind, TxnStatus, order_event};
 
 #[derive(Debug, Clone)]
 pub struct NewIntent {
@@ -30,6 +30,8 @@ pub enum Applied {
     Duplicate,
     Stale,
     UnknownIntent,
+    /// Refund / lost dispute seen before the intent's capture: kept on the ledger, replayed by the capture.
+    Deferred,
 }
 
 /// Result of one webhook event: what changed here, and what the order state machine did.
@@ -38,6 +40,16 @@ pub struct EventResult {
     pub applied: Applied,
     pub order_event: Option<PaymentEvent>,
     pub order_outcome: Option<Outcome>,
+    /// Deferred refunds / lost disputes this capture passed on to the order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub replayed: Vec<Replayed>,
+}
+
+/// One deferred ledger row passed to the order after the capture arrived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Replayed {
+    pub event: PaymentEvent,
+    pub outcome: Outcome,
 }
 
 impl EventResult {
@@ -46,6 +58,7 @@ impl EventResult {
             applied,
             order_event: None,
             order_outcome: None,
+            replayed: Vec::new(),
         }
     }
 }
@@ -125,60 +138,154 @@ pub async fn apply_event(
         changed = true;
     }
     let mut res = EventResult::only(Applied::Stale);
+    let mut deferred = false;
     // Cumulative objects (refund/dispute running totals) can arrive out of order: an older, smaller total must
     // not roll the ledger back, or the next delta double-counts money the order already took (review: payments #1).
     let regressed = is_regression(&mut tx, t.txn.as_ref()).await?;
     if let Some(x) = t.txn.as_ref().filter(|_| !regressed) {
         let prev = upsert_txn(&mut tx, shop_id, intent_id, x).await?;
         changed |= prev != Some((x.status, x.amount_minor));
+        // delta baseline for cumulative kinds: the stored total, if it had the same status
+        let baseline = prev.filter(|(s, _)| *s == x.status).map_or(0, |(_, a)| a);
         // same status re-delivered under a new event id: only cumulative kinds can carry new money
         let ev = match prev {
             Some((s, _)) if s == x.status && !x.kind.is_cumulative() => None,
-            _ => order_event(
-                x,
-                prev.filter(|(s, _)| *s == x.status).map_or(0, |(_, a)| a),
-            ),
+            _ => order_event(x, baseline),
         };
-        let ev = match ev {
-            Some(PaymentEvent::Refunded { amount_minor }) => {
-                let rest = if x.kind == TxnKind::Dispute {
-                    settle_dispute(&mut tx, shop_id, intent_id, order_id, amount_minor, t).await?
-                } else {
-                    settle_auto_refund(&mut tx, shop_id, intent_id, order_id, amount_minor, t)
-                        .await?
-                };
-                if let Some(rest) = rest {
-                    add_order_reversed(&mut tx, intent_id, rest).await?;
+        match ev {
+            // payments gap 2: refund / lost dispute before the capture → keep it, the capture replays it
+            Some(_) if x.kind.is_cumulative() && !is_captured(&mut tx, intent_id).await? => {
+                defer(&mut tx, x, baseline).await?;
+                deferred = true;
+            }
+            Some(ev) => {
+                if let Some((ev, out)) =
+                    pass_to_order(&mut tx, shop_id, intent_id, order_id, x.kind, ev, t).await?
+                {
+                    res.order_event = Some(ev);
+                    res.order_outcome = Some(out);
                 }
-                rest.map(|rest| PaymentEvent::Refunded { amount_minor: rest })
             }
-            ev => ev,
-        };
-        if let Some(ev) = ev {
-            let out = commercerack_order::record_payment(
-                &mut tx,
-                shop_id,
-                order_id,
-                ev,
-                &t.stripe_intent_id,
-            )
-            .await?;
-            if let PaymentEvent::Captured { amount_minor } = ev
-                && !matches!(out, Outcome::Applied(_))
-            {
-                flag_refund(&mut tx, shop_id, intent_id, order_id, amount_minor, t).await?;
-            }
-            res.order_event = Some(ev);
-            res.order_outcome = Some(out);
+            None => {}
+        }
+        if matches!(x.kind, TxnKind::Sale | TxnKind::Capture) && x.status == TxnStatus::Success {
+            res.replayed = replay_deferred(&mut tx, shop_id, intent_id, order_id, t).await?;
         }
     }
     tx.commit().await.db()?;
-    res.applied = if changed {
+    res.applied = if deferred {
+        Applied::Deferred
+    } else if changed {
         Applied::Updated
     } else {
         Applied::Stale
     };
     Ok(res)
+}
+
+/// Hand one ledger-implied event to the order: refunds / lost disputes go through the auto-refund and
+/// dispute caps first; a capture the order does not take is flagged for refund. `None` when nothing
+/// reaches the order (all of it was our own auto-refund).
+async fn pass_to_order(
+    tx: &mut Tx,
+    shop_id: Id,
+    intent_id: Id,
+    order_id: Id,
+    kind: TxnKind,
+    ev: PaymentEvent,
+    t: &Transition,
+) -> Result<Option<(PaymentEvent, Outcome)>, Error> {
+    let ev = match ev {
+        PaymentEvent::Refunded { amount_minor } => {
+            let rest = if kind == TxnKind::Dispute {
+                settle_dispute(tx, shop_id, intent_id, order_id, amount_minor, t).await?
+            } else {
+                settle_auto_refund(tx, shop_id, intent_id, order_id, amount_minor, t).await?
+            };
+            let Some(rest) = rest else {
+                return Ok(None);
+            };
+            add_order_reversed(tx, intent_id, rest).await?;
+            PaymentEvent::Refunded { amount_minor: rest }
+        }
+        ev => ev,
+    };
+    let out =
+        commercerack_order::record_payment(tx, shop_id, order_id, ev, &t.stripe_intent_id).await?;
+    if let PaymentEvent::Captured { amount_minor } = ev
+        && !matches!(out, Outcome::Applied(_))
+    {
+        flag_refund(tx, shop_id, intent_id, order_id, amount_minor, t).await?;
+    }
+    Ok(Some((ev, out)))
+}
+
+/// Has Stripe reported money captured on this intent (a successful sale / capture row)?
+async fn is_captured(tx: &mut Tx, intent_id: Id) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM payment_transactions WHERE payment_intent_id = $1 \
+           AND kind IN ('sale', 'capture') AND status = 'success')",
+    )
+    .bind(intent_id)
+    .fetch_one(&mut **tx)
+    .await
+    .db()
+}
+
+/// Mark the ledger row deferred; the first deferral's baseline is kept (later totals are still unapplied).
+async fn defer(tx: &mut Tx, x: &Txn, baseline: i64) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE payment_transactions SET deferred_from_minor = COALESCE(deferred_from_minor, $3) \
+         WHERE stripe_object_id = $1 AND kind = $2",
+    )
+    .bind(&x.stripe_object_id)
+    .bind(x.kind)
+    .bind(baseline)
+    .execute(&mut **tx)
+    .await
+    .db()?;
+    tracing::info!(object = x.stripe_object_id, kind = ?x.kind, "deferred until capture");
+    Ok(())
+}
+
+/// After a capture: pass every deferred refund / lost dispute of the intent to the order, oldest first.
+async fn replay_deferred(
+    tx: &mut Tx,
+    shop_id: Id,
+    intent_id: Id,
+    order_id: Id,
+    t: &Transition,
+) -> Result<Vec<Replayed>, Error> {
+    let rows: Vec<(TxnKind, TxnStatus, i64, String, String, i64)> = sqlx::query_as(
+        "WITH d AS (SELECT id, deferred_from_minor FROM payment_transactions \
+           WHERE payment_intent_id = $1 AND deferred_from_minor IS NOT NULL) \
+         UPDATE payment_transactions p SET deferred_from_minor = NULL FROM d WHERE p.id = d.id \
+         RETURNING p.kind, p.status, p.amount_minor, p.currency::text, p.stripe_object_id, d.deferred_from_minor",
+    )
+    .bind(intent_id)
+    .fetch_all(&mut **tx)
+    .await
+    .db()?;
+    let mut out = Vec::new();
+    for (kind, status, amount_minor, currency, stripe_object_id, from) in rows {
+        let x = Txn {
+            kind,
+            status,
+            amount_minor,
+            currency,
+            stripe_object_id,
+            failure_code: None,
+        };
+        let Some(ev) = order_event(&x, from) else {
+            continue;
+        };
+        if let Some((event, outcome)) =
+            pass_to_order(tx, shop_id, intent_id, order_id, kind, ev, t).await?
+        {
+            out.push(Replayed { event, outcome });
+        }
+    }
+    Ok(out)
 }
 
 /// Splits `amount_minor` at `cap`: `(head, tail)` with `head = min(amount, cap)` and

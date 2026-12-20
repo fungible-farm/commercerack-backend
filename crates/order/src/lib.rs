@@ -671,6 +671,48 @@ pub async fn fulfill(
     emit(tx, shop_id, Topic::OrderFulfilled, id).await
 }
 
+/// Storefront payer check (payments gap 3): may this caller pay order `id`?
+/// Yes for the signed-in customer the order belongs to, or for whoever presents the order's cart id
+/// (the guest's capability, as in `GET /carts/{id}/order`) unless that cart is bound to another customer.
+/// Anything else is `NotFound`, so order ids are not an existence oracle.
+pub async fn authorize_payer(
+    tx: &mut Tx,
+    id: Uuid,
+    who: Option<Uuid>,
+    cart_capability: Option<Uuid>,
+) -> Result<(), Error> {
+    let row: Option<(Option<Uuid>, Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
+        "SELECT o.customer_id, o.cart_id, c.customer_id FROM orders o \
+         LEFT JOIN carts c ON c.id = o.cart_id WHERE o.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await
+    .db()?;
+    let (owner, cart, cart_owner) = row.ok_or(Error::NotFound)?;
+    if may_pay(owner, cart, cart_owner, who, cart_capability) {
+        Ok(())
+    } else {
+        Err(Error::NotFound)
+    }
+}
+
+/// Pure rule behind [`authorize_payer`].
+#[must_use]
+pub fn may_pay(
+    owner: Option<Uuid>,
+    cart: Option<Uuid>,
+    cart_owner: Option<Uuid>,
+    who: Option<Uuid>,
+    cart_capability: Option<Uuid>,
+) -> bool {
+    let signed_in_owner = who.is_some() && who == owner;
+    let holds_cart = cart_capability.is_some()
+        && cart_capability == cart
+        && cart_owner.is_none_or(|o| Some(o) == who);
+    signed_in_owner || holds_cart
+}
+
 /// Amount still to collect, for payment providers (`OrderAmounts` in commercerack-payments).
 /// `None` when the order cannot take payment (cancelled / voided / already paid).
 pub async fn amount_due(tx: &mut Tx, id: Uuid) -> Result<Option<Money>, Error> {
@@ -750,5 +792,31 @@ mod tests {
         assert!(!becomes_paid(S::Pending, applied(S::PartiallyPaid)));
         assert!(!becomes_paid(S::Pending, Outcome::Rejected));
         assert!(!becomes_paid(S::Pending, Outcome::Ignored));
+    }
+
+    #[test]
+    fn may_pay_rules() {
+        use super::may_pay;
+        let (alice, bob, cart) = (
+            Some(uuid::Uuid::from_u128(1)),
+            Some(uuid::Uuid::from_u128(2)),
+            Some(uuid::Uuid::from_u128(3)),
+        );
+        let other_cart = Some(uuid::Uuid::from_u128(4));
+        // signed-in owner, with or without the cart id
+        assert!(may_pay(alice, cart, alice, alice, None));
+        assert!(may_pay(alice, cart, alice, alice, cart));
+        // guest cart (unbound): the cart id is the capability, signed in or not
+        assert!(may_pay(bob, cart, None, None, cart));
+        assert!(may_pay(bob, cart, None, alice, cart));
+        // refused: id alone, wrong cart, another customer, bound cart presented by others
+        assert!(!may_pay(alice, cart, alice, None, None));
+        assert!(!may_pay(bob, cart, None, None, other_cart));
+        assert!(!may_pay(alice, cart, alice, bob, None));
+        assert!(!may_pay(alice, cart, alice, bob, cart));
+        assert!(!may_pay(alice, cart, alice, None, cart));
+        // orders without an owner / cart (admin-created) are not storefront-payable
+        assert!(!may_pay(None, None, None, None, None));
+        assert!(!may_pay(None, None, None, alice, None));
     }
 }
