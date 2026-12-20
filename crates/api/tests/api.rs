@@ -355,10 +355,12 @@ async fn browse_cart_checkout_pay_fulfill(pool: PgPool) {
         .iter()
         .filter_map(|e| e["kind"].as_str())
         .collect();
+    // 🦨 was ["placed", "payment", "fulfilled"] ("rejected manual txn rolls back"); PR 6 follow-up: the
+    // rejected over-refund keeps its timeline (audit) entry, state unchanged (rejected_payment_event_keeps_audit_record)
     assert_eq!(
         kinds,
-        ["placed", "payment", "fulfilled"],
-        "rejected manual txn rolls back"
+        ["placed", "payment", "payment", "fulfilled"],
+        "rejected manual txn keeps its audit entry"
     );
     let (s, _) = t
         .call(
@@ -1843,7 +1845,7 @@ async fn register_over_guest_email_does_not_expose_orders(pool: PgPool) {
     assert_eq!(s, StatusCode::OK);
 }
 
-/// Review B2: production logs in as a non-superuser (member of crk_app + crk_relay). Staff bearer
+/// Review B2: production logs in as a non-superuser (member of crk_app + crk_relay + crk_platform). Staff bearer
 /// auth must not read RLS-forced tables outside a tenant tx (superuser test pools hid this).
 #[sqlx::test(migrator = "MIGRATOR")]
 #[ignore = "needs DATABASE_URL"]
@@ -1855,7 +1857,7 @@ async fn non_superuser_login_role_serves_admin_and_checkout(pool: PgPool) {
     .execute(&pool)
     .await
     .expect("role");
-    sqlx::query("GRANT crk_app, crk_relay TO crk_test_login")
+    sqlx::query("GRANT crk_app, crk_relay, crk_platform TO crk_test_login")
         .execute(&pool)
         .await
         .expect("grant");
@@ -2765,4 +2767,223 @@ async fn fulfilled_order_cannot_be_cancelled(pool: PgPool) {
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
     let (_, committed) = t.available(&tok, &small).await;
     assert_eq!(committed, 0, "shipped stock not double-counted");
+}
+
+/// (available, committed) at `loc` for `variant`.
+async fn level_at(t: &T, tok: &str, variant: &str, loc: &str) -> (i64, i64) {
+    let (s, v) = t
+        .call(
+            "GET",
+            &format!("/admin/api/v1/variants/{variant}/inventory"),
+            None,
+            Some(tok),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let l = v["levels"]
+        .as_array()
+        .expect("levels")
+        .iter()
+        .find(|l| l["location_id"] == loc)
+        .unwrap_or_else(|| panic!("no level at {loc}: {v}"));
+    (
+        l["available"].as_i64().expect("a"),
+        l["committed"].as_i64().expect("c"),
+    )
+}
+
+/// PR 6 follow-up: stock at any active location is sellable; checkout draws from the default location
+/// first, then the others, and cancel / fulfill give back where the order drew from. Inactive
+/// locations are not sellable.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn sellable_stock_spans_active_locations(pool: PgPool) {
+    let t = T::new(pool).await;
+    let tok = t.admin("shop-a").await;
+    let p = t.product(&tok).await;
+    let medium = p["variants"][1]["id"].as_str().expect("v").to_owned(); // stock 1 at default
+    let (s, locs) = t
+        .call("GET", "/admin/api/v1/locations", None, Some(&tok), None)
+        .await;
+    assert_eq!(s, StatusCode::OK, "{locs}");
+    let home = locs[0]["id"].as_str().expect("default").to_owned();
+    let (s, w) = t
+        .call(
+            "POST",
+            "/admin/api/v1/locations",
+            None,
+            Some(&tok),
+            Some(json!({"name": "Warehouse"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{w}");
+    let wh = w["id"].as_str().expect("id").to_owned();
+    let (s, v) = t
+        .call(
+            "PUT",
+            &format!("/admin/api/v1/variants/{medium}/inventory"),
+            None,
+            Some(&tok),
+            Some(json!({"location_id": wh, "available": 3})),
+        )
+        .await;
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "level created at a non-default location: {v}"
+    );
+    let (s, v) = t
+        .call(
+            "POST",
+            &format!("/admin/api/v1/variants/{medium}/inventory/adjustments"),
+            None,
+            Some(&tok),
+            Some(json!({"location_id": uuid::Uuid::now_v7(), "delta": 1, "reason": "received"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "unknown location: {v}");
+
+    let cart = t.cart("a.test", None, &medium, 4).await;
+    let (s, o) = t
+        .call(
+            "POST",
+            &format!("/storefront/api/v1/carts/{cart}/checkout"),
+            Some("a.test"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(
+        s,
+        StatusCode::CREATED,
+        "4 = 1 (default) + 3 (warehouse): {o}"
+    );
+    assert_eq!(level_at(&t, &tok, &medium, &home).await, (0, 1));
+    assert_eq!(level_at(&t, &tok, &medium, &wh).await, (0, 3));
+    let oid = o["id"].as_str().expect("id");
+    let (s, c) = t
+        .call(
+            "POST",
+            &format!("/admin/api/v1/orders/{oid}/cancel"),
+            None,
+            Some(&tok),
+            Some(json!({"reason": "customer"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{c}");
+    assert_eq!(level_at(&t, &tok, &medium, &home).await, (1, 0));
+    assert_eq!(
+        level_at(&t, &tok, &medium, &wh).await,
+        (3, 0),
+        "back where it came from"
+    );
+
+    // fulfillment ships from the locations the order drew from
+    let cart = t.cart("a.test", None, &medium, 3).await;
+    let (s, o) = t
+        .call(
+            "POST",
+            &format!("/storefront/api/v1/carts/{cart}/checkout"),
+            Some("a.test"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{o}");
+    let oid = o["id"].as_str().expect("id");
+    let (s, f) = t
+        .call(
+            "POST",
+            &format!("/admin/api/v1/orders/{oid}/fulfill"),
+            None,
+            Some(&tok),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{f}");
+    assert_eq!(level_at(&t, &tok, &medium, &home).await, (0, 0));
+    assert_eq!(level_at(&t, &tok, &medium, &wh).await, (1, 0));
+
+    // an inactive location's stock is not sellable
+    sqlx::query("UPDATE locations SET active = false WHERE id = $1::uuid")
+        .bind(&wh)
+        .execute(&t.pool)
+        .await
+        .expect("deactivate");
+    let (s, pv) = t
+        .call(
+            "GET",
+            &format!(
+                "/storefront/api/v1/products/{}",
+                p["handle"].as_str().expect("h")
+            ),
+            Some("a.test"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{pv}");
+    let sellable = pv["variants"]
+        .as_array()
+        .expect("variants")
+        .iter()
+        .find(|v| v["id"] == medium.as_str())
+        .expect("medium")
+        .clone();
+    assert_eq!(
+        sellable["available"], 0,
+        "inactive warehouse not counted: {sellable}"
+    );
+}
+
+/// PR 6 follow-up: a rejected manual transaction answers 409 but its timeline (audit) entry stays.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn rejected_payment_event_keeps_audit_record(pool: PgPool) {
+    let t = T::new(pool).await;
+    let tok = t.admin("shop-a").await;
+    let p = t.product(&tok).await;
+    let small = p["variants"][0]["id"].as_str().expect("v").to_owned();
+    let cart = t.cart("a.test", None, &small, 1).await;
+    let (s, o) = t
+        .call(
+            "POST",
+            &format!("/storefront/api/v1/carts/{cart}/checkout"),
+            Some("a.test"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{o}");
+    let oid = o["id"].as_str().expect("id");
+    let (s, e) = t
+        .call(
+            "POST",
+            &format!("/admin/api/v1/orders/{oid}/transactions"),
+            None,
+            Some(&tok),
+            Some(json!({"event": {"type": "refunded", "amount_minor": 100}, "reference": "nothing paid"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{e}");
+    let (s, g) = t
+        .call(
+            "GET",
+            &format!("/admin/api/v1/orders/{oid}"),
+            None,
+            Some(&tok),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{g}");
+    assert_eq!(g["financial_status"], "pending", "state unchanged");
+    let rejected: Vec<&Value> = g["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .filter(|e| e["kind"] == "payment" && e["data"]["outcome"] == "rejected")
+        .collect();
+    assert_eq!(rejected.len(), 1, "audit record kept: {g}");
+    assert_eq!(rejected[0]["data"]["reference"], "manual:nothing paid");
 }
