@@ -54,13 +54,15 @@ This creates a `platform_policy` module: one pure function `can(capability, plat
 The owner's flow: upload a rigged `.glb`, and get back a self-assembly kit (3D-printed and laser-cut parts, PCB, motors). What JLCPCB actually offers, verified 2026-12-20:
 - **JLC3DP API.** A Pricing API, plus an Ordering API (upload, quote, order, status) that is **partner-gated by monthly volume**; apply via support@jlcpcb.com. Formats are **STL/STEP/OBJ/3MF, not GLB**. ([JLC3DP API](https://jlc3dp.com/help/article/JLC3DP-API))
 - **PCB/PCBA** has a separate API (api.jlcpcb.com). **Laser cutting and CNC: no API found.**
-- So "glb → kit" is **our pipeline**, not a JLCPCB service:
-  1. glb → part meshes → 3MF/STL (Blender headless or `trimesh`).
-  2. Armature → motor/servo placement → a KiCad template PCB.
-  3. BOM → JLC orders.
-- That is M11+ research. Until then, twin orders are **manual fulfillment**: a Stripe order with `fulfillment = jlc_manual`, plus an admin task.
+- **Correction (owner):** JLCPCB has a **private, custom GLB → kit service**. It was demonstrated at their booth at APEC 2026 (Shenzhen, HQB) and is not in the public docs; the owner has a direct contact. Integration terms, API shape and pricing are to be obtained from them (Q20).
+- **Shape:** a `TwinFabricator` trait (`quote(glb_ref, options)`, `submit(order)`, `status(id)`), with these adapters:
+  - `jlc_custom` (the private API, once the contract exists)
+  - `jlc3dp` (public API: STL/3MF parts)
+  - `manual` (admin task; the default until a contract exists)
+- **Our side** (we are building the simulator anyway): the rigged `.glb` lives in zot next to the critter (§4a). Simulator-side validation (rig → servo count and placement, part split, printability) runs before quoting, so a fabricator only receives validated input. The pipeline is shared with the simulator rather than built twice.
+- A twin order is a Stripe order line with `fulfillment = twin` and a `fabricator` reference. Status comes back by polling `status()` in the worker tick, or through a webhook if the custom API offers one.
 
-### 0.4 Amazon Appstore (Fire tablets / Fire TV): can be added, with limits
+## 0.4 Amazon Appstore (Fire tablets / Fire TV): can be added, with limits
 
 Facts checked 2026-12-20:
 - Amazon **shut its Appstore on regular Android phones on 2025-08-20**. The Appstore remains on **Fire tablets and Fire TV** (Fire OS, which is Android-based). ([TechCrunch](https://techcrunch.com/2025/02/20/amazon-is-shutting-down-its-app-store-on-android/))
@@ -608,7 +610,7 @@ secret-put env name file:      # put a secret value out-of-band (never in tfstat
 | M8 | `crates/lambda` + `infra/` modules: dev stack, then the prod shared backend with stores `sh0p.aws.promptexecution.com` → `sh0p.app4.dog` (Apple sandbox) → `shop.app4.dog` (Apple production). SPIRE svidstore + per-fn secrets | T-lambda green; `tofu plan` clean in CI; sandbox `TEST` notification reaches `sh0p.app4.dog`; SVID rotation drill passes |
 | M9 | Critter OCI ownership (§4a), claim codes (phygital), price translation layer (§4.1) | T-critter, T-price green; a phygital claim unlocks the critter in a TestFlight build |
 | M10 | FURT loyalty ledger + redeem (§4b) | T-loyalty green |
-| M11 | `platform_policy` (§0.2), NFT mint via `ChainAnchor` (`subxt`), twin orders (manual JLC fulfillment) | T-policy green; mint on testnet (Paseo/Westend) |
+| M11 | `platform_policy` (§0.2), NFT mint via `ChainAnchor` (`subxt`), `TwinFabricator` (manual → jlc_custom) | T-policy green; mint on testnet (Paseo/Westend) |
 | M12 | `stores` generalization + Amazon provider (RVS/RTN), Fire OS build flavor | T-amazon (fixtures: RTN SNS envelope, RVS responses via wiremock, `betaProductTransaction` routing) green; Live App Testing purchase reaches the test store |
 | M7 (opt) | Multiseat, bundles (sandbox only today), upstream `bundleItems/details` PR | Upstream PR link |
 
@@ -658,7 +660,7 @@ The review bar for every PR is the same: draft PR, then review-council, gauntlet
 - ~~**Q14.**~~ **Resolved:** FURT is an internal points ledger with an adapter trait. Earn and conversion rates are set per shop.
 - **Q17.** Partly resolved: critters are NFTs. Still wanted: the "app4.dog" or "crypt0" notes.
 - **Q19.** Which chain/pallet: Polkadot Asset Hub `nfts`, or a specific Kusama parachain (from the notes)?
-- **Q20.** Phygital twin pipeline: apply for the JLC3DP Ordering API now (volume-gated), or start with manual fulfillment?
+- **Q20.** JLCPCB custom GLB → kit service: get API docs, auth, quote/status model, webhook support, minimum order volume and IP/NDA terms from the owner's contact. `manual` stays until then.
 - **Q18.** Storefront currencies the ECB doesn't publish: disable them, or add a secondary feed?
 - **Q21.** Amazon pricing: one SKU per critter (bulk upload), or price-tier SKUs with the critter chosen server-side?
 - **Q22.** Amazon's NFT/tokenized-asset policy: confirm with Amazon before enabling NFT unlocks on Fire.
