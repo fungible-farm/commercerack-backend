@@ -1,6 +1,6 @@
 # Apple Advanced Commerce API (ACA): implementation candidate plan
 
-Status: **PLAN, not built.** Apple docs were checked on 2026-12-20, against ACA 1.3 (2026-11-17), which added V2 request types and multiseat.
+Status: **PLAN, not built.** Rev 2 (2026-12-20): single store, AWS Lambda + Terraform + SPIRE deployment (§7a). Apple docs were checked on 2026-12-20, against ACA 1.3 (2026-11-17), which added V2 request types and multiseat.
 Scope: `commercerack-backend` server side. iOS/Godot/Capacitor client work is listed only where the server depends on it.
 Conventions are the ones the repo already uses: `i64` minor units, uuid v7, `shop_id` + RLS via `commercerack_db::tenant_tx`, axum + utoipa, `#[sqlx::test] #[ignore]`, apalis jobs, and `commercerack_order::record_payment`.
 
@@ -192,7 +192,7 @@ Ordering: an event only changes an entitlement when its `signedDate` is later th
 
 - **Ops** follow a fixed sequence:
   1. The admin route inserts an `appstore_ops` row with a new `request_reference_id`.
-  2. An apalis job calls Apple through `governor`.
+  2. A worker tick (apalis in the container, the EventBridge-driven `crk-worker` on Lambda, §7a.1) claims the row and calls Apple through `governor`.
   3. A timeout or retryable error retries with the **same** id.
   4. Any other error marks the op `failed`, with `errorCode` saved.
   5. The result is confirmed by the notification that follows, not by the HTTP 200.
@@ -207,15 +207,121 @@ Ordering: an event only changes an entitlement when its `signedDate` is later th
 |---|---|
 | `APPSTORE_ISSUER_ID` | From App Store Connect → Users and Access → Integrations → **In-App Purchase** |
 | `APPSTORE_KEY_ID` | IAP key id (`kid`) |
-| `APPSTORE_PRIVATE_KEY_FILE` | Path to the .p8 (container secret mount). 🚩 Never put it in env, logs or the repo. `Debug` is redacted |
+| `APPSTORE_PRIVATE_KEY_FILE` / `APPSTORE_PRIVATE_KEY_SECRET_ARN` | .p8 as a container secret mount, or a Secrets Manager ARN on Lambda (read once at init). Exactly one must be set. 🚩 Never put the key itself in env, logs, tfstate or the repo. `Debug` is redacted |
 | `APPSTORE_BUNDLE_ID` | Must match the `bid` claim and the notification `bundleId` |
 | `APPSTORE_APP_APPLE_ID` | Required to verify production notifications |
 | `APPSTORE_ENVIRONMENT` | `sandbox` or `production`; picks the host |
 | `APPSTORE_ROOT_CERTS_DIR` | Apple Root CA G3 (DER). Shipped in the image, with its SHA-256 pinned in a test |
 | `APPSTORE_ONLINE_CHECKS` | OCSP on (default) or off (tests) |
 | `APPSTORE_API_BASE` | Override for wiremock |
+| `CRK_DB_SVID_SECRET_ARN` | Option B (§7a.2): SVID + key + bundle for DB mTLS; sqlx `PgConnectOptions::ssl_client_cert_from_pem` |
 
-The routes are mounted only when the key file is set, the same way Stripe works. Multi-tenant (M6): `appstore_apps` gains a `key_ref` that points to a secret-store entry. Private keys are never stored in Postgres.
+The signer routes are mounted only when a key source is set, the same way Stripe works. Single store (Q2 resolved), so `appstore_apps` holds one row per environment and the shop_id/RLS model stays for future tenants. Private keys are never stored in Postgres.
+
+## 7a. Deployment: AWS Lambda, Terraform (OpenTofu), SPIRE
+
+Decided by the owner on 2026-12-20: one store, two environments, hosted on AWS Lambda, managed as IaC with workload identity from SPIRE.
+
+| Env | Host | Apple environment | Apple notification URL (App Store Connect) |
+|---|---|---|---|
+| `prod` | `shop.app4.dog` | Production | Production Server URL → `https://shop.app4.dog/webhooks/appstore/{shop_id}` |
+| `dev` (next) | `sh0p.aws.app4.dog` | Sandbox | Sandbox Server URL → `https://sh0p.aws.app4.dog/webhooks/appstore/{shop_id}` |
+
+**Apple registration (M0).** App Store Connect has two notification URLs per app: Production and Sandbox. That means **one bundle ID can serve both environments**, with sandbox traffic going to dev and production traffic going to prod. ACA approval is per app, so:
+- With **one bundle ID** (recommended), the single ACA request lists both hosts, and the generic product IDs are created once.
+- With a **separate dev bundle ID** (for example `dog.app4.shop.dev`, needed only if a dev build is distributed as its own app), you file a **second ACA request**, create a second set of generic product IDs, and the dev app gets its own `app_apple_id`. See Q7.
+- In both cases, use **one IAP key per environment**. Keys are team-level, so a leaked dev key can't sign prod requests. Revoke a key by deleting it in App Store Connect.
+- Stripe/Apple Pay: register **both** domains as payment method domains (`just payments-register-domain`).
+
+### 7a.1 Lambda shape
+
+Rust on `provided.al2023`, arm64, built with `cargo lambda build --release --arm64`.
+- `lambda_http` 1.2.x runs the existing axum `Router` unchanged. A new thin `crates/lambda` binary calls `lambda_http::run(app)`.
+- The axum app is the same code that `commercerack serve` runs, so local and container behaviour stay identical.
+
+| Function | Trigger | Routes / job | Secrets it may read (IAM) |
+|---|---|---|---|
+| `crk-api` | API Gateway HTTP API (custom domain, ACM cert) | `/storefront/*`, `/admin/*` (including the ACA request signer) | DB credential/SVID, **IAP key**, Stripe keys |
+| `crk-webhooks` | Same API, routes `/webhooks/*` | Apple Notifications V2 + Stripe webhooks | DB credential/SVID, Stripe webhook secret. **No IAP key**: verification needs only Apple's root certs, which ship in the bundle |
+| `crk-worker` | EventBridge Scheduler (every 1 min) | One bounded tick: drain `appstore_ops` (queued → Apple), Stripe sweep, ACA reconcile sweep, outbox relay | DB credential/SVID, IAP key, Stripe secret key |
+
+Notes:
+- **No apalis on Lambda.** A worker process that runs and polls forever doesn't fit. Ops are rows in `appstore_ops`, and each worker tick claims a batch (`FOR UPDATE SKIP LOCKED`) and processes it. The `governor` limits apply within each tick, and `reserved_concurrency = 1` on `crk-worker` keeps the 5/s cap global. The container/`commercerack worker` path keeps apalis; the tick fn is shared.
+- **Cold start.**
+  - Rust init is typically tens of ms.
+  - The DB pool is created with `connect_lazy` and `max_connections` of 2 per instance.
+  - Secrets and the SVID are fetched once at init and cached until the TTL, using the AWS Parameters and Secrets Lambda Extension.
+  - The Apple bearer JWT is cached per instance.
+  - Apple's webhook timeout is generous and it retries in production, so `crk-webhooks` needs no provisioned concurrency. Add it to `crk-api` only if p99 latency on the storefront demands it.
+  - SnapStart: UNVERIFIED for `provided.al2023`; not relied on.
+- **Webhook body.** API Gateway HTTP API (payload v2) passes the raw body. The Stripe signature check needs the exact bytes, so keep `isBase64Encoded` handling in `lambda_http` and add no body transform.
+- **Concurrency cap.** Reserved concurrency on each function bounds the total DB connections to (sum of concurrency) × 2.
+
+### 7a.2 Postgres from Lambda
+
+Lambda runs in private subnets in the DB's VPC. It has no NAT for DB traffic, and a NAT or VPC endpoints for Apple, Stripe and Secrets Manager egress.
+
+| Option | Pooling | Auth | SPIRE role |
+|---|---|---|---|
+| **A. RDS/Aurora PostgreSQL + RDS Proxy** | RDS Proxy | IAM DB auth token (15 min, from the function's role) | None for the DB hop. RDS does not support client-cert auth |
+| **B. Self-managed Postgres 17 (EC2/EKS) + PgBouncer ≥ 1.21** (prepared statements in transaction mode) | PgBouncer | **mTLS with the X.509-SVID**: `hostssl … cert clientname=DN map=spiffe`, where `pg_ident` maps the SVID subject to a role | Direct |
+
+**Recommendation: B for SPIRE end-to-end identity, A for less ops.** Q6.
+
+⚠️ Risks to verify before committing:
+- With A, verify whether sqlx's prepared statements cause RDS Proxy **pinning**. If they do, the proxy holds one DB connection per client session, which removes the pooling benefit.
+- With B, Postgres cert auth matches CN/DN, not the URI SAN. SPIRE registration entries must set an X.509 subject (`-x509SVIDTTL`, `subject` via the entry's DNS name or CN template), and the mapping must be tested.
+- RLS needs `SET LOCAL` within a transaction. Both poolers must run in **transaction** mode; `tenant_tx` already scopes it.
+
+### 7a.3 SPIRE workload identity
+
+No SPIRE agent runs inside Lambda, so SVIDs are **pushed** to the function instead ([SPIFFE serverless pattern](https://spiffe.io/blog/2021-12-20-enabling-authenticated-communication-for-serverless-workloads-with-spire/)).
+
+```mermaid
+flowchart LR
+  S[SPIRE Server<br/>trust domain app4.dog] --> A[SPIRE Agent<br/>EC2/EKS, svidstore aws_secretsmanager]
+  A -- X.509-SVID per entry, rotated --> SM[(Secrets Manager<br/>spire-svid/{env}/{fn}, KMS CMK)]
+  SM -- Parameters and Secrets extension, cached --> L[crk-api / crk-webhooks / crk-worker]
+  L -- mTLS SVID --> PG[(Postgres via PgBouncer)]
+  L -- IAM role --> K[(Secrets Manager: IAP .p8, Stripe)]
+```
+
+The flow, step by step:
+1. **SPIFFE IDs** are `spiffe://app4.dog/{env}/lambda/{fn}`, for example `spiffe://app4.dog/prod/lambda/crk-webhooks`.
+2. **Registration entries** are created with `-storeSVID` and the selectors `aws_secretsmanager:secretname:spire-svid/{env}/{fn}` and `aws_secretsmanager:region:…`. Each environment gets its own entries.
+3. **The SPIRE agent** runs the `svidstore "aws_secretsmanager"` plugin. Its IAM role can only `PutSecretValue` / `CreateSecret` under `spire-svid/*`.
+4. **Each Lambda's execution role** can `GetSecretValue` on **its own** `spire-svid/{env}/{fn}` and nothing else, so a function is entitled to exactly one SVID.
+5. **Rotation.** The agent re-pushes before expiry. The function re-reads when the extension's cache TTL (≤ ¼ of the SVID TTL) runs out, and reconnects the DB pool when the certificate changes.
+6. **What uses the SVID:**
+   - DB mTLS (option B).
+   - Service-to-service calls to any non-AWS internal service, which verify against the SPIRE trust bundle.
+   - The function's own Apple and Stripe secrets are still read with the IAM role. AWS IAM is the authority on AWS resources, and SPIRE does not front Secrets Manager.
+7. **Terraform/CI:** GitHub Actions deploys through OIDC → IAM role. Optional: the operator workstation and CI get AWS credentials from SVIDs through **IAM Roles Anywhere** (trust anchor = SPIRE upstream CA, `aws-spiffe-workload-helper`).
+8. **Watch:** AWS IAM "agent and workload identity" (SPIFFE, in preview since 2026-12-04) currently covers EKS and AgentCore, **not Lambda**. If Lambda support arrives, it could replace the svidstore push. Re-evaluate at M8.
+
+🚩 An SVID stored in Secrets Manager is a bearer credential while it is valid. Keep the TTL short (≤ 1 h), encrypt with a per-env KMS CMK, use one secret per function, and have CloudTrail alert on any `GetSecretValue` from a principal that isn't the matching function role.
+
+### 7a.4 Terraform layout (OpenTofu ≥ 1.10)
+
+```
+infra/
+  modules/
+    crk-network/        # VPC lookups, SGs, VPC endpoints (secretsmanager, logs, sts)
+    crk-db/             # option A: aurora-pg + rds-proxy | option B: pg + pgbouncer (or data source to existing)
+    crk-secrets/        # KMS CMK, secrets: appstore-iap-key, stripe-*, db; spire-svid/* placeholders
+    crk-lambda/         # function + role + log group + alarms + reserved concurrency (for_each over fns)
+    crk-http/           # API Gateway HTTP API, routes, custom domain, ACM, Route53 record
+    crk-schedule/       # EventBridge Scheduler → crk-worker
+    spire-svidstore/    # IAM policy for the SPIRE agent; registration entries (spire-server CLI via terraform_data, UNVERIFIED provider)
+  envs/
+    dev/   main.tf (domain = "sh0p.aws.app4.dog", apple_env = "sandbox")   backend: s3 + use_lockfile
+    prod/  main.tf (domain = "shop.app4.dog",     apple_env = "production") backend: s3 + use_lockfile
+```
+
+- The bundle zip is the only artifact (`target/lambda/*/bootstrap.zip`). Terraform consumes the zip path, and the hash triggers the update.
+- Secrets *values* are **never** in tfstate: Terraform creates empty secrets, and values are put out-of-band (`just secret-put`). The state bucket is versioned and encrypted.
+- Prod `apply` only runs through CI on a tag, with a manual approval environment. Dev `apply` runs on merge to the integration branch.
+- Per-env Apple variables come from the Terraform environment and reach the function as environment variables. They are not secret: `APPSTORE_BUNDLE_ID`, `APPSTORE_APP_APPLE_ID`, `APPSTORE_ENVIRONMENT`, `APPSTORE_KEY_ID`, `APPSTORE_ISSUER_ID`.
 
 ## 8. Test plan (TDD, right side of the V)
 
@@ -234,7 +340,9 @@ Write each test first and keep it failing until its milestone lands. DB tests us
 | T-http | axum + sqlx | `/appstore/requests` returns 404, 409 or 422; another shop's variant is invisible; webhook `{shop_id}` mismatched with bundleId gives 400 |
 | T-ops | wiremock | 429 with `Retry-After` ms is honoured; a retryable 500 reuses the same `requestReferenceId`; a non-retryable error marks the op `failed`; `governor` caps at 5/s |
 | T-reconcile | wiremock + sqlx | A missed notification is recovered from the history replay |
-| T-config | unit | Missing or invalid key leaves the routes unmounted; `Debug` hides the key |
+| T-config | unit | Missing or invalid key leaves the routes unmounted; `Debug` hides the key; FILE and SECRET_ARN are mutually exclusive |
+| T-lambda | unit | `lambda_http` request fixtures (API Gateway v2, including base64 bodies) through the same `Router`: webhook raw bytes preserved, routes reach the same handlers as `serve`. Worker tick is bounded and idempotent under two concurrent invocations (`SKIP LOCKED`) |
+| T-infra | CI | `tofu fmt -check`, `tofu validate`, `tflint`, and `checkov` or `trivy config` on `infra/`; `tofu plan` per env with no secret values in the plan |
 | Sandbox E2E | manual checklist | Sandbox Apple ID: one-time charge, subscribe, modify (add-on), cancel, revoke, refund with `SIMULATE_REFUND_DECLINE`, `POST notifications/test`. ⚠️ Xcode StoreKit config files reportedly can't test ACA ([forum](https://developer.apple.com/forums/thread/833085)), so use sandbox or TestFlight |
 
 `cargo-mutants`: add `crates/appstore/src/{money,request,notify,entitle}.rs` to `mutants_files`, and `ledger,ops,http` to `mutants_db_files`.
@@ -250,19 +358,28 @@ appstore-test-notification:    # ask Apple to send TEST to the configured URL
     cargo run -p commercerack-server -- appstore test-notification
 appstore-replay since="24h":   # notification-history replay (same as sweep)
     cargo run -p commercerack-server -- appstore replay --since {{since}}
+lambda-build:                  # arm64 bootstrap zips for crk-api / crk-webhooks / crk-worker
+    cargo lambda build --release --arm64 -p commercerack-lambda --output-format zip
+tf-plan env="dev":             # env ∈ dev|prod
+    tofu -chdir=infra/envs/{{env}} init -input=false && tofu -chdir=infra/envs/{{env}} plan -input=false
+tf-apply env="dev":            # prod only through CI with approval
+    tofu -chdir=infra/envs/{{env}} apply -input=false
+secret-put env name file:      # put a secret value out-of-band (never in tfstate)
+    aws secretsmanager put-secret-value --secret-id crk/{{env}}/{{name}} --secret-binary fileb://{{file}}
 ```
 
 ## 10. Milestones
 
 | M | Deliverable | Exit criteria |
 |---|---|---|
-| M0 | Owner decisions Q1–Q4. ACA form + Addendum filed. Generic product IDs created (`{bundle}.aca.generic.consumable`, `.aca.generic.subscription`). Crate spike for TLS/crypto feature compatibility | Spike notes in `docs/review-log.md` |
+| M0 | Owner decisions Q1, Q3–Q7. ACA form + Addendum filed. Generic product IDs created (`{bundle}.aca.generic.consumable`, `.aca.generic.subscription`). Crate spike for TLS/crypto feature compatibility | Spike notes in `docs/review-log.md` |
 | M1 | Crate skeleton, `config`, `money`, `request`, `sign` | T-milli, T-price, T-sign and T-config green; mutants 0 missed |
 | M2 | Migration, `verify`, `notify`, `entitle`, `ledger`, webhook route | T-verify, T-notify, T-fsm, T-dedup and T-db green; RLS guard green |
 | M3 | `/appstore/requests` one-time charge, order integration, entitlement read | T-http green; sandbox one-time charge E2E |
 | M4 | Subscriptions: create, modify (add-ons), reactivate, cancel, revoke | Sandbox subscription E2E |
 | M5 | Refund, consumption, changePrice/changeMetadata/migrate, ops queue | T-ops green |
-| M6 | Reconciliation sweep, per-shop `appstore_apps` + `key_ref`, admin UI hooks | T-reconcile green; 2-shop isolation test |
+| M6 | Reconciliation sweep, admin UI hooks | T-reconcile green |
+| M8 | `crates/lambda` + `infra/` modules, dev env live at `sh0p.aws.app4.dog` (sandbox), then prod `shop.app4.dog`. SPIRE svidstore + per-fn secrets | T-lambda green; `tofu plan` clean in CI; sandbox `TEST` notification reaches dev; SVID rotation drill passes |
 | M7 (opt) | Multiseat, bundles (sandbox only today), upstream `bundleItems/details` PR | Upstream PR link |
 
 The review bar for every PR is the same: draft PR, then review-council, gauntlet and mutants, then owner sign-off.
@@ -280,15 +397,23 @@ The review bar for every PR is the same: draft PR, then review-council, gauntlet
 | Out-of-order or missing notifications (no sandbox retries) | `signedDate` FSM plus history sweep |
 | Price change after the customer has been notified is blocked; India price increases unsupported | Surface `errorCode` to admin; no auto-retry |
 | Stale `consistencyToken` → `InvalidConsistencyTokenError` | Always read the latest renewal info first |
-| Key leak | File mount, redacted `Debug`, no DB storage |
+| Key leak | Secrets Manager + KMS, IAP key readable only by `crk-api`/`crk-worker`, one key per env, redacted `Debug`, no DB or tfstate storage |
+| Lambda DB connection storms | `connect_lazy`, pool max 2, reserved concurrency, PgBouncer/RDS Proxy |
+| RDS Proxy pinning with sqlx prepared statements (option A) | Spike in M8; fall back to option B |
+| SVID in Secrets Manager is a bearer credential | ≤ 1 h TTL, per-fn secret + KMS, CloudTrail alert |
+| SPIRE agent down → SVIDs expire → DB auth fails | Two agents (HA), alarm when the SVID's remaining TTL < 50% |
 
 ## 12. Open questions (owner)
 
 - **Q1.** Which App4.Dog digital product justifies ACA (subscription + add-ons, or a large catalog)? Or is plain IAP enough?
-- **Q2.** Single app via env (M1–M5), with multi-shop ACA deferred to M6. OK?
+- ~~**Q2.**~~ **Resolved 2026-12-20:** single store; envs `shop.app4.dog` (prod) and `sh0p.aws.app4.dog` (dev/next); AWS Lambda via Terraform; SPIRE identity (§7a).
 - **Q3.** Do prices follow Apple price points per currency (recommended) or shop prices converted on the fly?
 - **Q4.** Should ACA purchases appear as regular orders (recommended, for reporting) or only as entitlements?
 - **Q5.** Should consumption info be sent on `CONSUMPTION_REQUEST`? It needs a policy on what "consumed" means for training content.
+
+- **Q6.** DB: option A (RDS/Aurora + RDS Proxy, IAM auth) or option B (self-managed PG + PgBouncer, SVID mTLS)? B is recommended if SPIRE must cover the DB hop.
+- **Q7.** One bundle ID with Sandbox URL → dev and Production URL → prod (recommended, one ACA request), or a separate dev bundle ID (two ACA requests)?
+- **Q8.** Where do the SPIRE server and agent run (existing EKS/EC2 or new)? This decides the `spire-svidstore` module target.
 
 ## Sources
 
@@ -299,3 +424,7 @@ The review bar for every PR is the same: draft PR, then review-council, gauntlet
 - https://developer.apple.com/documentation/appstoreservernotifications (notificationtype, subtype, responding-to-app-store-server-notifications)
 - https://developer.apple.com/documentation/appstoreserverapi (jwstransactiondecodedpayload, jwsrenewalinfodecodedpayload, generating-json-web-tokens-for-api-requests)
 - https://crates.io/crates/app-store-server-library, https://pypi.org/project/app-store-server-library/
+- https://docs.aws.amazon.com/lambda/latest/dg/rust-http-events.html, https://docs.rs/crate/lambda_http/1.2.1
+- https://spiffe.io/blog/2021-12-20-enabling-authenticated-communication-for-serverless-workloads-with-spire/ (svidstore push model)
+- https://pkg.go.dev/github.com/spiffe/aws-spiffe-workload-helper (IAM Roles Anywhere with SVIDs)
+- https://www.unite.ai/aws-iam-previews-spiffe-identities-for-ai-agents-and-workloads/ (AWS IAM workload identity preview, 2026-12-04)
