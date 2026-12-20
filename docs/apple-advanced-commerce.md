@@ -1,6 +1,6 @@
 # Apple Advanced Commerce API (ACA): implementation candidate plan
 
-Status: **PLAN, not built.** Rev 7: critters are NFTs, platform matrix, phygital twins. Rev 6: FURT, ECB, Polkadot extension point, crowdsourcing deferred. Rev 5: SPIRE on servers, zot, cost audit. Rev 4 (2026-12-20): critters as signed OCI artifacts, phygital, FURT loyalty, FX price layer. Rev 3: multi-store shared PromptExecution backend on AWS Lambda + Terraform + SPIRE (§7a). Apple docs were checked on 2026-12-20, against ACA 1.3 (2026-11-17), which added V2 request types and multiseat.
+Status: **PLAN, not built.** Rev 8: Amazon Appstore (Fire). Rev 7: critters are NFTs, platform matrix, phygital twins. Rev 6: FURT, ECB, Polkadot extension point, crowdsourcing deferred. Rev 5: SPIRE on servers, zot, cost audit. Rev 4 (2026-12-20): critters as signed OCI artifacts, phygital, FURT loyalty, FX price layer. Rev 3: multi-store shared PromptExecution backend on AWS Lambda + Terraform + SPIRE (§7a). Apple docs were checked on 2026-12-20, against ACA 1.3 (2026-11-17), which added V2 request types and multiseat.
 Scope: `commercerack-backend` server side. iOS/Godot/Capacitor client work is listed only where the server depends on it.
 Conventions are the ones the repo already uses: `i64` minor units, uuid v7, `shop_id` + RLS via `commercerack_db::tenant_tx`, axum + utoipa, `#[sqlx::test] #[ignore]`, apalis jobs, and `commercerack_order::record_payment`.
 
@@ -37,6 +37,7 @@ App4.Dog fit (Q1 resolved): a **large catalog of critters** (model 1, one-time c
 **What Apple 3.1.1 means.** The quoted text: *"Apps may allow users to view their own NFTs, provided that NFT ownership does not unlock features or functionality within the app."* In practice, the iOS app may not check a wallet or chain and then turn something on because of what it finds. It may still sell NFT **services** (minting, listing, transferring) through IAP. And something bought through IAP/ACA may unlock features, because then the **App Store purchase** does the unlocking, not the token.
 
 | Capability | iOS | Android (Google Play) | Web |
+|  _Fire (Amazon) follows the Android column, except that NFT unlocks are off until Q22 and creator features are on_ ||||
 |---|---|---|---|
 | Buy a critter | ACA one-time charge. The DB entitlement unlocks it; minting the NFT is a side effect, sold as an IAP "minting service" | Play Billing; the product is flagged a **Tokenized Digital Asset** + Financial features declaration | Stripe |
 | Use a critter in game | Only if the entitlement comes from an App Store purchase or a 3.1.4 phygital claim. An NFT obtained elsewhere is **view-only** | NFT ownership may be used in game (Play: NFTs "should be consumed or used in the game") | Yes |
@@ -57,6 +58,29 @@ The owner's flow: upload a rigged `.glb`, and get back a self-assembly kit (3D-p
   2. Armature → motor/servo placement → a KiCad template PCB.
   3. BOM → JLC orders.
 - That is M11+ research. Until then, twin orders are **manual fulfillment**: a Stripe order with `fulfillment = jlc_manual`, plus an admin task.
+
+### 0.4 Amazon Appstore (Fire tablets / Fire TV): can be added, with limits
+
+Facts checked 2026-12-20:
+- Amazon **shut its Appstore on regular Android phones on 2025-08-20**. The Appstore remains on **Fire tablets and Fire TV** (Fire OS, which is Android-based). ([TechCrunch](https://techcrunch.com/2025/02/20/amazon-is-shutting-down-its-app-store-on-android/))
+- **New Fire TV Sticks run Vega OS**: locked down, no sideloading, and not Android ([AFTVnews](https://www.aftvnews.com/amazon-confirms-all-future-fire-tv-sticks-will-run-vega-os-no-more-android-or-sideloading-on-new-models/)). A Godot or Capacitor Android build **cannot** target Vega. ⚠️ So the realistic target is **Fire tablets** plus older/Android-based Fire TV.
+
+| Concern | Amazon IAP | Plan impact |
+|---|---|---|
+| Client | Appstore SDK (Amazon IAP) in the Fire OS build. Godot needs an Android plugin for it; the Capacitor build uses an IAP plugin | Separate `amazon` flavor of the Android build. Play Billing isn't on Fire |
+| Pricing | **Fixed SKUs** set in the Developer Console (list price, converted per marketplace). **No per-request server price**, unlike ACA | Our price layer (§4.1) can't drive Amazon. Options: one SKU per critter (bulk-uploaded from the catalog), or price-tier SKUs (`critter.tier.499`) with the critter chosen server-side (Q21) |
+| Purchase verification | **RVS** (Receipt Verification Service) REST call per receipt with a **shared secret**. A cloud sandbox exists ([RVS](https://developer.amazon.com/docs/in-app-purchasing/rvs-overview.html)) | 🚩 The secret travels in the URL path, so URL logging must be redacted. Store it in Secrets Manager per app |
+| Server notifications | **RTN**: an SNS-format HTTPS POST to our endpoint, confirmed via a token flow. Types include `CONSUMABLE_PURCHASED/CANCELLED`, `ENTITLEMENT_PURCHASED/CANCELLED` and `SUBSCRIPTION_*`. Ignore unknown types. `betaProductTransaction=true` marks Live App Testing traffic ([RTN](https://developer.amazon.com/docs/in-app-purchasing/real-time-notifications)) | `POST /webhooks/amazon/{shop_id}`: verify the SNS signature (cert host `sns.*.amazonaws.com`), then **re-verify the receipt with RVS** before writing anything. De-dup on the SNS `MessageId` |
+| NFTs | No Amazon NFT policy found (UNVERIFIED) | Default to the iOS-like rule (no NFT unlocks) until confirmed (Q22) |
+| Physical twins | Physical goods outside IAP (Stripe) | Same as Android |
+
+**Code shape: generalize, don't fork.**
+- `crates/appstore` becomes `crates/stores`, with a `StoreProvider` trait: `verify_notification`, `verify_purchase`, `refund_events`.
+- Impls: `apple` (ACA) and `amazon` (RVS/RTN). `google` (Play Billing RTDN via Pub/Sub push) is the natural third, for the Android critters in §0.2.
+- `appstore_apps` → `store_apps(provider, …)`. `entitlements.source` gains `amazon_appstore` (and `google_play`).
+- The notification de-dup table becomes `store_notifications(provider, id)`.
+- `platform_policy` gains a `fire` platform.
+- Crates: no official Amazon Rust SDK. RVS is one GET, using the workspace `reqwest`. For SNS signature verification, evaluate an existing crate in the M0 spike before writing about 60 lines with `x509-parser` plus `ring`.
 
 ## 1. Requirements (left side of the V)
 
@@ -584,6 +608,7 @@ secret-put env name file:      # put a secret value out-of-band (never in tfstat
 | M9 | Critter OCI ownership (§4a), claim codes (phygital), price translation layer (§4.1) | T-critter, T-price green; a phygital claim unlocks the critter in a TestFlight build |
 | M10 | FURT loyalty ledger + redeem (§4b) | T-loyalty green |
 | M11 | `platform_policy` (§0.2), NFT mint via `ChainAnchor` (`subxt`), twin orders (manual JLC fulfillment) | T-policy green; mint on testnet (Paseo/Westend) |
+| M12 | `stores` generalization + Amazon provider (RVS/RTN), Fire OS build flavor | T-amazon (fixtures: RTN SNS envelope, RVS responses via wiremock, `betaProductTransaction` routing) green; Live App Testing purchase reaches the test store |
 | M7 (opt) | Multiseat, bundles (sandbox only today), upstream `bundleItems/details` PR | Upstream PR link |
 
 The review bar for every PR is the same: draft PR, then review-council, gauntlet and mutants, then owner sign-off.
@@ -634,6 +659,9 @@ The review bar for every PR is the same: draft PR, then review-council, gauntlet
 - **Q19.** Which chain/pallet: Polkadot Asset Hub `nfts`, or a specific Kusama parachain (from the notes)?
 - **Q20.** Phygital twin pipeline: apply for the JLC3DP Ordering API now (volume-gated), or start with manual fulfillment?
 - **Q18.** Storefront currencies the ECB doesn't publish: disable them, or add a secondary feed?
+- **Q21.** Amazon pricing: one SKU per critter (bulk upload), or price-tier SKUs with the critter chosen server-side?
+- **Q22.** Amazon's NFT/tokenized-asset policy: confirm with Amazon before enabling NFT unlocks on Fire.
+- **Q23.** Add Google Play Billing (RTDN) as the third `StoreProvider` now, since Android critters already need it?
 
 ## Sources
 
