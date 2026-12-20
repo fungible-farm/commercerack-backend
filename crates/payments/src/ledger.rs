@@ -125,7 +125,10 @@ pub async fn apply_event(
         changed = true;
     }
     let mut res = EventResult::only(Applied::Stale);
-    if let Some(x) = &t.txn {
+    // Cumulative objects (refund/dispute running totals) can arrive out of order: an older, smaller total must
+    // not roll the ledger back, or the next delta double-counts money the order already took (review: payments #1).
+    let regressed = is_regression(&mut tx, t.txn.as_ref()).await?;
+    if let Some(x) = t.txn.as_ref().filter(|_| !regressed) {
         let prev = upsert_txn(&mut tx, shop_id, intent_id, x).await?;
         changed |= prev != Some((x.status, x.amount_minor));
         // same status re-delivered under a new event id: only cumulative kinds can carry new money
@@ -291,6 +294,22 @@ async fn add_order_reversed(tx: &mut Tx, intent_id: Id, amount_minor: i64) -> Re
     .await
     .db()?;
     Ok(())
+}
+
+/// True when a cumulative (refund/dispute) report is smaller than the stored running total.
+async fn is_regression(tx: &mut Tx, x: Option<&Txn>) -> Result<bool, Error> {
+    let Some(x) = x.filter(|x| x.kind.is_cumulative()) else {
+        return Ok(false);
+    };
+    let stored: Option<i64> = sqlx::query_scalar(
+        "SELECT amount_minor FROM payment_transactions WHERE stripe_object_id = $1 AND kind = $2",
+    )
+    .bind(&x.stripe_object_id)
+    .bind(x.kind)
+    .fetch_optional(&mut **tx)
+    .await
+    .db()?;
+    Ok(stored.is_some_and(|a| a > x.amount_minor))
 }
 
 /// Upsert on `(stripe_object_id, kind)`; returns the previous `(status, amount)` if the row existed.
