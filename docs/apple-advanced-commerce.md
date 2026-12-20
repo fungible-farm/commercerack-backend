@@ -77,6 +77,16 @@ Facts checked 2026-12-20:
 | NFTs | No Amazon NFT policy found (UNVERIFIED) | Default to the iOS-like rule (no NFT unlocks) until confirmed (Q22) |
 | Physical twins | Physical goods outside IAP (Stripe) | Same as Android |
 
+**Vega OS port options** (owner question, 2026-12-20). Vega is built on Linux components. App types are React Native for Vega (RN 0.72, Hermes, JSI Turbo Modules), **web apps in Vega WebView**, and **Vega Native**, a C++ lane that talks to system IDLs and is exposed to JS as a Turbo Module ([announcement](https://developer.amazon.com/apps-and-games/blogs/2025/09/announcing-vega-os.html), [Vega Native](https://developer.amazon.com/docs/vega-native/2.0/vega-overview)). Amazon IAP on Vega uses the **same RVS/RTN** backend ([Vega RVS](https://developer.amazon.com/docs/vega/2.0/vega-rvs-overview)), so the server side (`amazon` StoreProvider) needs no change.
+
+| Path | Reuse | Rust? | Effort / risk |
+|---|---|---|---|
+| **A. Web app** (Vue shell + Rust `wasm-api`) in Vega WebView | Highest: the existing storefront and domain logic | Yes, as wasm | Lowest. ⚠️ UNVERIFIED: which WebView engine, wasm support, and how JS reaches Vega IAP. Spike first |
+| **B. React Native for Vega UI + Rust core** | Domain logic: Rust `staticlib` → C ABI → C++ Turbo Module via the `cxx` crate | Yes, native | Medium. Needs the Vega SDK sysroot and target triple (not published in the overview; UNVERIFIED) and a custom `rustup` target or `cargo-zigbuild`. No official Rust support |
+| **C. Godot game client** | None: Godot has no Vega port | n/a | High (port the engine). Not recommended. On Vega, ship A or B as a companion "critter viewer/shop", and keep the game on Fire tablets, Android, iOS and web |
+
+Recommendation: **spike A** (one day: load the wasm storefront in a Vega WebView, check IAP reachability). Fall back to **B** for anything native. Q24.
+
 **Code shape: generalize, don't fork.**
 - `crates/appstore` becomes `crates/stores`, with a `StoreProvider` trait: `verify_notification`, `verify_purchase`, `refund_events`.
 - Impls: `apple` (ACA) and `amazon` (RVS/RTN). `google` (Play Billing RTDN via Pub/Sub push) is the natural third, for the Android critters in §0.2.
@@ -665,6 +675,7 @@ The review bar for every PR is the same: draft PR, then review-council, gauntlet
 - **Q21.** Amazon pricing: one SKU per critter (bulk upload), or price-tier SKUs with the critter chosen server-side?
 - **Q22.** Amazon's NFT/tokenized-asset policy: confirm with Amazon before enabling NFT unlocks on Fire.
 - **Q23.** Add Google Play Billing (RTDN) as the third `StoreProvider` now, since Android critters already need it?
+- **Q24.** Vega (new Fire TV Sticks): approve a 1-day spike of path A (wasm storefront in Vega WebView + IAP bridge)? A Vega Fire TV Stick 4K Select is needed for testing.
 
 ## Sources
 
