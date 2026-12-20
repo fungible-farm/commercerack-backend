@@ -1,6 +1,6 @@
 # Apple Advanced Commerce API (ACA): implementation candidate plan
 
-Status: **PLAN, not built.** Rev 5: SPIRE on servers, zot, cost audit. Rev 4 (2026-12-20): critters as signed OCI artifacts, phygital, FURT loyalty, FX price layer. Rev 3: multi-store shared PromptExecution backend on AWS Lambda + Terraform + SPIRE (§7a). Apple docs were checked on 2026-12-20, against ACA 1.3 (2026-11-17), which added V2 request types and multiseat.
+Status: **PLAN, not built.** Rev 6: FURT, ECB, Polkadot extension point, crowdsourcing deferred. Rev 5: SPIRE on servers, zot, cost audit. Rev 4 (2026-12-20): critters as signed OCI artifacts, phygital, FURT loyalty, FX price layer. Rev 3: multi-store shared PromptExecution backend on AWS Lambda + Terraform + SPIRE (§7a). Apple docs were checked on 2026-12-20, against ACA 1.3 (2026-11-17), which added V2 request types and multiseat.
 Scope: `commercerack-backend` server side. iOS/Godot/Capacitor client work is listed only where the server depends on it.
 Conventions are the ones the repo already uses: `i64` minor units, uuid v7, `shop_id` + RLS via `commercerack_db::tenant_tx`, axum + utoipa, `#[sqlx::test] #[ignore]`, apalis jobs, and `commercerack_order::record_payment`.
 
@@ -23,7 +23,9 @@ App4.Dog fit (Q1 resolved): a **large catalog of critters** (model 1, one-time c
 |---|---|---|
 | **Critter** | A digital good. Purchase grants access to and ownership of a **signed OCI artifact** (§4a) | iOS: ACA one-time charge (large catalog, model 1), guideline 3.1.1. Web/Android: Stripe. Bought elsewhere, it can still be used in iOS under 3.1.3(b) multiplatform, provided it is also sold via IAP |
 | **Phygital toy** | A physical toy plus a bundled critter | Toy: Stripe/Apple Pay (3.1.3(e)). The bundled critter is unlocked by a claim code under **3.1.4** (an optional physical companion product may unlock app features without IAP, *provided an IAP option is also available*), so every claimable critter must also be an ACA SKU |
-| **Crowdsourcing** | Scope to be defined (Q11) | Physical pledges go through Stripe; digital rewards follow the critter rules |
+| Crowdsourcing | **Deferred (YAGNI)**: the monetization strategy is unclear (Q11) | n/a |
+| **Vendor critters** | Specialized critters for vendors who advertise in the game. A critter product with a `sponsor_vendor_id` is the only addition, until campaigns are designed | Same as critters |
+| Polkadot/Kusama | Investigation only (§4c) | 3.1.1 / 3.1.5 limits apply |
 | **FURT loyalty points** | Convert points into retailer **discount codes** or **gift cards** (§4b) | See §4b for the Apple limits |
 | Prices (Q3) | **Our catalog stays the only price source**, in the shop's currency. A translation layer converts to Apple's currency and decimals at request time (§4.1). No Apple price-point tables | ACA lets the server set the price on each request |
 | Orders (Q4) | **Regular orders** | |
@@ -185,7 +187,7 @@ Limits we validate before signing:
 
 `quote(variant, storefront, apple_currency, customer) -> Quote{price_milli, fx_rate, fx_as_of, discount_minor}` works in this order:
 1. **Base price.** Use the catalog `price_minor` in the shop currency, after scoped discounts and loyalty redemptions (§4b). This is the existing `cart::pricing` and `discount` logic, not a new price source.
-2. **FX.** If the storefront currency differs, convert with the latest `fx_rates` row (global reference data with no `shop_id`, like `stripe_events`). Rates are refreshed daily by `crk-worker` from the ECB reference feed (Q12). Math uses `rust_decimal`; no floats.
+2. **FX.** If the storefront currency differs, convert with the latest `fx_rates` row (global reference data with no `shop_id`, like `stripe_events`). Rates are refreshed daily by `crk-worker` from the **ECB euro foreign exchange reference rates** (Q12 resolved). The ECB publishes them once per working day around 16:00 CET for about 30 currencies, all quoted against EUR, so cross rates are computed through EUR. The fetch is a `reqwest` GET of the daily XML plus a `quick-xml` parse, about 40 lines. Currencies Apple supports but the ECB does not (e.g. NGN, PKR, VND, KZT, TZS) need a fallback (Q18) or are disabled for that storefront. Math uses `rust_decimal`; no floats.
 3. **Round.** Round to Apple's decimals for that currency (the override table: JPY, KRW, HUF, TWD … have 0), using the rounding policy set per shop (`ceil` / `nearest` / `charm .99`). Then convert to milli.
 4. **Freeze.** The quote is written to `appstore_requests.payload` with the FX rate and `as_of`. The order records both the Apple-currency amount and the shop-currency equivalent, so reporting is exact and Apple's later price-point drift doesn't matter.
 5. A quote is valid for 15 min. After that, `/appstore/requests` re-quotes.
@@ -226,7 +228,7 @@ The `appstore_prices` table is removed. T-price tests the layer: FX × rounding 
 ### 4b. FURT loyalty points → discounts / gift cards
 
 - **Ledger.** `loyalty_accounts` and `loyalty_ledger` (RLS, append-only; `delta_points`, `reason`, `source_ref`, unique `(source, source_ref)` for idempotency). Points are earned on orders reaching `paid`, from outbox events, minus reversals on refunds.
-- **FURT integration** is behind a trait (`LoyaltyProvider`) until Q14 says what FURT is (an external program/API, an internal ledger, or a token).
+- **FURT (Q14 resolved)** is a FurThing: an early-stage loyalty points system, possibly retailer-integrated. There is no external API, so it is the **internal ledger above**, behind a minimal `LoyaltyProvider` trait so that a retailer or partner adapter can plug in later. Vendor-sponsored critters may award FURT later; YAGNI until campaigns exist. Points stay **off-chain** (§4c).
 - **Redeem.** `POST /storefront/api/v1/loyalty/redeem {points, into: discount|gift_card}`. In one transaction it burns the points and issues either:
   - a single-use, customer-scoped **discount code** (existing `discount` crate, product-scoped codes from PR 9), or
   - a **gift card** (existing `giftcard` crate).
@@ -235,6 +237,27 @@ The `appstore_prices` table is removed. T-price tests the layer: FX × rounding 
   - A discount code **can** lower an ACA price, because the price layer (§4.1) applies it before signing. The discount comes from loyalty earned, not money bought outside IAP.
   - **Gift card balance cannot pay for digital goods in the iOS app.** Gift cards redeemable for digital goods may only be sold via IAP (3.1.1), and spending outside value in-app is an unlock mechanism outside IAP. Gift cards apply to Stripe checkouts (web, physical, phygital) only. The API returns 409 `giftcard_not_allowed_for_app_store`.
   - Points bought for money would be an in-app currency. Out of scope: points are only earned.
+
+### 4c. Polkadot/Kusama parachain interface: an investigation and extension point only
+
+The owner says notes exist in their Claude project notes ("app4.dog" or "crypt0"). **Not found** in this project's memory, either repo (all branches) or the project files. Bring those notes in before scoping further.
+
+**Shape** (YAGNI until the notes are in):
+- A trait `ChainAnchor { anchor(digest) -> TxRef; verify(digest, TxRef) }` in `commercerack-core`. The default impl is `NoopAnchor`.
+- A future Substrate impl uses **`subxt`** (Parity's Rust client), the library route rather than hand-written RPC.
+- Candidate use: anchor the **hash** of critter ownership attestations (§4a) or FURT ledger checkpoints on a parachain for public, tamper-evident provenance. Nothing in the app is unlocked by chain state.
+
+**Apple constraints** (App Review Guidelines 3.1.1 / 3.1.5):
+
+| Idea | iOS verdict |
+|---|---|
+| Anchor attestation hashes on-chain (proof only) | OK. No unlock, no currency |
+| Mint or transfer critters as NFTs | Allowed only as an **IAP-sold service** (3.1.1). **NFT ownership may not unlock features**, so the DB `entitlements` row stays the source of truth on iOS |
+| Unlock critters with a wallet or crypto | **Banned** (3.1.1: crypto/wallets can't be an unlock mechanism) |
+| FURT as an on-chain token earned for in-app actions | **Banned** on iOS (3.1.5: crypto apps may not give currency for completing tasks). FURT stays off-chain on iOS |
+| Wallet features | Only if the app is published by an organization (3.1.5) |
+
+Q17: confirm the chain's purpose once the notes are found.
 
 ## 5. Notification handling
 
@@ -522,7 +545,7 @@ secret-put env name file:      # put a secret value out-of-band (never in tfstat
 
 | M | Deliverable | Exit criteria |
 |---|---|---|
-| M0 | Owner decisions Q5, Q10–Q12, Q14–Q16. Two ACA requests (App4.Dog app, PromptExecution test app). ACA form + Addendum filed. Generic product IDs created (`{bundle}.aca.generic.consumable`, `.aca.generic.subscription`). Crate spike for TLS/crypto feature compatibility | Spike notes in `docs/review-log.md` |
+| M0 | Owner decisions Q5, Q10, Q15–Q18. Two ACA requests (App4.Dog app, PromptExecution test app). ACA form + Addendum filed. Generic product IDs created (`{bundle}.aca.generic.consumable`, `.aca.generic.subscription`). Crate spike for TLS/crypto feature compatibility | Spike notes in `docs/review-log.md` |
 | M1 | Crate skeleton, `config`, `money`, `request`, `sign` | T-milli, T-price, T-sign and T-config green; mutants 0 missed |
 | M2 | Migration, `verify`, `notify`, `entitle`, `ledger`, webhook route | T-verify, T-notify, T-fsm, T-dedup and T-db green; RLS guard green |
 | M3 | `/appstore/requests` one-time charge, order integration, entitlement read | T-http green; sandbox one-time charge E2E |
@@ -572,12 +595,14 @@ The review bar for every PR is the same: draft PR, then review-council, gauntlet
 - ~~**Q9.**~~ **Resolved:** S3 + Athena, usage-only, under $1/month (§7a.5).
 - **Q10.** Do all endeavors share one Apple developer team, or does each have its own? Each team means its own Addendum and IAP key.
 - ~~**Q8.**~~ **Resolved:** SPIRE runs on our servers (§7a.3 plugin table). ~~**Q6.**~~ follows from that: option B.
-- **Q11.** Crowdsourcing: crowdfunded toy pledges, crowd-designed critters with creator payouts, or both? Payouts would need Stripe Connect and change the tax and KYC scope.
-- **Q12.** FX source: ECB daily reference rates (free, recommended), or a paid provider (intraday, more currencies)? Which rounding policy should be the default?
+- ~~**Q11.**~~ **Deferred (YAGNI):** crowdsourcing monetization is unclear.
+- ~~**Q12.**~~ **Resolved:** ECB daily reference rates. The default rounding policy per shop is still open (recommend `nearest`).
 - ~~**Q13.**~~ **Resolved:** zot, on the servers (§4a).
 - **Q15.** Do the ~$1.20–3.20/month of Secrets Manager standing costs fit the budget? The alternative is SSM Parameter Store for the Apple and Stripe keys.
 - **Q16.** Where does the Cloudflare critter-package code live? Diffing it against zot's features decides what to delete.
-- **Q14.** What is FURT: an external loyalty program with an API, our own points, or a token? Earn rate and point → currency conversion rate?
+- ~~**Q14.**~~ **Resolved:** FURT is an internal points ledger with an adapter trait. Earn and conversion rates are set per shop.
+- **Q17.** Polkadot/Kusama: share the "app4.dog" or "crypt0" notes; what should the chain do (provenance anchoring, NFTs, payments)?
+- **Q18.** Storefront currencies the ECB doesn't publish: disable them, or add a secondary feed?
 
 ## Sources
 
