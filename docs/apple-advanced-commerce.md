@@ -37,7 +37,6 @@ App4.Dog fit (Q1 resolved): a **large catalog of critters** (model 1, one-time c
 **What Apple 3.1.1 means.** The quoted text: *"Apps may allow users to view their own NFTs, provided that NFT ownership does not unlock features or functionality within the app."* In practice, the iOS app may not check a wallet or chain and then turn something on because of what it finds. It may still sell NFT **services** (minting, listing, transferring) through IAP. And something bought through IAP/ACA may unlock features, because then the **App Store purchase** does the unlocking, not the token.
 
 | Capability | iOS | Android (Google Play) | Web |
-|  _Fire (Amazon) follows the Android column, except that NFT unlocks are off until Q22 and creator features are on_ ||||
 |---|---|---|---|
 | Buy a critter | ACA one-time charge. The DB entitlement unlocks it; minting the NFT is a side effect, sold as an IAP "minting service" | Play Billing; the product is flagged a **Tokenized Digital Asset** + Financial features declaration | Stripe |
 | Use a critter in game | Only if the entitlement comes from an App Store purchase or a 3.1.4 phygital claim. An NFT obtained elsewhere is **view-only** | NFT ownership may be used in game (Play: NFTs "should be consumed or used in the game") | Yes |
@@ -45,6 +44,8 @@ App4.Dog fit (Q1 resolved): a **large catalog of critters** (model 1, one-time c
 | Creator-designed critters (Q11) | **Not offered** (owner decision) | Yes | Yes |
 | Order a phygital twin | Allowed for critters the customer owns via an **App Store entitlement** (a physical good paid via Stripe/Apple Pay, 3.1.3(e)). NFT-only holders: link out to the web on the US storefront only (3.1.1(a)); hidden elsewhere | Yes (Stripe) | Yes (Stripe) |
 | Mystery or random critter packs | ⚠️ Apple loot-box odds disclosure (3.1.1) | **Banned** for NFTs of unknown value (Play) | Avoid |
+
+Fire (Amazon) follows the Android column, except that NFT unlocks stay off until Q22 (§0.4).
 
 This creates a `platform_policy` module: one pure function `can(capability, platform, entitlement_source) -> Allow | ViewOnly | LinkOut | Deny`. It is unit-tested from a fixture table (T-policy). Clients ask the API; they never hard-code the rules.
 
