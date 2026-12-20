@@ -159,6 +159,7 @@ pub async fn run(
 ) -> Result<(), JobsError> {
     setup(&pool).await?;
     let relay = tokio::spawn(relay_loop(pool.clone(), idle));
+    let sessions = tokio::spawn(purge_sessions_loop(pool.clone(), PURGE_SESSIONS_EVERY));
     let expiry = sweeps
         .pending_ttl
         .filter(|t| !t.is_zero())
@@ -192,6 +193,7 @@ pub async fn run(
         .await
         .map_err(|e| JobsError::Worker(e.to_string()));
     relay.abort();
+    sessions.abort();
     for h in [expiry, payments].into_iter().flatten() {
         h.abort();
     }
@@ -292,6 +294,48 @@ pub async fn expire_loop(pool: PgPool, ttl: Duration, every: Duration) {
     loop {
         if let Err(e) = expire_pending(&pool, ttl).await {
             tracing::error!(error = %e, "order expiry");
+        }
+        tokio::time::sleep(every).await;
+    }
+}
+
+/// Expired sessions deleted per statement (short row locks; the loop repeats while a batch is full).
+/// 🤓 `!=` not `<`: a flipped comparison then ends the loop instead of spinning (mutants timeout).
+const PURGE_BATCH: i64 = 1000;
+/// How often the worker purges expired sessions.
+pub const PURGE_SESSIONS_EVERY: Duration = Duration::from_mins(15);
+
+/// Delete expired sessions (`lookup_session` already ignores them; this bounds table growth).
+/// Runs as the login role: `sessions` is not tenant data and crk_app has no grant on it.
+/// Returns how many were deleted.
+///
+/// # Errors
+/// Database failure (batches already deleted stay deleted).
+pub async fn purge_sessions(pool: &PgPool) -> Result<u64, JobsError> {
+    let mut n = 0;
+    loop {
+        let k = sqlx::query(
+            "DELETE FROM sessions WHERE token_hash IN \
+             (SELECT token_hash FROM sessions WHERE expires_at <= now() LIMIT $1 FOR UPDATE SKIP LOCKED)",
+        )
+        .bind(PURGE_BATCH)
+        .execute(pool)
+        .await?
+        .rows_affected();
+        n += k;
+        if k != u64::try_from(PURGE_BATCH).unwrap_or(u64::MAX) {
+            return Ok(n);
+        }
+    }
+}
+
+/// Run `purge_sessions` every `every` until aborted.
+pub async fn purge_sessions_loop(pool: PgPool, every: Duration) {
+    loop {
+        match purge_sessions(&pool).await {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(sessions = n, "purged expired sessions"),
+            Err(e) => tracing::error!(error = %e, "session purge"),
         }
         tokio::time::sleep(every).await;
     }

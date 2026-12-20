@@ -2,6 +2,11 @@
 //! and an append-only adjustment ledger. All fns take a tenant tx (`commercerack_db::tenant_tx`).
 //! 🤓 concurrency: levels are mutated only via `UPDATE … RETURNING` row locks inside the caller's tx;
 //! oversell guard is `available - qty >= 0` unless the item allows backorder.
+//! Multi-location: sellable = sum over active locations; an order draws from the default location
+//! first, then others ([`alloc::allocate`]); cancel / fulfill give back where the order's ledger rows
+//! put it ([`alloc::take_back`]).
+
+pub mod alloc;
 
 use std::collections::HashMap;
 
@@ -192,14 +197,16 @@ pub async fn levels_for_variant(tx: &mut Tx, variant_id: Uuid) -> Result<Vec<Lev
     .db()
 }
 
-/// Sellable quantity per variant (sum over locations); `None` = untracked or backorderable (unlimited).
+/// Sellable quantity per variant (sum over active locations); `None` = untracked or backorderable (unlimited).
 pub async fn sellable(
     tx: &mut Tx,
     variant_ids: &[Uuid],
 ) -> Result<HashMap<Uuid, Option<i64>>, Error> {
     let rows: Vec<(Uuid, bool, bool, i64)> = sqlx::query_as(
         "SELECT i.variant_id, i.tracked, i.allow_backorder, coalesce(sum(l.available), 0)::bigint \
-         FROM inventory_items i LEFT JOIN inventory_levels l ON l.inventory_item_id = i.id \
+         FROM inventory_items i \
+         LEFT JOIN (inventory_levels l JOIN locations loc ON loc.id = l.location_id AND loc.active) \
+           ON l.inventory_item_id = i.id \
          WHERE i.variant_id = ANY($1) GROUP BY 1, 2, 3",
     )
     .bind(variant_ids)
@@ -212,7 +219,8 @@ pub async fn sellable(
         .collect())
 }
 
-/// Set `available` to an absolute count (cycle count), recording the delta as a correction.
+/// Set `available` to an absolute count (cycle count), recording the delta as a correction. The level
+/// is created on first use at any location of the shop; unknown variant or location → `NotFound`.
 pub async fn set_available(
     tx: &mut Tx,
     shop_id: Uuid,
@@ -220,16 +228,16 @@ pub async fn set_available(
     location: Uuid,
     available: i32,
 ) -> Result<Level, Error> {
-    let (item, cur): (Uuid, i32) = sqlx::query_as(
-        "SELECT l.inventory_item_id, l.available FROM inventory_levels l JOIN inventory_items i ON i.id = l.inventory_item_id \
-         WHERE i.variant_id = $1 AND l.location_id = $2 FOR UPDATE OF l",
+    let item = item_for_variant(tx, variant_id).await?;
+    ensure_level(tx, shop_id, item, location).await?;
+    let cur: i32 = sqlx::query_scalar(
+        "SELECT available FROM inventory_levels WHERE inventory_item_id = $1 AND location_id = $2 FOR UPDATE",
     )
-    .bind(variant_id)
+    .bind(item)
     .bind(location)
-    .fetch_optional(&mut **tx)
+    .fetch_one(&mut **tx)
     .await
-    .db()?
-    .ok_or(Error::NotFound)?;
+    .db()?;
     adjust(
         tx,
         shop_id,
@@ -241,6 +249,35 @@ pub async fn set_available(
         None,
     )
     .await
+}
+
+/// Make sure `item` has a level at `location` (stock can be kept at any of the shop's locations).
+/// Unknown location (or another shop's: RLS + composite FK) → `NotFound`.
+pub async fn ensure_level(
+    tx: &mut Tx,
+    shop_id: Uuid,
+    item: Uuid,
+    location: Uuid,
+) -> Result<(), Error> {
+    let known: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM locations WHERE id = $1)")
+        .bind(location)
+        .fetch_one(&mut **tx)
+        .await
+        .db()?;
+    if !known {
+        return Err(Error::NotFound);
+    }
+    sqlx::query(
+        "INSERT INTO inventory_levels (shop_id, inventory_item_id, location_id) VALUES ($1, $2, $3) \
+         ON CONFLICT (inventory_item_id, location_id) DO NOTHING",
+    )
+    .bind(shop_id)
+    .bind(item)
+    .bind(location)
+    .execute(&mut **tx)
+    .await
+    .db()?;
+    Ok(())
 }
 
 pub async fn item_for_variant(tx: &mut Tx, variant_id: Uuid) -> Result<Uuid, Error> {
@@ -265,7 +302,8 @@ pub async fn history(tx: &mut Tx, variant_id: Uuid, limit: i64) -> Result<Vec<Ad
     .db()
 }
 
-/// Order placement: move `qty` from available → committed at the default location for each variant.
+/// Order placement: move `qty` from available → committed, drawing from the default location first and
+/// then the other active locations ([`alloc::allocate`]); one ledger row per location used.
 /// Lines are locked in variant-id order to avoid deadlocks between concurrent checkouts.
 pub async fn commit(
     tx: &mut Tx,
@@ -273,62 +311,127 @@ pub async fn commit(
     lines: &[(Uuid, i32)],
     reference: &str,
 ) -> Result<(), Error> {
-    move_stock(tx, shop_id, lines, reference, -1, 1, Reason::OrderPlaced).await
+    for (variant, item, qty) in stocked(tx, lines).await? {
+        let parts = allocation(tx, item, qty).await?.ok_or_else(|| {
+            Error::conflict(format!("insufficient inventory for variant {variant}"))
+        })?;
+        for (loc, n) in parts {
+            adjust(
+                tx,
+                shop_id,
+                item,
+                loc,
+                -n,
+                n,
+                Reason::OrderPlaced,
+                Some(reference),
+            )
+            .await
+            .map_err(|e| insufficient(e, variant))?;
+        }
+    }
+    Ok(())
 }
 
-/// Order cancellation: committed → available.
+/// Order cancellation: committed → available, at the locations the order drew from.
 pub async fn release(
     tx: &mut Tx,
     shop_id: Uuid,
     lines: &[(Uuid, i32)],
     reference: &str,
 ) -> Result<(), Error> {
-    move_stock(tx, shop_id, lines, reference, 1, -1, Reason::OrderCancelled).await
+    give_back(tx, shop_id, lines, reference, 1, Reason::OrderCancelled).await
 }
 
-/// Fulfillment: committed stock leaves the building.
+/// Fulfillment: committed stock leaves the building, from the locations the order drew from.
 pub async fn fulfill(
     tx: &mut Tx,
     shop_id: Uuid,
     lines: &[(Uuid, i32)],
     reference: &str,
 ) -> Result<(), Error> {
-    move_stock(tx, shop_id, lines, reference, 0, -1, Reason::Fulfilled).await
+    give_back(tx, shop_id, lines, reference, 0, Reason::Fulfilled).await
 }
 
-async fn move_stock(
+/// `(variant, item, qty)` for lines whose variant has an inventory item, sorted by variant id.
+async fn stocked(tx: &mut Tx, lines: &[(Uuid, i32)]) -> Result<Vec<(Uuid, Uuid, i32)>, Error> {
+    let mut sorted = lines.to_vec();
+    sorted.sort_unstable();
+    let mut out = Vec::with_capacity(sorted.len());
+    for (variant, qty) in sorted {
+        match item_for_variant(tx, variant).await {
+            Ok(item) => out.push((variant, item, qty)),
+            Err(Error::NotFound) => {} // variant has no inventory item → not stocked
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(out)
+}
+
+/// Lock the item's levels at active locations (default first, then most stock) and split `qty`.
+async fn allocation(tx: &mut Tx, item: Uuid, qty: i32) -> Result<Option<Vec<(Uuid, i32)>>, Error> {
+    let oversell: bool = sqlx::query_scalar(
+        "SELECT allow_backorder OR NOT tracked FROM inventory_items WHERE id = $1",
+    )
+    .bind(item)
+    .fetch_one(&mut **tx)
+    .await
+    .db()?;
+    let levels: Vec<(Uuid, i32)> = sqlx::query_as(
+        "SELECT l.location_id, l.available FROM inventory_levels l \
+         JOIN locations loc ON loc.id = l.location_id AND loc.active \
+         WHERE l.inventory_item_id = $1 \
+         ORDER BY loc.is_default DESC, l.available DESC, l.location_id FOR UPDATE OF l",
+    )
+    .bind(item)
+    .fetch_all(&mut **tx)
+    .await
+    .db()?;
+    Ok(alloc::allocate(&levels, qty, oversell))
+}
+
+/// Move what `reference` still holds committed back: `a` = +1 to available (cancel) or 0 (shipped).
+/// Orders placed before this change have their ledger rows at the default location, so they are
+/// covered the same way.
+async fn give_back(
     tx: &mut Tx,
     shop_id: Uuid,
     lines: &[(Uuid, i32)],
     reference: &str,
     a: i32,
-    c: i32,
     reason: Reason,
 ) -> Result<(), Error> {
-    let loc = default_location(tx).await?;
-    let mut sorted = lines.to_vec();
-    sorted.sort_unstable();
-    for (variant, qty) in sorted {
-        let Ok(item) = item_for_variant(tx, variant).await else {
-            continue; // variant has no inventory item → not stocked
-        };
-        adjust(
-            tx,
-            shop_id,
-            item,
-            loc,
-            a * qty,
-            c * qty,
-            reason,
-            Some(reference),
+    for (variant, item, qty) in stocked(tx, lines).await? {
+        let held: Vec<(Uuid, i32)> = sqlx::query_as(
+            "SELECT a.location_id, sum(a.committed_delta)::int FROM inventory_adjustments a \
+             LEFT JOIN locations loc ON loc.id = a.location_id \
+             WHERE a.inventory_item_id = $1 AND a.reference = $2 \
+             GROUP BY a.location_id, loc.is_default HAVING sum(a.committed_delta) > 0 \
+             ORDER BY loc.is_default DESC NULLS LAST, a.location_id",
         )
+        .bind(item)
+        .bind(reference)
+        .fetch_all(&mut **tx)
         .await
-        .map_err(|e| match e {
-            Error::Conflict(_) => {
-                Error::conflict(format!("insufficient inventory for variant {variant}"))
-            }
-            e => e,
-        })?;
+        .db()?;
+        // Only what this reference committed comes back: every checkout writes per-location ledger
+        // rows, so a remainder means the stock was never committed here (e.g. the item was created
+        // after the order) and must not touch other orders' committed counts.
+        let (parts, _never_committed) = alloc::take_back(&held, qty);
+        for (loc, n) in parts {
+            adjust(tx, shop_id, item, loc, a * n, -n, reason, Some(reference))
+                .await
+                .map_err(|e| insufficient(e, variant))?;
+        }
     }
     Ok(())
+}
+
+fn insufficient(e: Error, variant: Uuid) -> Error {
+    match e {
+        Error::Conflict(_) => {
+            Error::conflict(format!("insufficient inventory for variant {variant}"))
+        }
+        e => e,
+    }
 }
