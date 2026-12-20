@@ -1,6 +1,6 @@
 # Apple Advanced Commerce API (ACA): implementation candidate plan
 
-Status: **PLAN, not built.** Rev 3 (2026-12-20): multi-store shared PromptExecution backend on AWS Lambda + Terraform + SPIRE (§7a). Apple docs were checked on 2026-12-20, against ACA 1.3 (2026-11-17), which added V2 request types and multiseat.
+Status: **PLAN, not built.** Rev 4 (2026-12-20): critters as signed OCI artifacts, phygital, FURT loyalty, FX price layer. Rev 3: multi-store shared PromptExecution backend on AWS Lambda + Terraform + SPIRE (§7a). Apple docs were checked on 2026-12-20, against ACA 1.3 (2026-11-17), which added V2 request types and multiseat.
 Scope: `commercerack-backend` server side. iOS/Godot/Capacitor client work is listed only where the server depends on it.
 Conventions are the ones the repo already uses: `i64` minor units, uuid v7, `shop_id` + RLS via `commercerack_db::tenant_tx`, axum + utoipa, `#[sqlx::test] #[ignore]`, apalis jobs, and `commercerack_order::record_payment`.
 
@@ -15,7 +15,19 @@ The Account Holder must also sign the ACA Addendum. Without it, every endpoint r
 
 ⚠️ **Physical goods MUST NOT go through IAP or ACA.** That includes the App4.Dog toy and its shipping. They stay on Stripe and Apple Pay ([payments.md](payments.md)). ACA only applies to **digital** content that is unlocked in the iOS app.
 
-Candidate App4.Dog fit (owner decides, see Q1): a base "dog training" subscription with per-dog or per-program **add-ons** (model 3), or a large catalog of game content and training packs (model 1). If neither qualifies, standard StoreKit IAP plus the App Store Server API covers it, and so would §5–§6 of this plan minus the signing endpoint.
+App4.Dog fit (Q1 resolved): a **large catalog of critters** (model 1, one-time charges), with subscriptions and add-ons possible later. If Apple declines, standard StoreKit IAP plus the App Store Server API covers it, and so would §5–§6 of this plan minus the signing endpoint and custom prices.
+
+## 0.1 Product scope (owner, 2026-12-20)
+
+| Item | Decision | Channel (App Review rule) |
+|---|---|---|
+| **Critter** | A digital good. Purchase grants access to and ownership of a **signed OCI artifact** (§4a) | iOS: ACA one-time charge (large catalog, model 1), guideline 3.1.1. Web/Android: Stripe. Bought elsewhere, it can still be used in iOS under 3.1.3(b) multiplatform, provided it is also sold via IAP |
+| **Phygital toy** | A physical toy plus a bundled critter | Toy: Stripe/Apple Pay (3.1.3(e)). The bundled critter is unlocked by a claim code under **3.1.4** (an optional physical companion product may unlock app features without IAP, *provided an IAP option is also available*), so every claimable critter must also be an ACA SKU |
+| **Crowdsourcing** | Scope to be defined (Q11) | Physical pledges go through Stripe; digital rewards follow the critter rules |
+| **FURT loyalty points** | Convert points into retailer **discount codes** or **gift cards** (§4b) | See §4b for the Apple limits |
+| Prices (Q3) | **Our catalog stays the only price source**, in the shop's currency. A translation layer converts to Apple's currency and decimals at request time (§4.1). No Apple price-point tables | ACA lets the server set the price on each request |
+| Orders (Q4) | **Regular orders** | |
+
 
 ## 1. Requirements (left side of the V)
 
@@ -150,10 +162,11 @@ Limits we validate before signing:
 |---|---|---|
 | `appstore_apps` | yes | `shop_id`, `bundle_id`, `app_apple_id` (bigint), `environment` enum(sandbox, production), `team_id`, `issuer_id`, `key_id`, `key_ref` (Secrets Manager name, never the key), `enabled`; **global** UNIQUE(bundle_id, environment) |
 | `appstore_skus` | yes | `variant_id` FK, `sku` (≤128), `kind` enum(one_time, subscription), `tax_code`, `period?`, `display_name` (≤30), `description` (≤45) |
-| `appstore_prices` | yes | `sku_id`, `currency` char(3), `price_minor`; optional `storefront` char(3). Holds the Apple price point per currency (Q3) |
+| `fx_rates` | **no** (reference data) | `base`, `quote`, `rate` numeric, `as_of`, `source`; PK(base, quote, as_of) |
 | `appstore_requests` | yes | `request_reference_id` uuid PK, `op`, `customer_id`, `app_account_token`, `payload` jsonb (unsigned request), `order_id?`, `status` enum(signed, completed, failed, expired), `created_at` |
 | `appstore_transactions` | yes | `transaction_id` text UNIQUE, `original_transaction_id`, `request_reference_id?`, `product_id`, `type`, `environment`, `storefront`, `currency`, `price_milli` bigint, `tax_exclusive_price_milli?`, `estimated_tax_milli?`, `purchase_date`, `expires_date?`, `revocation_date?`, `revocation_reason?`, `signed_date`, `decoded` jsonb |
-| `appstore_entitlements` | yes | `customer_id`, `original_transaction_id`, `sku`, `status` enum(active, grace, billing_retry, expired, revoked, refunded), `expires_at?`, `last_signed_date`; UNIQUE(shop_id, original_transaction_id, sku) |
+| `entitlements` | yes | `customer_id`, `product_id`, `asset_ref?`, `source` enum(app_store, stripe, phygital_claim, grant), `source_ref`, `original_transaction_id?`, `sku`, `status` enum(active, grace, billing_retry, expired, revoked, refunded), `expires_at?`, `last_signed_date`; UNIQUE(shop_id, source, source_ref, sku). Shared by every channel, not Apple-only |
+| `claim_codes` | yes | `code_hash` (argon2, like passwords), `product_id`, `order_id` (Stripe phygital order), `redeemed_by?`, `redeemed_at?` |
 | `appstore_ops` | yes | `request_reference_id` PK, `op`, `transaction_id`, `body` jsonb, `attempts`, `status`, `last_error_code?` |
 | `appstore_notifications` | **no** | `notification_uuid` PK, `type`, `subtype?`, `environment`, `received_at`. Global de-dup, same as `stripe_events` |
 
@@ -167,6 +180,41 @@ Limits we validate before signing:
 - `milli = minor × 10^(3 − exponent)`. Example: USD 49.90 = `4990` minor = `49900` milli, the value in the fixture above (Apple: USD 1.99 → `1990`).
 - Going from milli back to minor must divide exactly, otherwise the value is rejected.
 - Exponents come from `iso_currency`, cross-checked with Apple's list of 0-decimal currencies (JPY, KRW, HUF, TWD …). ⚠️ That list differs from ISO in places: HUF and TWD have 2 decimals in ISO but 0 for Apple. We therefore keep an **Apple override table** and a test for it.
+
+### 4.1 Apple price translation layer (`appstore::pricing`)
+
+`quote(variant, storefront, apple_currency, customer) -> Quote{price_milli, fx_rate, fx_as_of, discount_minor}` works in this order:
+1. **Base price.** Use the catalog `price_minor` in the shop currency, after scoped discounts and loyalty redemptions (§4b). This is the existing `cart::pricing` and `discount` logic, not a new price source.
+2. **FX.** If the storefront currency differs, convert with the latest `fx_rates` row (global reference data with no `shop_id`, like `stripe_events`). Rates are refreshed daily by `crk-worker` from the ECB reference feed (Q12). Math uses `rust_decimal`; no floats.
+3. **Round.** Round to Apple's decimals for that currency (the override table: JPY, KRW, HUF, TWD … have 0), using the rounding policy set per shop (`ceil` / `nearest` / `charm .99`). Then convert to milli.
+4. **Freeze.** The quote is written to `appstore_requests.payload` with the FX rate and `as_of`. The order records both the Apple-currency amount and the shop-currency equivalent, so reporting is exact and Apple's later price-point drift doesn't matter.
+5. A quote is valid for 15 min. After that, `/appstore/requests` re-quotes.
+
+The `appstore_prices` table is removed. T-price tests the layer: FX × rounding × currency-decimal property tests, and no client-supplied price is ever accepted.
+
+### 4a. Critter = signed OCI artifact
+
+- **Artifact.** Each critter is an OCI 1.1 artifact (`artifactType: application/vnd.promptexecution.critter.v1`) in a private registry, addressed by **digest**. A publisher signature (cosign/sigstore, KMS key) is attached as an OCI referrer.
+- **Catalog link.** `products` gains `asset_ref` (`registry/repo@sha256:…`). Its `appstore_skus.sku` is `CRT-<short digest>` (≤ 128).
+- **Ownership.** On a successful charge (`ONE_TIME_CHARGE`, a Stripe `payment_intent.succeeded`, or a claim-code redemption), `entitlements` gets a row with `source` = app_store | stripe | phygital_claim | grant. Ownership is an **ownership attestation** (in-toto statement: subject = artifact digest; predicate = {shop_id, customer_id (uuid), source, transaction ref, issued_at}). The backend signs it with a per-env KMS key and pushes it as a referrer of the critter.
+  - 🚩 No PII in the attestation.
+  - Revoke or refund marks the entitlement and pushes a revocation attestation. Clients check the latest one.
+- **Access.** `GET /storefront/api/v1/critters/{id}/token` returns a short-lived registry bearer token scoped to `repository:<repo>:pull`, only for owners. It uses the OCI distribution token-auth flow, with `crk-api` acting as the token server for a registry that supports it (zot or distribution; ECR's IAM-only pull doesn't fit per-customer tokens, Q13).
+- **Crates** (versions to confirm in the M0 spike): `oci-client` (ORAS, pull/push/referrers) and `sigstore` (sign/verify). No hand-rolled registry protocol.
+- ⚠️ Guideline 3.1.1 says owning an NFT may not unlock app features. Critters are **not** NFTs: they are a database entitlement plus a signed attestation, with no on-chain token. Keep it that way; a crypto-wallet unlock is explicitly banned.
+
+### 4b. FURT loyalty points → discounts / gift cards
+
+- **Ledger.** `loyalty_accounts` and `loyalty_ledger` (RLS, append-only; `delta_points`, `reason`, `source_ref`, unique `(source, source_ref)` for idempotency). Points are earned on orders reaching `paid`, from outbox events, minus reversals on refunds.
+- **FURT integration** is behind a trait (`LoyaltyProvider`) until Q14 says what FURT is (an external program/API, an internal ledger, or a token).
+- **Redeem.** `POST /storefront/api/v1/loyalty/redeem {points, into: discount|gift_card}`. In one transaction it burns the points and issues either:
+  - a single-use, customer-scoped **discount code** (existing `discount` crate, product-scoped codes from PR 9), or
+  - a **gift card** (existing `giftcard` crate).
+  - The conversion rate is set per shop.
+- **Apple limits:**
+  - A discount code **can** lower an ACA price, because the price layer (§4.1) applies it before signing. The discount comes from loyalty earned, not money bought outside IAP.
+  - **Gift card balance cannot pay for digital goods in the iOS app.** Gift cards redeemable for digital goods may only be sold via IAP (3.1.1), and spending outside value in-app is an unlock mechanism outside IAP. Gift cards apply to Stripe checkouts (web, physical, phygital) only. The API returns 409 `giftcard_not_allowed_for_app_store`.
+  - Points bought for money would be an in-app currency. Out of scope: points are only earned.
 
 ## 5. Notification handling
 
@@ -223,7 +271,7 @@ Owner decisions (2026-12-20, corrected the same day):
 |---|---|---|---|
 | `shop.app4.dog` | App4.Dog | Live store | App4.Dog app: **Production** Server URL → `/webhooks/appstore/{shop_id of shop.app4.dog}` |
 | `sh0p.app4.dog` | App4.Dog | Staging/next store | Same App4.Dog app: **Sandbox** Server URL → `/webhooks/appstore/{shop_id of sh0p.app4.dog}` |
-| `sh0p.aws.promptexecution.com` | PromptExecution | Platform test store | None by default. Tested with signed fixtures and wiremock. Optional own test app (Q7) |
+| `sh0p.aws.promptexecution.com` | PromptExecution | Platform test store | **PromptExecution test app, not public** (TestFlight-only, never released): **Sandbox** Server URL → `/webhooks/appstore/{shop_id of test store}`; Production URL unset |
 
 The infrastructure is not per store. Stores are **data**: a `shops` row, its domains, and its `appstore_apps` rows. Terraform only maps each store's custom domain to the shared API.
 
@@ -238,7 +286,7 @@ The infrastructure is not per store. Stores are **data**: a `shops` row, its dom
 | In-App Purchase key (.p8, `kid`), issuer ID | **Per team** | It signs for every app of that team. Stored per team: `crk/appstore/{team_id}/{key_id}`. |
 | Apple Pay on the web (Stripe payment method domain) | **Per domain** | Register each store domain: `shop.app4.dog`, `sh0p.app4.dog`, `sh0p.aws.promptexecution.com`. |
 
-So App4.Dog needs **one ACA request** (one app), and PromptExecution needs **none** unless a test app is wanted (Q7). Each further endeavor with its own iOS app files its own request, and signs its own Addendum if it is under a different Apple team.
+So App4.Dog needs **one ACA request**, and the PromptExecution test app needs **its own**, described to Apple as an internal TestFlight-only test harness for the platform. ⚠️ Apple may decline ACA for an app that never ships. Fallback: the test store runs on standard sandbox IAP plus signed fixtures. TestFlight builds always use the sandbox environment, so the test app never touches production money. Internal testers (up to 100 team members) need no beta App Review; external testers would need it. Each further endeavor with its own iOS app files its own request, and signs its own Addendum if it is under a different Apple team.
 
 **Webhook routing (multi-store).**
 - The tenant still comes from the URL `{shop_id}`, which is set per app and per environment in App Store Connect. Verification then requires that the notification's `bundleId`, `appAppleId` and `environment` match that shop's `appstore_apps` row.
@@ -352,7 +400,9 @@ Write each test first and keep it failing until its milestone lands. DB tests us
 | ID | Level | Test |
 |---|---|---|
 | T-milli | unit + proptest | Minor ↔ milli round trip for every ISO currency. Values that are not exact are rejected. Apple 0-decimal overrides |
-| T-price | unit | Request builder takes the price from `appstore_prices` and ignores client input. Field length and period validation |
+| T-price | unit + proptest | Price layer: catalog price → discount/loyalty → FX (`rust_decimal`) → Apple rounding → milli; quote frozen and expires after 15 min; client price never accepted. Field length and period validation |
+| T-critter | sqlx + wiremock registry | Entitlement from each `source`; a non-owner gets 403 on `/token`; token scope = one repo, pull only; revoke pushes a revocation attestation; attestation verifies with the KMS public key and contains no PII |
+| T-loyalty | sqlx + proptest | Earn/burn ledger never goes negative; redeem is atomic (points burned ⇔ code/card issued); replay of the same `source_ref` is a no-op; gift card rejected for App Store checkout |
 | T-sign | unit | Golden V2 JSON for all 4 ops. JWS decodes with a test P-256 key: `aud=advanced-commerce-api`, `kid`, `bid`, `nonce` unique, **no `exp`**, `request` b64 equals the golden JSON |
 | T-verify | unit | rcgen chain: valid notification accepted; wrong root, wrong bundleId, wrong environment, tampered payload and expired leaf each rejected |
 | T-notify | unit | Type × subtype → `Effect` table, loaded from `tests/fixtures/notifications.json` (not inline) |
@@ -394,7 +444,7 @@ secret-put env name file:      # put a secret value out-of-band (never in tfstat
 
 | M | Deliverable | Exit criteria |
 |---|---|---|
-| M0 | Owner decisions Q1, Q3–Q10. ACA form + Addendum filed. Generic product IDs created (`{bundle}.aca.generic.consumable`, `.aca.generic.subscription`). Crate spike for TLS/crypto feature compatibility | Spike notes in `docs/review-log.md` |
+| M0 | Owner decisions Q5, Q6, Q8–Q14. Two ACA requests (App4.Dog app, PromptExecution test app). ACA form + Addendum filed. Generic product IDs created (`{bundle}.aca.generic.consumable`, `.aca.generic.subscription`). Crate spike for TLS/crypto feature compatibility | Spike notes in `docs/review-log.md` |
 | M1 | Crate skeleton, `config`, `money`, `request`, `sign` | T-milli, T-price, T-sign and T-config green; mutants 0 missed |
 | M2 | Migration, `verify`, `notify`, `entitle`, `ledger`, webhook route | T-verify, T-notify, T-fsm, T-dedup and T-db green; RLS guard green |
 | M3 | `/appstore/requests` one-time charge, order integration, entitlement read | T-http green; sandbox one-time charge E2E |
@@ -402,6 +452,8 @@ secret-put env name file:      # put a secret value out-of-band (never in tfstat
 | M5 | Refund, consumption, changePrice/changeMetadata/migrate, ops queue | T-ops green |
 | M6 | Reconciliation sweep (iterates over every enabled `appstore_apps` row), per-app admin config, `reporting` schema + `crk_reporting` role, outbox → S3 Parquet | T-reconcile green; 2-shop isolation test; reporting role can't write and app roles can't read across tenants |
 | M8 | `crates/lambda` + `infra/` modules: dev stack, then the prod shared backend with stores `sh0p.aws.promptexecution.com` → `sh0p.app4.dog` (Apple sandbox) → `shop.app4.dog` (Apple production). SPIRE svidstore + per-fn secrets | T-lambda green; `tofu plan` clean in CI; sandbox `TEST` notification reaches `sh0p.app4.dog`; SVID rotation drill passes |
+| M9 | Critter OCI ownership (§4a), claim codes (phygital), price translation layer (§4.1) | T-critter, T-price green; a phygital claim unlocks the critter in a TestFlight build |
+| M10 | FURT loyalty ledger + redeem (§4b) | T-loyalty green |
 | M7 (opt) | Multiseat, bundles (sandbox only today), upstream `bundleItems/details` PR | Upstream PR link |
 
 The review bar for every PR is the same: draft PR, then review-council, gauntlet and mutants, then owner sign-off.
@@ -422,6 +474,9 @@ The review bar for every PR is the same: draft PR, then review-council, gauntlet
 | Key leak | Secrets Manager + KMS, IAP keys readable only by `crk-api`/`crk-worker`, one secret per Apple team, redacted `Debug`, no DB or tfstate storage. A leaked team key affects all of that team's apps: revoke it in App Store Connect and rotate `key_ref` |
 | Cross-tenant leak via shared backend | RLS on every tenant table (guard test), global UNIQUE on app environment, the reporting role is the only BYPASSRLS role and is read-only on views |
 | One app has only 2 notification URLs | Max 2 stores per app (prod + staging); more stores need more apps |
+| Phygital claim code read as "own unlock mechanism" (3.1.1 bans QR or license-key unlocks) | Rely on 3.1.4: the toy is optional, and every claimable critter is also an ACA SKU. Explain this in App Review notes and give a reviewer claim code |
+| Gift card or points mistaken for unlocking digital goods | Gift cards are Stripe-only (409 on App Store); points are never sold |
+| FX drift between quote and purchase | 15-min quote TTL; the order stores the frozen Apple amount and the rate |
 | Lambda DB connection storms | `connect_lazy`, pool max 2, reserved concurrency, PgBouncer/RDS Proxy |
 | RDS Proxy pinning with sqlx prepared statements (option A) | Spike in M8; fall back to option B |
 | SVID in Secrets Manager is a bearer credential | ≤ 1 h TTL, per-fn secret + KMS, CloudTrail alert |
@@ -429,17 +484,21 @@ The review bar for every PR is the same: draft PR, then review-council, gauntlet
 
 ## 12. Open questions (owner)
 
-- **Q1.** Which App4.Dog digital product justifies ACA (subscription + add-ons, or a large catalog)? Or is plain IAP enough?
+- ~~**Q1.**~~ **Resolved:** critters (signed OCI artifacts), a large one-time catalog; phygital toys, crowdsourcing and FURT loyalty are in scope (§0.1).
 - ~~**Q2.**~~ **Resolved 2026-12-20:** multi-store from the start. One shared PromptExecution backend; stores `shop.app4.dog`, `sh0p.app4.dog` and test store `sh0p.aws.promptexecution.com`; shared reporting and analytics; AWS Lambda via Terraform; SPIRE identity (§7a).
-- **Q3.** Do prices follow Apple price points per currency (recommended) or shop prices converted on the fly?
-- **Q4.** Should ACA purchases appear as regular orders (recommended, for reporting) or only as entitlements?
+- ~~**Q3.**~~ **Resolved:** our catalog is the only price source; Apple currency is handled by a translation layer (§4.1). No Apple price-point storage.
+- ~~**Q4.**~~ **Resolved:** regular orders.
 - **Q5.** Should consumption info be sent on `CONSUMPTION_REQUEST`? It needs a policy on what "consumed" means for training content.
 
 - **Q6.** DB: option A (RDS/Aurora + RDS Proxy, IAM auth) or option B (self-managed PG + PgBouncer, SVID mTLS)? B is recommended if SPIRE must cover the DB hop.
-- **Q7.** Should the test store `sh0p.aws.promptexecution.com` get its own iOS test app? That would need its own ACA request, which Apple may not approve for a test-only app. Recommended: no; test it with fixtures, and use `sh0p.app4.dog` for real sandbox traffic.
+- ~~**Q7.**~~ **Resolved:** the test store gets a non-public test app (TestFlight-only, sandbox) with its own ACA request (§7a.0).
 - **Q9.** Analytics sink: S3 Parquet + Athena (recommended), or an existing warehouse or BI tool at PromptExecution?
 - **Q10.** Do all endeavors share one Apple developer team, or does each have its own? Each team means its own Addendum and IAP key.
 - **Q8.** Where do the SPIRE server and agent run (existing EKS/EC2 or new)? This decides the `spire-svidstore` module target.
+- **Q11.** Crowdsourcing: crowdfunded toy pledges, crowd-designed critters with creator payouts, or both? Payouts would need Stripe Connect and change the tax and KYC scope.
+- **Q12.** FX source: ECB daily reference rates (free, recommended), or a paid provider (intraday, more currencies)? Which rounding policy should be the default?
+- **Q13.** Registry for critters: zot (recommended, OCI 1.1 referrers + token auth) or Harbor, and is it self-hosted next to SPIRE?
+- **Q14.** What is FURT: an external loyalty program with an API, our own points, or a token? Earn rate and point → currency conversion rate?
 
 ## Sources
 
@@ -454,3 +513,4 @@ The review bar for every PR is the same: draft PR, then review-council, gauntlet
 - https://spiffe.io/blog/2021-12-20-enabling-authenticated-communication-for-serverless-workloads-with-spire/ (svidstore push model)
 - https://pkg.go.dev/github.com/spiffe/aws-spiffe-workload-helper (IAM Roles Anywhere with SVIDs)
 - https://www.unite.ai/aws-iam-previews-spiffe-identities-for-ai-agents-and-workloads/ (AWS IAM workload identity preview, 2026-12-04)
+- https://developer.apple.com/app-store/review/guidelines/ (3.1.1 gift cards/NFTs/crypto, 3.1.3(b), 3.1.3(e), 3.1.4 hybrid physical products)
