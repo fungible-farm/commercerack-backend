@@ -1,6 +1,6 @@
 # Apple Advanced Commerce API (ACA): implementation candidate plan
 
-Status: **PLAN, not built.** Rev 8: Amazon Appstore (Fire). Rev 7: critters are NFTs, platform matrix, phygital twins. Rev 6: FURT, ECB, Polkadot extension point, crowdsourcing deferred. Rev 5: SPIRE on servers, zot, cost audit. Rev 4 (2026-12-20): critters as signed OCI artifacts, phygital, FURT loyalty, FX price layer. Rev 3: multi-store shared PromptExecution backend on AWS Lambda + Terraform + SPIRE (§7a). Apple docs were checked on 2026-12-20, against ACA 1.3 (2026-11-17), which added V2 request types and multiseat.
+Status: **PLAN, not built.** Rev 8: Amazon Appstore (Fire). Rev 9: existing critter registry assessed (GAR + R2 + Angos → zot), SSM $0 secrets, SPIRE aligned with infra. Rev 8: Amazon. Rev 7: critters are NFTs, platform matrix, phygital twins. Rev 6: FURT, ECB, Polkadot extension point, crowdsourcing deferred. Rev 5: SPIRE on servers, zot, cost audit. Rev 4 (2026-12-20): critters as signed OCI artifacts, phygital, FURT loyalty, FX price layer. Rev 3: multi-store shared PromptExecution backend on AWS Lambda + Terraform + SPIRE (§7a). Apple docs were checked on 2026-12-20, against ACA 1.3 (2026-11-17), which added V2 request types and multiseat.
 Scope: `commercerack-backend` server side. iOS/Godot/Capacitor client work is listed only where the server depends on it.
 Conventions are the ones the repo already uses: `i64` minor units, uuid v7, `shop_id` + RLS via `commercerack_db::tenant_tx`, axum + utoipa, `#[sqlx::test] #[ignore]`, apalis jobs, and `commercerack_order::record_payment`.
 
@@ -72,7 +72,7 @@ Facts checked 2026-12-20:
 |---|---|---|
 | Client | Appstore SDK (Amazon IAP) in the Fire OS build. Godot needs an Android plugin for it; the Capacitor build uses an IAP plugin | Separate `amazon` flavor of the Android build. Play Billing isn't on Fire |
 | Pricing | **Fixed SKUs** set in the Developer Console (list price, converted per marketplace). **No per-request server price**, unlike ACA | Our price layer (§4.1) can't drive Amazon. Options: one SKU per critter (bulk-uploaded from the catalog), or price-tier SKUs (`critter.tier.499`) with the critter chosen server-side (Q21) |
-| Purchase verification | **RVS** (Receipt Verification Service) REST call per receipt with a **shared secret**. A cloud sandbox exists ([RVS](https://developer.amazon.com/docs/in-app-purchasing/rvs-overview.html)) | 🚩 The secret travels in the URL path, so URL logging must be redacted. Store it in Secrets Manager per app |
+| Purchase verification | **RVS** (Receipt Verification Service) REST call per receipt with a **shared secret**. A cloud sandbox exists ([RVS](https://developer.amazon.com/docs/in-app-purchasing/rvs-overview.html)) | 🚩 The secret travels in the URL path, so URL logging must be redacted. Store it in SSM Parameter Store (SecureString) per app |
 | Server notifications | **RTN**: an SNS-format HTTPS POST to our endpoint, confirmed via a token flow. Types include `CONSUMABLE_PURCHASED/CANCELLED`, `ENTITLEMENT_PURCHASED/CANCELLED` and `SUBSCRIPTION_*`. Ignore unknown types. `betaProductTransaction=true` marks Live App Testing traffic ([RTN](https://developer.amazon.com/docs/in-app-purchasing/real-time-notifications)) | `POST /webhooks/amazon/{shop_id}`: verify the SNS signature (cert host `sns.*.amazonaws.com`), then **re-verify the receipt with RVS** before writing anything. De-dup on the SNS `MessageId` |
 | NFTs | No Amazon NFT policy found (UNVERIFIED) | Default to the iOS-like rule (no NFT unlocks) until confirmed (Q22) |
 | Physical twins | Physical goods outside IAP (Stripe) | Same as Android |
@@ -226,7 +226,7 @@ Limits we validate before signing:
 
 | Table | RLS | Key columns |
 |---|---|---|
-| `appstore_apps` | yes | `shop_id`, `bundle_id`, `app_apple_id` (bigint), `environment` enum(sandbox, production), `team_id`, `issuer_id`, `key_id`, `key_ref` (Secrets Manager name, never the key), `enabled`; **global** UNIQUE(bundle_id, environment) |
+| `appstore_apps` | yes | `shop_id`, `bundle_id`, `app_apple_id` (bigint), `environment` enum(sandbox, production), `team_id`, `issuer_id`, `key_id`, `key_ref` (SSM parameter name, never the key), `enabled`; **global** UNIQUE(bundle_id, environment) |
 | `appstore_skus` | yes | `variant_id` FK, `sku` (≤128), `kind` enum(one_time, subscription), `tax_code`, `period?`, `display_name` (≤30), `description` (≤45) |
 | `fx_rates` | **no** (reference data) | `base`, `quote`, `rate` numeric, `as_of`, `source`; PK(base, quote, as_of) |
 | `appstore_requests` | yes | `request_reference_id` uuid PK, `op`, `customer_id`, `app_account_token`, `payload` jsonb (unsigned request), `order_id?`, `status` enum(signed, completed, failed, expired), `created_at` |
@@ -282,9 +282,30 @@ The `appstore_prices` table is removed. T-price tests the layer: FX × rounding 
   - Image-trust verification on artifacts that aren't images.
   - Whether zot emits events or webhooks: unconfirmed, so the plan doesn't depend on them.
 
-- **Overlap with the Cloudflare critter-package work.** That code is not in either repo here, so I couldn't compare. Rule: if that work implements blob storage, per-user access, signing or listing, **zot replaces it**. The Cloudflare side keeps only what zot lacks (edge caching or a Worker in front). Two options:
-  - Point zot's storage at R2 so packages live in one place.
-  - Put a Worker in front of zot as a read-through cache. The Worker only forwards the bearer token; zot validates it.
+- **Registry: what already exists** (found 2026-12-20 in `PromptExecution/infrastructure` and `app4dog/workspace`):
+  - **Owner direction in [workspace#387](https://github.com/app4dog/workspace/issues/387):** a BYO OCI critter registry using Cloudflare Workers plus regional R2/S3, integrated with the App4.Dog middleware; no managed registry.
+  - **Read-only OCI serving.** Validated, licence-gated v1 packages are served from R2 by a Worker ([workspace#388](https://github.com/app4dog/workspace/pull/388), [infra#361](https://github.com/PromptExecution/infrastructure/pull/361)).
+  - **R2 buckets** `critter-packages`, `user-data` and `model-cache`, plus scoped tokens ([infra#294](https://github.com/PromptExecution/infrastructure/pull/294), not applied).
+  - **Angos registry** on `fung1`, R2-backed and reached over Tailscale (#294).
+  - **Rust `ArtifactStore`** on OpenDAL ([infra#296](https://github.com/PromptExecution/infrastructure/pull/296)).
+  - **GAR stopgap.** `gar-app4dog--workspace-{staging,backup,release}` plus `critters-dev`, with 30/90-day cleanup, a licence-gated `promote`, and `publish` to the middleware **family package API** ([infra#362](https://github.com/PromptExecution/infrastructure/pull/362), [#364](https://github.com/PromptExecution/infrastructure/pull/364), [#372](https://github.com/PromptExecution/infrastructure/pull/372); merged, **not applied**).
+  - ⚠️ #362 rejected zot at the time for two reasons: "standing server cost and no documented undelete".
+- **Assessment: zot collapses the two subsystems (GAR + R2) into one** (Q13, owner recommends zot):
+
+| Today | With zot on `fung1` (storage = R2 `critter-packages` via the S3 driver) |
+|---|---|
+| Angos (R2-backed) on fung1 | **Replaced by zot.** Same host, so the "standing server cost" objection disappears; the server already exists |
+| GAR staging/backup/release/dev + cleanup policies | zot repos `staging/`, `release/` and `dev/`. Staging and dev expiry via zot **retention** policies (UNVERIFIED for the S3 driver; spike) or R2 lifecycle rules. `promote` becomes `oras copy staging → release` with the existing licence gate unchanged |
+| GAR backup (the undelete answer) | A second R2 bucket, `critter-packages-backup`, kept 90 days by an R2 lifecycle rule and written on push by `oras copy`. ⚠️ R2 has no object versioning, so a backup copy or **R2 bucket lock** on `release/` (verify) is the undelete answer |
+| Worker read path (#388) | **Keep** as the public edge (cache, no body-size issue on reads), with zot as origin. Or retire it if the Tailscale or Cloudflare tunnel path to zot suffices |
+| Per-family/per-customer access | zot `bearer` + `access` claim. A token is minted by the **middleware entitlement model** or by commercerack (see below) |
+| `critter-registry.sh`, `ArtifactStore`, licence gate | Kept. They target OCI, so pointing them at zot is a URL change |
+
+  - Commerce ↔ critter boundary:
+    - The middleware already owns family packages and entitlements, so commercerack does **not** duplicate them.
+    - On a paid order or entitlement, commercerack emits `entitlement.granted` / `revoked` to the outbox. The middleware consumes it and decides access. Its token endpoint mints the zot `access` JWT.
+    - The `/storefront/api/v1/critters/token` endpoint above moves to the middleware, unless the owner wants it in commercerack (Q25).
+  - GAR can then be destroyed (it was never applied), or kept as a write-only off-site mirror via `oras copy` if a third copy is wanted.
 - **Ownership attestation** (optional at M9). `cosign attest --type custom` or `oras attach` runs from the worker using the backend's signing key, so no Rust OCI code is needed. The DB `entitlements` row is the source of truth for access; the attestation is a portable proof.
 - **Rust OCI crates are no longer needed** for M9 (`oci-client`, `sigstore`). Reach for them only if attestation must run inside Lambda without CLIs.
 - **Critters are NFTs** (owner). The DB `entitlements` row is still the **authority for access**: it decides zot tokens and iOS unlocks. The NFT is the portable ownership record, minted through `ChainAnchor` (§4c), and its token metadata points at the OCI digest. Per platform: §0.2.
@@ -400,7 +421,7 @@ So App4.Dog needs **one ACA request**, and the PromptExecution test app needs **
 - `appstore_apps` has a **global** `UNIQUE (bundle_id, environment)`. Constraints apply across tenants even under RLS, so one app environment can never point at two shops.
 - No cross-tenant routing table, so the RLS guard holds.
 
-**Signing (multi-store).** `crk-api` resolves shop → `appstore_apps` row → `key_ref`. It fetches that team's key through the Secrets Manager extension and caches the parsed `SigningKey` per `key_ref` for each Lambda instance.
+**Signing (multi-store).** `crk-api` resolves shop → `appstore_apps` row → `key_ref`. It fetches that team's key through the Parameters and Secrets Lambda extension (SSM) and caches the parsed `SigningKey` per `key_ref` for each Lambda instance.
 
 **Shared reporting and analytics** (cross-tenant on purpose, kept separate from the request path):
 - Postgres role `crk_reporting`: `BYPASSRLS`, read-only (`default_transaction_read_only = on`), with `SELECT` only on a `reporting` schema of views (orders, appstore_transactions, entitlements, payments). No app function can assume it.
@@ -467,11 +488,11 @@ No SPIRE agent runs inside Lambda, so SVIDs are **pushed** to the function inste
 
 ```mermaid
 flowchart LR
-  S[SPIRE Server<br/>trust domain promptexecution.com] --> A[SPIRE Agent on our servers<br/>svidstore aws_secretsmanager]
-  A -- X.509-SVID per entry, rotated --> SM[(Secrets Manager<br/>spire-svid/{env}/{fn}, aws/secretsmanager key)]
+  S[SPIRE Server<br/>trust domain promptexecution.com] --> A[SPIRE Agent on fung1/sm3lly<br/>spiffe-helper per Lambda identity]
+  A -- X.509-SVID per Lambda identity, rotated --> SM[(SSM Parameter Store SecureString<br/>/crk/{env}/svid/{fn}, aws/ssm key)]
   SM -- Parameters and Secrets extension, cached --> L[crk-api / crk-webhooks / crk-worker]
   L -- mTLS SVID --> PG[(Postgres via PgBouncer)]
-  L -- IAM role --> K[(Secrets Manager: IAP .p8, Stripe)]
+  L -- IAM role --> K[(SSM SecureString: IAP .p8, Stripe, RVS)]
 ```
 
 
@@ -479,9 +500,9 @@ flowchart LR
 
 | Component | Where | Plugins / config | Standing cost |
 |---|---|---|---|
-| `spire-server` (×2, HA) | Servers | DataStore `sql` → the same Postgres (separate DB). KeyManager `disk`. UpstreamAuthority `disk`: an offline root CA signs the intermediate. NodeAttestor `x509pop` (each host gets a cert from the offline CA), plus `join_token` for bootstrap. If any host is EC2, also `aws_iid`. **Not `aws_pca`**: AWS Private CA costs about $400/month standing | none |
+| `spire-server` | **Existing design** ([infra docs/spire-workload-identity.md](https://github.com/PromptExecution/infrastructure/blob/main/docs/spire-workload-identity.md)): trust domain `promptexecution.com`, OIDC at `spire-oidc.promptexecution.com`, agents on `sm3lly` and `fung1` (`fleet/spire-agents.json`). Host to be decided (Q26) | Today: SQLite, `join_token`, KeyManager `disk`. Target: DataStore `sql` → Postgres. KeyManager `disk`. UpstreamAuthority `disk`: an offline root CA signs the intermediate. NodeAttestor `x509pop` (each host gets a cert from the offline CA), plus `join_token` for bootstrap. If any host is EC2, also `aws_iid`. **Not `aws_pca`**: AWS Private CA costs about $400/month standing | none |
 | `spire-agent` | Every server | NodeAttestor `x509pop`. WorkloadAttestor `unix` (uid, path, sha256) and `systemd` (unit). Add `docker` if services are containerized | none |
-| `spire-agent` + **SVIDStore `aws_secretsmanager`** | One server (two for HA) | Pushes Lambda SVIDs to Secrets Manager (step 2 below). Its AWS credentials come from **JWT-SVID → IAM OIDC federation** (`AssumeRoleWithWebIdentity`, free), not long-lived keys | Secrets Manager $0.40 per secret per month |
+| **SVID push to SSM** (Q15: $0) | fung1 (sm3lly as standby) | No SVIDStore plugin exists for SSM, so the push is assembled from parts:<br>- One `spiffe-helper` per Lambda identity, running as its own unix user. The `unix:user:svid-crk-api` selector gives exactly one SVID per user.<br>- `spiffe-helper` writes the cert and key and calls `cmd` on every rotation: `aws ssm put-parameter --type SecureString --overwrite --name /crk/{env}/svid/{fn}`.<br>- There's no new Rust code.<br>- AWS credentials come from **JWT-SVID → IAM OIDC federation** (`AssumeRoleWithWebIdentity` against `spire-oidc.promptexecution.com`; free).<br>- Cert, key and chain for P-256 are about 2–3 KB, under the 4 KB standard-tier limit | **$0**: standard parameters are free, and the `aws/ssm` key is free |
 | `spire-oidc-discovery-provider` | Servers, public HTTPS `oidc.aws.promptexecution.com` | Publishes JWKS so AWS IAM (OIDC provider), zot (`bearer.oidc`) and GitHub/others can verify JWT-SVIDs | none |
 | `spiffe-helper` | Next to SPIFFE-unaware daemons | Writes and rotates SVID cert files, then reloads the daemon: PgBouncer, Postgres server cert, zot TLS | none |
 | `ghostunnel` (optional) | Server edge | SPIFFE-native mTLS proxy in front of PgBouncer or zot | none |
@@ -494,18 +515,18 @@ Workload SPIFFE IDs:
 
 The flow, step by step:
 1. **SPIFFE IDs** are `spiffe://promptexecution.com/{env}/lambda/{fn}`, for example `spiffe://promptexecution.com/prod/lambda/crk-webhooks`. Add `…/{env}/reporting/{consumer}` for analytics readers.
-2. **Registration entries** are created with `-storeSVID` and the selectors `aws_secretsmanager:secretname:spire-svid/{env}/{fn}` and `aws_secretsmanager:region:…`. Each environment gets its own entries.
-3. **The SPIRE agent** runs the `svidstore "aws_secretsmanager"` plugin. Its IAM role can only `PutSecretValue` / `CreateSecret` under `spire-svid/*`.
-4. **Each Lambda's execution role** can `GetSecretValue` on **its own** `spire-svid/{env}/{fn}` and nothing else, so a function is entitled to exactly one SVID.
+2. **Registration entries.** One per Lambda identity: parent = the fung1 agent, selector `unix:user:svid-{env}-{fn}`. Each environment gets its own entries.
+3. **The pusher's IAM role** (assumed with the JWT-SVID) can only `ssm:PutParameter` on `/crk/*/svid/*`.
+4. **Each Lambda's execution role** can `ssm:GetParameter` on **its own** `/crk/{env}/svid/{fn}` and nothing else, so a function is entitled to exactly one SVID.
 5. **Rotation.** The agent re-pushes before expiry. The function re-reads when the extension's cache TTL (≤ ¼ of the SVID TTL) runs out, and reconnects the DB pool when the certificate changes.
 6. **What uses the SVID:**
    - DB mTLS (option B).
    - Service-to-service calls to any non-AWS internal service, which verify against the SPIRE trust bundle.
-   - The function's own Apple and Stripe secrets are still read with the IAM role. AWS IAM is the authority on AWS resources, and SPIRE does not front Secrets Manager.
+   - The function's own Apple, Stripe and Amazon secrets are still read with the IAM role. AWS IAM is the authority on AWS resources, and SPIRE does not front SSM.
 7. **Terraform/CI:** GitHub Actions deploys through OIDC → IAM role. Optional: the operator workstation and CI get AWS credentials from SVIDs through **IAM Roles Anywhere** (trust anchor = SPIRE upstream CA, `aws-spiffe-workload-helper`).
 8. **Watch:** AWS IAM "agent and workload identity" (SPIFFE, in preview since 2026-12-04) currently covers EKS and AgentCore, **not Lambda**. If Lambda support arrives, it could replace the svidstore push. Re-evaluate at M8.
 
-🚩 An SVID stored in Secrets Manager is a bearer credential while it is valid. Keep the TTL short (≤ 1 h), use one secret per function (AWS-managed key: no $1/month CMK), and have CloudTrail alert on any `GetSecretValue` from a principal that isn't the matching function role.
+🚩 An SVID stored in SSM is a bearer credential while it is valid. Keep the TTL short (≤ 1 h), use one parameter per function (`aws/ssm` managed key, no $1/month CMK), and have CloudTrail alert on any `GetParameter` from a principal that isn't the matching function role.
 
 ### 7a.4 Terraform layout (OpenTofu ≥ 1.10)
 
@@ -554,7 +575,7 @@ The owner's target is analytics **under $1/month total, with usage-only charges*
 | KMS customer-managed keys | $1/key/month | **Avoided**: AWS-managed keys |
 | QuickSight | Per user per month | **Avoided**: Athena only |
 | RDS + RDS Proxy | Instance-hours | **Avoided**: option B, Postgres on our servers |
-| **Secrets Manager** | **$0.40/secret/month** | **Remaining**: 3 Lambda SVIDs + IAP keys per Apple team + Stripe ≈ 6–8 secrets ≈ **$2.40–3.20/month**. Alternative: SSM Parameter Store SecureString (standard tier, free) for the Apple and Stripe keys, which leaves only the 3 SVID secrets, ≈ $1.20/month. The SPIRE svidstore has no SSM plugin (Q15) |
+| Secrets | **$0** (Q15 resolved) | **SSM Parameter Store, standard tier, SecureString**, declared as code in [PromptExecution/infrastructure#379](https://github.com/PromptExecution/infrastructure/pull/379) (`terraform/aws/ssm-crk-secrets.tf`, `SSM-CRK-SECRETS.md`; no clickops), with the AWS-managed `aws/ssm` key, which has no monthly fee. It holds Lambda SVIDs, Apple IAP keys, Stripe keys and Amazon RVS secrets. Limits: 4 KB per value, 10,000 parameters, default throughput. KMS decrypt calls on the AWS-managed key fall in the free tier at Lambda-cached volumes. zot's bearer verification key is a file on fung1. **Secrets Manager is not used** |
 | Route53 | $0.50 per hosted zone per month | Existing zone; a new store domain zone adds $0.50 |
 | Lambda, API Gateway HTTP API, EventBridge Scheduler, CloudWatch Logs | Usage only | Set log retention to 14 days |
 
@@ -639,7 +660,7 @@ The review bar for every PR is the same: draft PR, then review-council, gauntlet
 | Out-of-order or missing notifications (no sandbox retries) | `signedDate` FSM plus history sweep |
 | Price change after the customer has been notified is blocked; India price increases unsupported | Surface `errorCode` to admin; no auto-retry |
 | Stale `consistencyToken` → `InvalidConsistencyTokenError` | Always read the latest renewal info first |
-| Key leak | Secrets Manager + KMS, IAP keys readable only by `crk-api`/`crk-worker`, one secret per Apple team, redacted `Debug`, no DB or tfstate storage. A leaked team key affects all of that team's apps: revoke it in App Store Connect and rotate `key_ref` |
+| Key leak | SSM SecureString, IAP keys readable only by `crk-api`/`crk-worker`, one secret per Apple team, redacted `Debug`, no DB or tfstate storage. A leaked team key affects all of that team's apps: revoke it in App Store Connect and rotate `key_ref` |
 | Cross-tenant leak via shared backend | RLS on every tenant table (guard test), global UNIQUE on app environment, the reporting role is the only BYPASSRLS role and is read-only on views |
 | One app has only 2 notification URLs | Max 2 stores per app (prod + staging); more stores need more apps |
 | Phygital claim code read as "own unlock mechanism" (3.1.1 bans QR or license-key unlocks) | Rely on 3.1.4: the toy is optional, and every claimable critter is also an ACA SKU. Explain this in App Review notes and give a reviewer claim code |
@@ -647,7 +668,7 @@ The review bar for every PR is the same: draft PR, then review-council, gauntlet
 | FX drift between quote and purchase | 15-min quote TTL; the order stores the frozen Apple amount and the rate |
 | Lambda DB connection storms | `connect_lazy`, pool max 2, reserved concurrency, PgBouncer/RDS Proxy |
 | RDS Proxy pinning with sqlx prepared statements (option A) | Spike in M8; fall back to option B |
-| SVID in Secrets Manager is a bearer credential | ≤ 1 h TTL, per-fn secret + KMS, CloudTrail alert |
+| SVID in SSM is a bearer credential | ≤ 1 h TTL, per-fn parameter, CloudTrail alert |
 | SPIRE agent down → SVIDs expire → DB auth fails | Two agents (HA), alarm when the SVID's remaining TTL < 50% |
 
 ## 12. Open questions (owner)
@@ -665,8 +686,10 @@ The review bar for every PR is the same: draft PR, then review-council, gauntlet
 - ~~**Q11.**~~ **Resolved:** creator-designed critters, on Android and web only. Creator payouts will need Stripe Connect (KYC/tax) when monetized; YAGNI until then.
 - ~~**Q12.**~~ **Resolved:** ECB daily reference rates. The default rounding policy per shop is still open (recommend `nearest`).
 - ~~**Q13.**~~ **Resolved:** zot, on the servers (§4a).
-- **Q15.** Do the ~$1.20–3.20/month of Secrets Manager standing costs fit the budget? The alternative is SSM Parameter Store for the Apple and Stripe keys.
-- **Q16.** Where does the Cloudflare critter-package code live? Diffing it against zot's features decides what to delete.
+- ~~**Q15.**~~ **Resolved:** SSM Parameter Store standard tier, $0 (§7a.5).
+- ~~**Q16.**~~ **Resolved:** found in `PromptExecution/infrastructure` #294/#296/#361–#364/#372 and `app4dog/workspace` #387/#388/#413; assessed in §4a.
+- **Q25.** Who mints the zot access token: the App4.Dog middleware (recommended, it owns family entitlements), or commercerack?
+- **Q26.** SPIRE server home: vultr1 was destroyed (infra#265), and the rock-5c replacement (infra#266) was closed unmerged. Where does it run now? Lambda SVIDs, zot mTLS and DB mTLS all depend on it.
 - ~~**Q14.**~~ **Resolved:** FURT is an internal points ledger with an adapter trait. Earn and conversion rates are set per shop.
 - **Q17.** Partly resolved: critters are NFTs. Still wanted: the "app4.dog" or "crypt0" notes.
 - **Q19.** Which chain/pallet: Polkadot Asset Hub `nfts`, or a specific Kusama parachain (from the notes)?
