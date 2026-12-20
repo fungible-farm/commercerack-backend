@@ -188,7 +188,7 @@ open http://localhost:8025. Without Docker: `just mailpit` (or `CRK_SMTP_URL=fil
 just test-db && export DATABASE_URL=…   # or any Postgres ≥ 15
 just rust-ci api-test
 just mutants                            # cargo-mutants on pure crates (cargo install cargo-mutants --locked)
-just up && CRK_OWNER_PASSWORD=… just demo-shop   # compose: Postgres 17 + API :8080; demo-shop is idempotent
+just up && CRK_OWNER_PASSWORD=… just demo-shop   # compose: Postgres 16 + API :8080; demo-shop is idempotent
 commercerack bootstrap --if-missing --handle demo --name Demo --domain localhost --owner-email o@x.test  # existing handle → its id, no changes
 just review-council base=origin/master; just gauntlet base=origin/master   # adversarial review (Claude Code headless) → reviews/
 just openapi                            # openapi.json for frontend client generation

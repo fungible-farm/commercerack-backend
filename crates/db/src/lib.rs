@@ -40,7 +40,10 @@ pub fn map_err(e: sqlx::Error) -> Error {
             Some("23503") => {
                 Error::invalid(format!("reference: {}", d.constraint().unwrap_or("fk")))
             }
-            Some("23514" | "22P02" | "23502") => Error::invalid(d.message().to_owned()),
+            // 🚩 never echo d.message(): it carries table/column/constraint names
+            Some("23514" | "22P02" | "23502" | "22003") => {
+                Error::invalid("value rejected by database constraints")
+            }
             _ => Error::Internal(e.to_string()),
         },
         _ => Error::Internal(e.to_string()),

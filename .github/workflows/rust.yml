@@ -1,4 +1,4 @@
-# Rust workspace: fmt, clippy pedantic, unit + proptest tests, then DB-backed tests on Postgres 17; mutants on PR diffs.
+# Rust workspace: fmt, clippy pedantic, unit + proptest tests, then DB-backed tests on Postgres 16 (matches infra image); mutants on PR diffs.
 name: rust
 on:
   push:
@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:17
+        image: postgres:16
         env:
           POSTGRES_HOST_AUTH_METHOD: trust
         ports: ["5432:5432"]
@@ -52,7 +52,7 @@ jobs:
         shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
     services:
       postgres:
-        image: postgres:17
+        image: postgres:16
         env:
           POSTGRES_HOST_AUTH_METHOD: trust
         ports: ["5432:5432"]

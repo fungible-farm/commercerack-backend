@@ -153,7 +153,7 @@ async fn worker_expires_pending_orders(pool: PgPool) {
     );
 
     let ttl = Sweeps {
-        pending_ttl: Some(Duration::from_secs(60)),
+        pending_ttl: Some(Duration::from_mins(1)),
         stripe: None,
     };
     let expired = with_worker(&pool, ttl, || {

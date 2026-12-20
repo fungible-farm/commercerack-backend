@@ -17,7 +17,7 @@ use hashlink::LruCache;
 use crate::AppState;
 
 /// How often a limiter forgets idle keys (`retain_recent` + `shrink_to_fit`), amortised over checks.
-const GC_EVERY: Duration = Duration::from_secs(60);
+const GC_EVERY: Duration = Duration::from_mins(1);
 /// An (account, client) pair that logged in successfully skips the per-account cap for this long.
 const KNOWN_TTL: Duration = Duration::from_hours(30 * 24);
 /// Remembered staff (account, client) pairs per process (LRU beyond). Only staff logins fill it.
