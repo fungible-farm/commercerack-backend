@@ -278,3 +278,36 @@ async fn expired_sessions_are_purged(pool: PgPool) {
         0
     );
 }
+
+/// The worker purges expired sessions on its own (no sweep config needed).
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn worker_purges_expired_sessions(pool: PgPool) {
+    let shop = new_id();
+    sqlx::query("INSERT INTO shops (id, handle, name) VALUES ($1, 'purgew', 'Purge W')")
+        .bind(shop)
+        .execute(&pool)
+        .await
+        .expect("shop");
+    sqlx::query(
+        "INSERT INTO sessions (token_hash, shop_id, kind, subject_id, expires_at) \
+         VALUES (sha256('x'::bytea), $1, 'staff', gen_random_uuid(), now() - interval '1 second')",
+    )
+    .bind(shop)
+    .execute(&pool)
+    .await
+    .expect("session");
+    let p = pool.clone();
+    let purged = with_worker(&pool, Sweeps::default(), || {
+        let p = p.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM sessions")
+                .fetch_one(&p)
+                .await
+                .expect("count")
+                == 0
+        }
+    })
+    .await;
+    assert!(purged, "worker purges expired sessions");
+}
