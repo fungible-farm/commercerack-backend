@@ -2,7 +2,7 @@
 
 Fork of the CommerceRack backend (release 201408): multi-tenant e-commerce backend-as-a-service (catalog, cart, checkout, orders, marketplace syndication) exposing a JSON API consumed by [anycommerce](https://github.com/fungible-farm/anycommerce).
 
-**Status:** legacy Perl 5 / MySQL / uWSGI. Port to Rust + Postgres in progress. Nothing in this repo runs end-to-end today.
+**Status:** `master` is still the legacy Perl 5 / MySQL / uWSGI tree (reference only; nothing here runs). The product is now a **zero-Perl Rust + Postgres** backend, built greenfield in stacked PRs: #6 core API → #5 payments → #8 zero-Perl (deletes the Perl tree; history keeps it at `89969e0`). See [docs/porting-status.md](docs/porting-status.md).
 
 ## Goals
 
@@ -10,9 +10,9 @@ The port MUST:
 
 1. Replace Perl with Rust (b00t rust patterns, stable ≥ 1.91).
 2. Replace MySQL with Postgres (sqlx migrations).
-3. Ship as OCI containers.
+3. Ship as OCI containers (Postgres 16, same major as the shared infra image `PromptExecution/infrastructure` → `pods/postgres`: pgvecto-rs + PostGIS + SSL).
 4. Drop features whose upstream APIs are dead; replace hand-rolled integrations with maintained crates/SDKs.
-5. Keep JSON API (`/jsonapi/`) wire-compatible with the anycommerce frontend until the frontend migrates.
+5. Serve a REST/OpenAPI API consumed by the anycommerce frontend (the legacy `/jsonapi/` wire format is NOT preserved; the frontend uses the Rust REST client).
 
 ## Docs
 
@@ -22,6 +22,7 @@ The port MUST:
 | [docs/development.md](docs/development.md) | Local setup, toolchain, `just` recipes, env gotchas |
 | [docs/schema.md](docs/schema.md) | Database notes, MySQL→Postgres mapping pointer |
 | [docs/payments.md](docs/payments.md) | Stripe (cards, Google Pay, Apple Pay) flow, env, routes, ZPAY gateway status (PR #2) |
+| `docs/api.md` (on PR #6/#8) | Rust API: crates, tenancy/RLS, checkout flow, just recipes |
 | [docs/porting-status.md](docs/porting-status.md) | Subsystem inventory, size, port/drop decisions, status |
 | [docs/legacy/](docs/legacy/) | Original 2014 README and CentOS build notes (reference only) |
 
