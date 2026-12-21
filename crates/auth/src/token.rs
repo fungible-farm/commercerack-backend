@@ -85,6 +85,20 @@ async fn insert_session(
     Ok(t)
 }
 
+/// End every session of one staff user (review round 4 F1: Entra stopped granting a role). Returns how
+/// many were deleted.
+pub async fn revoke_staff_sessions(pool: &PgPool, shop_id: Id, staff_id: Id) -> Result<u64, Error> {
+    Ok(sqlx::query(
+        "DELETE FROM sessions WHERE shop_id = $1 AND kind = 'staff' AND subject_id = $2",
+    )
+    .bind(shop_id)
+    .bind(staff_id)
+    .execute(pool)
+    .await
+    .db()?
+    .rows_affected())
+}
+
 pub async fn revoke_session(pool: &PgPool, token: &str) -> Result<(), Error> {
     sqlx::query("DELETE FROM sessions WHERE token_hash = $1")
         .bind(digest(token))

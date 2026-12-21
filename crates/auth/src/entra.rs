@@ -163,42 +163,60 @@ impl Policy {
     }
 }
 
-/// Find-or-provision this shop's staff user for the Entra principal and set its role to what Entra
-/// granted (Entra is authoritative: a demotion there applies at the next sign-in; sessions are short).
-/// An existing password staff row with the same sign-in name is linked: staff rows are created by the
-/// shop owner, and the tenant-pinned Entra name is not self-asserted. Runs in the shop's tenant tx.
+/// SQL guard: not the shop owner's own password row (bootstrap). SSO never changes its role or password.
+macro_rules! not_shop_owner {
+    () => {
+        "NOT (role = 'owner' AND password_hash IS NOT NULL)"
+    };
+}
+
+async fn linked(tx: &mut Tx, issuer: &str, oid: &str) -> Result<Option<Id>, Error> {
+    sqlx::query_scalar(
+        "SELECT staff_user_id FROM staff_identities WHERE issuer = $1 AND subject = $2",
+    )
+    .bind(issuer)
+    .bind(oid)
+    .fetch_optional(&mut **tx)
+    .await
+    .db()
+}
+
+/// The staff user for the Entra principal, with its role set to what Entra granted (Entra is
+/// authoritative for linked rows; a demotion there applies at the next sign-in). Runs in the shop's
+/// tenant tx. `None`: the principal is not linked and its sign-in name is taken in this shop.
+///
+/// Review round 4 F1: the principal is found ONLY by its stable `oid` (`staff_identities`, the issuer
+/// pins the tenant). A first sign-in provisions a new passwordless row; it never adopts an existing row
+/// by `preferred_username` / `upn` (mutable in Entra, not for authorization), so a password row is
+/// neither raised nor lowered by SSO. Such a row joins Entra only by an explicit [`link_staff`].
+/// Linked rows other than the shop owner's are Entra-only (password cleared).
 pub async fn sign_in_staff(
     tx: &mut Tx,
     shop_id: Id,
     issuer: &str,
     c: &EntraClaims,
     role: Role,
-) -> Result<Id, Error> {
-    let linked: Option<Id> = sqlx::query_scalar(
-        "SELECT staff_user_id FROM staff_identities WHERE issuer = $1 AND subject = $2",
-    )
-    .bind(issuer)
-    .bind(&c.oid)
-    .fetch_optional(&mut **tx)
-    .await
-    .db()?;
-    let uid = if let Some(u) = linked {
+) -> Result<Option<Id>, Error> {
+    let uid = if let Some(u) = linked(tx, issuer, &c.oid).await? {
         u
     } else {
-        let u: Id = sqlx::query_scalar(
+        let created: Option<Id> = sqlx::query_scalar(
             "INSERT INTO staff_users (id, shop_id, email, role) VALUES ($1, $2, $3, $4) \
-             ON CONFLICT (shop_id, email) DO UPDATE SET email = staff_users.email RETURNING id",
+             ON CONFLICT (shop_id, email) DO NOTHING RETURNING id",
         )
         .bind(new_id())
         .bind(shop_id)
         .bind(c.login_name())
         .bind(role.as_str())
-        .fetch_one(&mut **tx)
+        .fetch_optional(&mut **tx)
         .await
         .db()?;
+        let Some(u) = created else {
+            // a concurrent first sign-in of the same principal may have provisioned it just now
+            return linked(tx, issuer, &c.oid).await;
+        };
         sqlx::query(
-            "INSERT INTO staff_identities (shop_id, issuer, subject, staff_user_id) VALUES ($1, $2, $3, $4) \
-             ON CONFLICT DO NOTHING",
+            "INSERT INTO staff_identities (shop_id, issuer, subject, staff_user_id) VALUES ($1, $2, $3, $4)",
         )
         .bind(shop_id)
         .bind(issuer)
@@ -207,22 +225,109 @@ pub async fn sign_in_staff(
         .execute(&mut **tx)
         .await
         .db()?;
-        sqlx::query_scalar(
-            "SELECT staff_user_id FROM staff_identities WHERE issuer = $1 AND subject = $2",
-        )
-        .bind(issuer)
-        .bind(&c.oid)
-        .fetch_one(&mut **tx)
-        .await
-        .db()?
+        u
     };
-    sqlx::query("UPDATE staff_users SET role = $2 WHERE id = $1 AND role <> $2")
-        .bind(uid)
-        .bind(role.as_str())
-        .execute(&mut **tx)
-        .await
-        .db()?;
-    Ok(uid)
+    sqlx::query(concat!(
+        "UPDATE staff_users SET role = $2, password_hash = NULL WHERE id = $1 AND ",
+        not_shop_owner!(),
+        " AND (role <> $2 OR password_hash IS NOT NULL)"
+    ))
+    .bind(uid)
+    .bind(role.as_str())
+    .execute(&mut **tx)
+    .await
+    .db()?;
+    Ok(Some(uid))
+}
+
+/// Entra granted no role (removed from the group / app role, JIT elevation ended): a linked row other
+/// than the shop owner's is demoted to `staff` and loses any password. Returns the demoted staff id, whose
+/// sessions the caller ends ([`crate::token::revoke_staff_sessions`]).
+pub async fn on_denied(tx: &mut Tx, issuer: &str, oid: &str) -> Result<Option<Id>, Error> {
+    let Some(uid) = linked(tx, issuer, oid).await? else {
+        return Ok(None);
+    };
+    let n = sqlx::query(concat!(
+        "UPDATE staff_users SET role = 'staff', password_hash = NULL WHERE id = $1 AND ",
+        not_shop_owner!()
+    ))
+    .bind(uid)
+    .execute(&mut **tx)
+    .await
+    .db()?
+    .rows_affected();
+    Ok((n == 1).then_some(uid))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkError {
+    /// This principal, or this staff row, already has an Entra link in the shop.
+    AlreadyLinked,
+    /// Entra grants no role: linking a non-owner row would clear its password and lock it out.
+    NoRole,
+}
+
+/// Explicit link (review round 4 F1): the signed-in staff user `uid` (password session) proves the
+/// Entra principal is theirs by presenting its token. From then on the row is found by `oid`; unless it
+/// is the shop owner's row, its password is cleared and its role comes from Entra (`role`).
+pub async fn link_staff(
+    tx: &mut Tx,
+    shop_id: Id,
+    uid: Id,
+    issuer: &str,
+    oid: &str,
+    role: Option<Role>,
+) -> Result<Result<(), LinkError>, Error> {
+    let taken: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM staff_identities WHERE issuer = $1 AND (subject = $2 OR staff_user_id = $3))",
+    )
+    .bind(issuer)
+    .bind(oid)
+    .bind(uid)
+    .fetch_one(&mut **tx)
+    .await
+    .db()?;
+    if taken {
+        return Ok(Err(LinkError::AlreadyLinked));
+    }
+    let owner: bool = sqlx::query_scalar(concat!(
+        "SELECT NOT (",
+        not_shop_owner!(),
+        ") FROM staff_users WHERE id = $1"
+    ))
+    .bind(uid)
+    .fetch_optional(&mut **tx)
+    .await
+    .db()?
+    .ok_or(Error::Unauthorized)?;
+    let Some(role) = role.or(owner.then_some(Role::Owner)) else {
+        return Ok(Err(LinkError::NoRole));
+    };
+    let inserted = sqlx::query(
+        "INSERT INTO staff_identities (shop_id, issuer, subject, staff_user_id) VALUES ($1, $2, $3, $4) \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(shop_id)
+    .bind(issuer)
+    .bind(oid)
+    .bind(uid)
+    .execute(&mut **tx)
+    .await
+    .db()?
+    .rows_affected();
+    if inserted == 0 {
+        return Ok(Err(LinkError::AlreadyLinked));
+    }
+    sqlx::query(concat!(
+        "UPDATE staff_users SET role = $2, password_hash = NULL WHERE id = $1 AND ",
+        not_shop_owner!()
+    ))
+    .bind(uid)
+    .bind(role.as_str())
+    .execute(&mut **tx)
+    .await
+    .db()?;
+    Ok(Ok(()))
 }
 
 #[cfg(test)]

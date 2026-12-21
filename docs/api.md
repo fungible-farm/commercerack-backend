@@ -56,7 +56,8 @@ Composite FKs `(shop_id, id)` stop child rows pointing across tenants; `tenant_f
   password login. One IdP login = one customer **per shop**. The Zitadel access token also works directly as
   the storefront/payments bearer (non-`crk_` bearer). See [zitadel-sso.md](zitadel-sso.md).
 - Staff SSO (Microsoft Entra ID, never Zitadel): `POST /admin/api/v1/auth/entra {shop, access_token}`; role from
-  Entra app roles / managed group; every admin login and request is an `audit` event. See [entra-admin.md](entra-admin.md).
+  Entra app roles / managed group; every admin login and request is an `audit` event. Existing password staff
+  rows join only via `POST /admin/api/v1/auth/entra/link {access_token}` (their own session). See [entra-admin.md](entra-admin.md).
 
 ### Rate limits and client IP
 

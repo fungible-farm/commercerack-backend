@@ -24,6 +24,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(login))
         .routes(routes!(entra_login))
+        .routes(routes!(entra_link))
         .routes(routes!(logout))
         .routes(routes!(shop))
         .routes(routes!(
@@ -243,10 +244,6 @@ async fn entra_login(
             shop = %b.shop, entra_oid = %c.oid, entra_tid = %c.tid, azp = c.azp.as_deref().unwrap_or(""),
             app_only = c.is_app(), ip = %ip.0);
     };
-    let role = entra.policy.decide(&c).map_err(|d| {
-        audit_denied(d.as_str());
-        Error::Forbidden
-    })?;
     let shop_id: Uuid = sqlx::query_scalar("SELECT id FROM shops WHERE handle = $1::citext")
         .bind(&b.shop)
         .fetch_optional(&st.pool)
@@ -256,16 +253,30 @@ async fn entra_login(
             audit_denied("unknown_shop");
             Error::Forbidden
         })?;
-    let mut t = tx(&st, shop_id).await?;
-    let uid = commercerack_auth::entra::sign_in_staff(
-        &mut t,
-        shop_id,
-        &entra.verifier.config().issuer,
-        &c,
-        role,
-    )
-    .await?;
-    commit(t).await?;
+    let issuer = &entra.verifier.config().issuer;
+    let mut db = tx(&st, shop_id).await?;
+    let role = match entra.policy.decide(&c) {
+        Ok(r) => r,
+        Err(d) => {
+            // review round 4 F1: role loss in Entra demotes a linked row and ends its sessions now
+            let demoted = commercerack_auth::entra::on_denied(&mut db, issuer, &c.oid).await?;
+            commit(db).await?;
+            if let Some(uid) = demoted {
+                let n = token::revoke_staff_sessions(&st.pool, shop_id, uid).await?;
+                tracing::warn!(target: "audit", event = "admin.entra.demoted", shop_id = %shop_id,
+                    staff_id = %uid, entra_oid = %c.oid, sessions_revoked = n);
+            }
+            audit_denied(d.as_str());
+            return Err(Error::Forbidden);
+        }
+    };
+    let Some(uid) =
+        commercerack_auth::entra::sign_in_staff(&mut db, shop_id, issuer, &c, role).await?
+    else {
+        audit_denied("link_required");
+        return Err(Error::Forbidden);
+    };
+    commit(db).await?;
     let token = token::create_session(
         &st.pool,
         shop_id,
@@ -278,6 +289,60 @@ async fn entra_login(
         shop_id = %shop_id, staff_id = %uid, role = role.as_str(), entra_oid = %c.oid, entra_tid = %c.tid,
         azp = c.azp.as_deref().unwrap_or(""), app_only = c.is_app(), ip = %ip.0);
     Ok(Json(TokenResponse { token }))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct EntraLink {
+    /// Microsoft Entra ID v2 access token for this API, of the person signed in with this session.
+    pub access_token: String,
+}
+
+/// Link the signed-in staff user (password session) to their Entra principal (`oid`). Entra sign-in
+/// never adopts an existing staff row by name (review round 4 F1); this explicit link is the only way.
+/// After it, the row is found by `oid`, its password is cleared and its role comes from Entra, except
+/// for the shop owner's row, which keeps its password and owner role. 403 when Entra grants no role
+/// (non-owner), 409 when the principal or the row is already linked, 404 when Entra is off.
+#[utoipa::path(post, path = "/auth/entra/link", tag = "admin", request_body = EntraLink, security(("bearer" = [])),
+    responses((status = 204), (status = 401), (status = 403), (status = 404), (status = 409), (status = 429)))]
+async fn entra_link(
+    State(st): State<AppState>,
+    ip: crate::limit::ClientIp,
+    s: Staff,
+    Body(b): Body<EntraLink>,
+) -> Result<StatusCode, Error> {
+    use commercerack_auth::entra::{EntraClaims, LinkError};
+    let entra = st.entra.as_ref().ok_or(Error::NotFound)?;
+    if s.via_api_key {
+        return Err(Error::Forbidden);
+    }
+    st.limits.sso(&ip)?;
+    let c: EntraClaims = entra.verifier.verify_claims(&b.access_token).await?;
+    let issuer = &entra.verifier.config().issuer;
+    let mut db = tx(&st, s.shop_id).await?;
+    let linked = commercerack_auth::entra::link_staff(
+        &mut db,
+        s.shop_id,
+        s.actor_id,
+        issuer,
+        &c.oid,
+        entra.policy.decide(&c).ok(),
+    )
+    .await?;
+    let outcome = match linked {
+        Ok(()) => "success",
+        Err(LinkError::AlreadyLinked) => "already_linked",
+        Err(LinkError::NoRole) => "no_role",
+    };
+    tracing::info!(target: "audit", event = "admin.entra.link", outcome, shop_id = %s.shop_id,
+        staff_id = %s.actor_id, entra_oid = %c.oid, entra_tid = %c.tid, ip = %ip.0);
+    match linked {
+        Ok(()) => {
+            commit(db).await?;
+            Ok(StatusCode::NO_CONTENT)
+        }
+        Err(LinkError::AlreadyLinked) => Err(Error::conflict("already linked to Entra")),
+        Err(LinkError::NoRole) => Err(Error::Forbidden),
+    }
 }
 
 /// Staff id when `password` matches the row's hash. Exactly one `verify` on every path (unknown email
