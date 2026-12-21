@@ -40,6 +40,12 @@ godot-sso-test port="18765":
     "${GODOT:-godot}" --headless --path . --import >/dev/null 2>&1 || true
     STUB_PORT={{port}} "${GODOT:-godot}" --headless --path . --script res://tests/device_grant_test.gd
 
+# same tests as a NON-superuser login role (RLS/SET ROLE/grant paths a superuser would mask). needs createrole+createdb
+api-test-nonsuper:
+    psql "${ADMIN_DATABASE_URL:-$DATABASE_URL}" -v ON_ERROR_STOP=1 -c "DO \$\$ BEGIN CREATE ROLE crk_login LOGIN CREATEDB CREATEROLE; EXCEPTION WHEN duplicate_object THEN NULL; END \$\$"
+    psql "${ADMIN_DATABASE_URL:-$DATABASE_URL}" -v ON_ERROR_STOP=1 -c "GRANT CONNECT, CREATE ON DATABASE postgres TO crk_login"
+    DATABASE_URL="$(echo "$DATABASE_URL" | sed -E 's#//[^@]*@#//crk_login@#')" cargo test --workspace -- --ignored
+
 # throwaway Postgres for api-test on :55432 (docker), prints DATABASE_URL to export
 test-db:
     docker run -d --rm --name crk-test-pg -p 127.0.0.1:55432:5432 -e POSTGRES_HOST_AUTH_METHOD=trust postgres:16
