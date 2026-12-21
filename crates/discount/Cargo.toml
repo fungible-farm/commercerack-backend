@@ -12,6 +12,7 @@ commercerack-db.workspace = true
 chrono.workspace = true
 serde.workspace = true
 sqlx.workspace = true
+structured-email-address.workspace = true
 utoipa.workspace = true
 uuid.workspace = true
 validator.workspace = true
