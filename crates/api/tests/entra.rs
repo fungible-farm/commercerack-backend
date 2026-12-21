@@ -160,10 +160,22 @@ impl T {
         .0
     }
 
+    /// shop-a's tenant tx: staff tables have forced RLS (also right for a non-superuser login role).
+    async fn shop_tx(&self) -> commercerack_db::Tx {
+        let shop: uuid::Uuid = sqlx::query_scalar("SELECT id FROM shops WHERE handle = 'shop-a'")
+            .fetch_one(&self.pool)
+            .await
+            .expect("shop");
+        commercerack_db::tenant_tx(&self.pool, shop)
+            .await
+            .expect("tx")
+    }
+
     async fn staff(&self, email: &str) -> Vec<(uuid::Uuid, String)> {
+        let mut tx = self.shop_tx().await;
         sqlx::query_as("SELECT id, role FROM staff_users WHERE email = $1")
             .bind(email)
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *tx)
             .await
             .expect("staff")
     }
@@ -295,15 +307,17 @@ impl T {
             .fetch_one(&self.pool)
             .await
             .expect("shop");
+        let mut tx = self.shop_tx().await;
         sqlx::query("INSERT INTO staff_users (id, shop_id, email, password_hash, role) VALUES ($1, $2, $3, $4, $5)")
             .bind(uuid::Uuid::now_v7())
             .bind(shop)
             .bind(email)
             .bind(hash)
             .bind(role)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .expect("staff");
+        tx.commit().await.expect("commit");
     }
 
     async fn password_login(&self, email: &str, password: &str) -> (StatusCode, Option<String>) {
@@ -330,8 +344,9 @@ impl T {
     }
 
     async fn identities(&self) -> i64 {
+        let mut tx = self.shop_tx().await;
         sqlx::query_scalar("SELECT count(*) FROM staff_identities")
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *tx)
             .await
             .expect("count")
     }
