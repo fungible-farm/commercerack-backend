@@ -172,10 +172,67 @@ fn once_keys() {
         let a: commercerack_core::Address =
             serde_json::from_value(c["in"].clone()).expect("address");
         assert_eq!(
-            commercerack_discount::address_key(&a),
-            c["want"].as_str().expect("want"),
+            commercerack_discount::address_key(&a).as_deref(),
+            c["want"].as_str(),
             "{}",
             c["why"]
         );
     }
+}
+
+fn addr(line1: &str, postal_code: &str, country: &str) -> commercerack_core::Address {
+    serde_json::from_value(serde_json::json!({
+        "line1": line1, "city": "c", "postal_code": postal_code, "country": country
+    }))
+    .expect("address")
+}
+
+/// Review round 4 F4: non-ASCII streets keep their letters (one key per building, not one per
+/// postcode), and look-alike / full-width spellings of one street collide.
+#[test]
+fn address_key_is_unicode_aware() {
+    use commercerack_discount::address_key as key;
+    let tokyo_a = key(&addr("東京都港区芝公園4-2-8", "105-0011", "JP"));
+    let tokyo_b = key(&addr("東京都港区芝公園3-1-1", "105-0011", "JP"));
+    assert!(
+        tokyo_a.as_deref().is_some_and(|k| k.contains('芝')),
+        "{tokyo_a:?}"
+    );
+    assert_ne!(tokyo_a, tokyo_b, "different buildings, same postcode");
+    let lenina_5 = key(&addr("ул. Ленина, 5", "620000", "RU"));
+    let lenina_7 = key(&addr("ул. Ленина, 7", "620000", "RU"));
+    let pushkina_5 = key(&addr("ул. Пушкина, 5", "620000", "RU"));
+    assert!(lenina_5.is_some());
+    assert_ne!(lenina_5, lenina_7);
+    assert_ne!(lenina_5, pushkina_5);
+    assert_eq!(
+        lenina_5,
+        key(&addr("УЛ ЛЕНИНА 5", "620 000", "ru")),
+        "case + punctuation + spacing"
+    );
+    // Cyrillic а (U+0430) / о (U+043E) in an English street name, full-width digits and letters
+    let latin = key(&addr("1 Main Street", "78701", "US"));
+    assert_eq!(latin.as_deref(), Some("US|78701|1mainst"));
+    assert_eq!(
+        key(&addr("1 M\u{430}in Street", "78701", "US")),
+        latin,
+        "homoglyph"
+    );
+    assert_eq!(
+        key(&addr("１ Ｍａｉｎ Ｓｔｒｅｅｔ", "７８７０１", "ＵＳ")),
+        latin,
+        "full-width (NFKC)"
+    );
+    assert_eq!(
+        key(&addr("1 Main Str\u{435}\u{435}t", "78701", "US")),
+        latin,
+        "homoglyph suffix"
+    );
+    assert_eq!(
+        key(&addr("Müller Straße 1", "10115", "DE")),
+        key(&addr("MÜLLER STRASSE 1", "10115", "DE")),
+        "case fold ß"
+    );
+    // nothing left of line1 → no key (the code refuses instead of lumping the postcode together)
+    assert_eq!(key(&addr(" -- . ", "78701", "US")), None);
 }

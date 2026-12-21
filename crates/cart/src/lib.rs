@@ -360,9 +360,9 @@ async fn applied_discount(
     if res.is_ok()
         && d.once_per_address
         && let Some(a) = address
-        && discount::repo::used_at(tx, d.id, a).await?
+        && let Some(why) = discount::repo::used_at(tx, d.id, a).await?
     {
-        res = Err(discount::Ineligible::AddressAlreadyUsed);
+        res = Err(why);
     }
     let amount = Money::new(*res.as_ref().unwrap_or(&0), subtotal.currency);
     Ok((
