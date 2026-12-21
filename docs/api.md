@@ -51,7 +51,11 @@ Composite FKs `(shop_id, id)` stop child rows pointing across tenants; `tenant_f
 - Customers: `POST /customers` creates a **new registered** customer; a guest record with the same email (from
   guest checkouts) stays separate and its orders are **not** adopted, and later anonymous checkouts never attach
   to a registered account (only a logged-in checkout does). Linking guest orders to an account needs a
-  verified-email flow (not yet).
+  verified email: SSO login provides it (below).
+- Customer SSO (Zitadel / any OIDC IdP): `POST /auth/oidc {"access_token"}` → the same `{token, customer}` as
+  password login. One IdP login = one customer **per shop**. See [zitadel-sso.md](zitadel-sso.md).
+- Staff SSO (Microsoft Entra ID, never Zitadel): `POST /admin/api/v1/auth/entra {shop, access_token}`; role from
+  Entra app roles / managed group; every admin login and request is an `audit` event. See [entra-admin.md](entra-admin.md).
 
 ### Rate limits and client IP
 
@@ -61,6 +65,12 @@ Composite FKs `(shop_id, id)` stop child rows pointing across tenants; `tenant_f
 | `CRK_RATE_LOGIN_ACCOUNT_PER_MIN` | 10 | attempts per account (shop + email, trimmed and case-folded exactly as login matches it) **from one client IP**: one source guessing at an account does not touch the owner's budget |
 | `CRK_RATE_LOGIN_ACCOUNT_GLOBAL_PER_MIN` | 100 | attempts per account from all clients together (distributed guessing). A client IP that logged in to (or registered) that account successfully in the last 30 days is exempt, so others cannot lock the owner out of the addresses they use |
 | `CRK_RATE_CODES_PER_MIN` | 20 | discount + gift card code attempts per client IP |
+| `CRK_OIDC_ISSUER` | (off) | customer SSO issuer, exactly as the IdP advertises it (e.g. `https://auth.app4.dog`); unset → `/auth/oidc` is 404. See zitadel-sso.md |
+| `CRK_OIDC_AUDIENCES` | | comma-separated accepted `aud` (Zitadel project id); required with an issuer |
+| `CRK_ENTRA_ISSUER` | (off) | staff SSO via Microsoft Entra ID: `https://login.microsoftonline.com/<tenant>/v2.0`; see entra-admin.md |
+| `CRK_ENTRA_AUDIENCES` | | API app registration client id |
+| `CRK_ENTRA_GROUP_ROLES` | | optional `<group id>=<role>,…`; app roles `Commerce.*` win |
+| `CRK_ENTRA_SESSION_TTL_HOURS` | 8 | Entra staff session lifetime |
 | `CRK_TRUSTED_PROXY_HOPS` | 0 | reverse proxies in front of the API that append to `X-Forwarded-For`. The client IP is the N-th entry **from the right** (the address the outermost trusted proxy saw); entries further left are client-controlled and ignored. `0`, too few entries, or a non-IP entry: the TCP peer |
 
 Behind a proxy keep `CRK_TRUSTED_PROXY_HOPS` equal to the number of proxies, otherwise every client shares the
@@ -196,6 +206,7 @@ open http://localhost:8025. Without Docker: `just mailpit` (or `CRK_SMTP_URL=fil
 ```sh
 just test-db && export DATABASE_URL=…   # or any Postgres ≥ 15
 just rust-ci api-test
+just sso-test                           # Zitadel/OIDC: mock IdP verifier tests + Postgres e2e
 just mutants                            # cargo-mutants on pure crates (cargo install cargo-mutants --locked)
 just up && CRK_OWNER_PASSWORD=… just demo-shop   # compose: Postgres 16 + API :8080; demo-shop is idempotent
 commercerack bootstrap --if-missing --handle demo --name Demo --domain localhost --owner-email o@x.test  # existing handle → its id, no changes
@@ -205,6 +216,6 @@ just openapi                            # openapi.json for frontend client gener
 
 ## Not yet (see plan §3/§7)
 
-Automatic/BOGO discounts, stacking, gift card purchase as a product, claiming guest orders after email verification,
+Automatic/BOGO discounts, stacking, gift card purchase as a product, claiming guest orders after email verification (SSO done; password accounts still unverified),
 a shared (cross-replica) rate limiter, carrier-calculated rates + handling fees, tax-inclusive pricing/exemptions, partial fulfillments + refunds tables, media reorder/alt edit + orphan sweep, search ranking/facets, outgoing webhooks (outbox is in place),
 cancellation email, mail retry backoff, staff user management endpoints.

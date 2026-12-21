@@ -33,6 +33,10 @@ pub struct AppState {
     pub cfg: Arc<Config>,
     pub media: commercerack_media::Store,
     pub limits: Arc<limit::Limits>,
+    /// Customer SSO token verifier (Zitadel); `None` → OIDC login off.
+    pub oidc: Option<Arc<commercerack_auth::oidc::Verifier>>,
+    /// Staff SSO (Microsoft Entra ID); `None` → Entra login off.
+    pub entra: Option<Arc<commercerack_auth::entra::Entra>>,
 }
 
 impl AppState {
@@ -47,7 +51,23 @@ impl AppState {
             limits: Arc::new(limit::Limits::new(&cfg)),
             cfg: Arc::new(cfg),
             media,
+            oidc: None,
+            entra: None,
         })
+    }
+
+    /// Enable Entra staff login (`POST /admin/api/v1/auth/entra`).
+    #[must_use]
+    pub fn with_entra(mut self, e: Option<commercerack_auth::entra::Entra>) -> Self {
+        self.entra = e.map(Arc::new);
+        self
+    }
+
+    /// Enable OIDC customer login (`POST /storefront/api/v1/auth/oidc`).
+    #[must_use]
+    pub fn with_oidc(mut self, v: Option<commercerack_auth::oidc::Verifier>) -> Self {
+        self.oidc = v.map(Arc::new);
+        self
     }
 }
 

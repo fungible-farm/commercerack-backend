@@ -1,0 +1,332 @@
+//! SSO (Zitadel OIDC) token exchange, end to end: mock IdP (wiremock) + real Postgres.
+//! Run: `just sso-test` (needs DATABASE_URL). Keys: crates/auth/tests/fixtures (throwaway, test-only).
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use commercerack_api::bootstrap::{NewShop, create_shop};
+use commercerack_api::{AppState, app};
+use commercerack_auth::oidc::{OidcConfig, Verifier};
+use commercerack_core::Currency;
+use commercerack_core::config::Config;
+use commercerack_db::MIGRATOR;
+use http_body_util::BodyExt;
+use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tower::ServiceExt;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const IDP_KEY: &str = include_str!("../../auth/tests/fixtures/test-only-idp-key.pem");
+const JWKS: &str = include_str!("../../auth/tests/fixtures/jwks.json");
+const AUD: &str = "app4dog-project";
+const SSO: &str = "/storefront/api/v1/auth/oidc";
+
+struct T {
+    app: Router,
+    pool: PgPool,
+    idp: MockServer,
+}
+
+impl T {
+    async fn new(pool: PgPool, oidc: bool) -> Self {
+        for (h, d) in [("shop-a", "shop.app4.test"), ("shop-b", "sh0p.app4.test")] {
+            create_shop(
+                &pool,
+                &NewShop {
+                    handle: h,
+                    name: h,
+                    currency: Currency::USD,
+                    domain: d,
+                    owner_email: "owner@x.test",
+                    owner_password: "owner-password-123",
+                },
+            )
+            .await
+            .expect("shop");
+        }
+        let idp = MockServer::start().await;
+        let iss = idp.uri();
+        Mock::given(method("GET"))
+            .and(path("/.well-known/openid-configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issuer": iss, "jwks_uri": format!("{iss}/keys"), "userinfo_endpoint": format!("{iss}/userinfo"),
+            })))
+            .mount(&idp)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/keys"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(JWKS, "application/json"))
+            .mount(&idp)
+            .await;
+        let cfg = Config {
+            media_store: "memory:".into(),
+            ..Config::default()
+        };
+        let v = oidc.then(|| {
+            Verifier::new(OidcConfig {
+                issuer: iss.clone(),
+                audiences: vec![AUD.into()],
+            })
+            .expect("verifier")
+        });
+        let state = AppState::new(pool.clone(), cfg)
+            .expect("state")
+            .with_oidc(v);
+        T {
+            app: app(state),
+            pool,
+            idp,
+        }
+    }
+
+    /// Access token for IdP user `sub` with `email` (verified or not) in the token claims.
+    fn token(&self, sub: &str, email: &str, verified: bool) -> String {
+        let now = i64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_secs(),
+        )
+        .expect("i64");
+        let mut h = Header::new(Algorithm::RS256);
+        h.kid = Some("k1".into());
+        let c = json!({"iss": self.idp.uri(), "sub": sub, "aud": [AUD], "exp": now + 300,
+            "email": email, "email_verified": verified, "given_name": "Rex"});
+        encode(
+            &h,
+            &c,
+            &EncodingKey::from_rsa_pem(IDP_KEY.as_bytes()).expect("pem"),
+        )
+        .expect("sign")
+    }
+
+    async fn call(
+        &self,
+        uri: &str,
+        domain: &str,
+        bearer: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut b = Request::builder()
+            .method(if body.is_some() { "POST" } else { "GET" })
+            .uri(uri)
+            .header("x-shop-domain", domain);
+        if let Some(t) = bearer {
+            b = b.header("authorization", format!("Bearer {t}"));
+        }
+        let req = match body {
+            Some(v) => b
+                .header("content-type", "application/json")
+                .body(Body::from(v.to_string())),
+            None => b.body(Body::empty()),
+        }
+        .expect("req");
+        let res = self.app.clone().oneshot(req).await.expect("res");
+        let s = res.status();
+        let bytes = res.into_body().collect().await.expect("body").to_bytes();
+        (s, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    async fn sso(&self, domain: &str, tok: &str, session: Option<&str>) -> (StatusCode, Value) {
+        self.call(SSO, domain, session, Some(json!({"access_token": tok})))
+            .await
+    }
+}
+
+fn id(v: &Value) -> String {
+    v["customer"]["id"]
+        .as_str()
+        .expect("customer id")
+        .to_owned()
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn one_login_one_customer_per_shop(pool: PgPool) {
+    let t = T::new(pool, true).await;
+    let tok = t.token("zitadel-user-1", "dog@app4.test", true);
+
+    let (s, a1) = t.sso("shop.app4.test", &tok, None).await;
+    assert_eq!(s, StatusCode::OK, "{a1}");
+    assert_eq!(
+        a1["customer"]["registered"], true,
+        "SSO-only account counts as registered"
+    );
+    assert_eq!(
+        a1["customer"]["first_name"], "Rex",
+        "profile seeded from IdP claims"
+    );
+    let session = a1["token"].as_str().expect("crk token");
+    assert!(session.starts_with("crk_"));
+    let (s, me) = t
+        .call(
+            "/storefront/api/v1/customers/me",
+            "shop.app4.test",
+            Some(session),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(me["email"], "dog@app4.test");
+
+    // same IdP user again → same customer; another shop → its own customer (shops stay isolated)
+    let (_, a2) = t.sso("shop.app4.test", &tok, None).await;
+    assert_eq!(id(&a1), id(&a2));
+    let (s, b1) = t.sso("sh0p.app4.test", &tok, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_ne!(id(&a1), id(&b1));
+    // a shop-a session is useless on shop-b
+    let (s, _) = t
+        .call(
+            "/storefront/api/v1/customers/me",
+            "sh0p.app4.test",
+            Some(session),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn verified_email_adopts_guest_never_password_account(pool: PgPool) {
+    let t = T::new(pool, true).await;
+    let shop: uuid::Uuid = sqlx::query_scalar("SELECT id FROM shops WHERE handle = 'shop-a'")
+        .fetch_one(&t.pool)
+        .await
+        .expect("shop");
+    let guest = uuid::Uuid::now_v7();
+    sqlx::query("INSERT INTO customers (id, shop_id, email) VALUES ($1, $2, 'Guest@App4.test')")
+        .bind(guest)
+        .bind(shop)
+        .execute(&t.pool)
+        .await
+        .expect("guest");
+    // an attacker pre-registers a password account with the victim's (unverified) email
+    let (s, pw) = t
+        .call(
+            "/storefront/api/v1/customers",
+            "shop.app4.test",
+            None,
+            Some(json!({"email": "guest@app4.test", "password": "attacker-pass-1"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{pw}");
+
+    let (s, v) = t
+        .sso(
+            "shop.app4.test",
+            &t.token("u-guest", "guest@app4.test", true),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        id(&v),
+        guest.to_string(),
+        "verified email adopts the guest record"
+    );
+    assert_ne!(id(&v), id(&pw), "never auto-linked to a password account");
+
+    // unverified email: no account is created or adopted
+    let (s, _) = t
+        .sso(
+            "shop.app4.test",
+            &t.token("u-unverified", "x@app4.test", false),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM customers WHERE email = 'x@app4.test'")
+        .fetch_one(&t.pool)
+        .await
+        .expect("count");
+    assert_eq!(n, 0);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn logged_in_password_account_links_explicitly(pool: PgPool) {
+    let t = T::new(pool, true).await;
+    let (s, pw) = t
+        .call(
+            "/storefront/api/v1/customers",
+            "shop.app4.test",
+            None,
+            Some(json!({"email": "bob@app4.test", "password": "bob-password-1"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let bob_session = pw["token"].as_str().expect("t").to_owned();
+    // IdP email differs on purpose: holding both credentials is the proof, not the email
+    let tok = t.token("u-bob", "bob.other@app4.test", false);
+    let (s, l) = t.sso("shop.app4.test", &tok, Some(&bob_session)).await;
+    assert_eq!(s, StatusCode::OK, "{l}");
+    assert_eq!(id(&l), id(&pw));
+    // from now on SSO alone reaches Bob's account
+    let (_, again) = t.sso("shop.app4.test", &tok, None).await;
+    assert_eq!(id(&again), id(&pw));
+    // re-linking to the account it is already linked to is a no-op, not a conflict
+    let (s, same) = t.sso("shop.app4.test", &tok, Some(&bob_session)).await;
+    assert_eq!(s, StatusCode::OK, "{same}");
+    assert_eq!(id(&same), id(&pw));
+
+    // the same IdP login cannot be re-linked to a different account
+    let (_, other) = t
+        .call(
+            "/storefront/api/v1/customers",
+            "shop.app4.test",
+            None,
+            Some(json!({"email": "eve@app4.test", "password": "eve-password-1"})),
+        )
+        .await;
+    let (s, _) = t.sso("shop.app4.test", &tok, other["token"].as_str()).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn rejects_bad_tokens_and_off_when_unconfigured(pool: PgPool) {
+    let t = T::new(pool.clone(), true).await;
+    let (s, _) = t.sso("shop.app4.test", "not-a-jwt", None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    // a valid crk session is not an IdP token
+    let (_, pw) = t
+        .call(
+            "/storefront/api/v1/customers",
+            "shop.app4.test",
+            None,
+            Some(json!({"email": "c@app4.test", "password": "c-password-1"})),
+        )
+        .await;
+    let (s, _) = t
+        .sso("shop.app4.test", pw["token"].as_str().expect("t"), None)
+        .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    let off = T::new_unconfigured(pool).await;
+    let (s, _) = off
+        .sso("shop.app4.test", &off.token("u", "a@b.test", true), None)
+        .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+impl T {
+    /// Same app with `CRK_OIDC_ISSUER` unset (shops already exist in this DB).
+    async fn new_unconfigured(pool: PgPool) -> Self {
+        let cfg = Config {
+            media_store: "memory:".into(),
+            ..Config::default()
+        };
+        let state = AppState::new(pool.clone(), cfg).expect("state");
+        T {
+            app: app(state),
+            pool,
+            idp: MockServer::start().await,
+        }
+    }
+}
