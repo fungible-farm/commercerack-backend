@@ -18,8 +18,8 @@ address; alias emails and a second inbox at the same address are refused, also w
 | Toy free | fixed discount = toy price, `product_ids: [toy]` | scoping is new |
 | S&H charged | flat shipping rate "Shipping & handling"; discount → shipping order means `free_over_minor` sees the *discounted* subtotal (0), so S&H is never waived by a threshold | yes |
 | Pay S&H by card / Apple Pay / Google Pay | order total = S&H (+ tax if `shipping_taxable`); `POST /payments/intents` charges `total − paid` | yes |
-| One per person | `once_per_customer: true`, keyed on the **canonical** email (`email_key`: lowercase, `+tag` stripped, Gmail/Googlemail dots, via the `structured-email-address` crate) | canonical key is new |
-| One per household | `once_per_address: true`, keyed on `address_key` = `COUNTRY\|POSTCODE\|street line` (alphanumeric, `Street`→`st` etc., name/line2/city ignored); own unique index | new |
+| One per person | `once_per_customer: true`, keyed on the **canonical** email (`email_key`: lowercase, `+tag` stripped, Gmail/Googlemail dots, via the `structured-email-address` crate). Redemptions recorded before that (raw email) are rewritten once at startup (`repo::backfill_once_keys`, marker `data_migrations`) | canonical key is new |
+| One per household | `once_per_address: true`, keyed on `address_key` = `COUNTRY\|POSTCODE\|street line` (Unicode: NFKC, case-folded, look-alike letters mapped by UTS 39 skeleton, so non-Latin streets keep their letters; `Street`→`st` etc., name/line2/city ignored); own unique index. A street line with nothing left → code refused | new |
 | Stock cap | `usage_limit` = toys available; row-locked, never exceeded | yes |
 | Campaign window | `starts_at` / `ends_at` | yes |
 | Unpaid orders release the toy | worker cancels unpaid orders after `CRK_ORDER_PENDING_TTL` (30m), gives the code use back | yes |
