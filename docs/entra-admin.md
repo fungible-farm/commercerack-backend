@@ -20,8 +20,14 @@ sequenceDiagram
 
 - Verification: the shared JWKS verifier (`commercerack_auth::oidc::Verifier`). The `iss` claim pins the tenant,
   `aud` must be the API app, and `exp`/`nbf` are checked.
-- Principal: the Entra `oid` maps to one `staff_users` row per shop (`staff_identities`). A password staff row
-  with the same sign-in name is linked to it, not duplicated.
+- Principal: the Entra `oid` maps to one `staff_users` row per shop (`staff_identities`). The row is found **only**
+  by `oid`; the sign-in name (`preferred_username`/`upn`, mutable in Entra) never adopts an existing row
+  (review round 4 F1). A first sign-in provisions a new passwordless row; if a staff row with that name already
+  exists the sign-in is refused (`reason=link_required`) until that person links explicitly:
+  `POST /admin/api/v1/auth/entra/link {access_token}` with their own password session (both proofs). After the
+  link the row is Entra-only (password cleared) and its role comes from Entra. The **shop owner's** password row
+  (role `owner` with a password, from bootstrap) can link too, but SSO never changes its role or password: it
+  stays the break-glass login.
 - **The role comes only from Entra**, and it is rewritten at every sign-in:
   1. App roles `Commerce.Owner`, `Commerce.Admin` and `Commerce.Staff` in the `roles` claim. **Use these.** Assign
      an app role to the managed security group, so membership grants access. The claim never overflows, and it
@@ -30,10 +36,12 @@ sequenceDiagram
      `groups` and sends `_claim_names.groups` instead (overage). That sign-in is denied with
      `reason=groups_overage`. There is deliberately no Graph fallback, because it would need an app secret and
      `GroupMember.Read.All`.
-  3. No role → 403, and nothing is provisioned.
+  3. No role → 403, and nothing is provisioned. If the principal is already linked to a row (other than the shop
+     owner's), that row is demoted to `staff`, any password is cleared and all its sessions end at once
+     (`audit` event `admin.entra.demoted`).
 - Revocation: the staff role is read live on every request. So after a demotion in Entra plus one sign-in, all of
   that user's sessions drop to the new role. Someone removed from the group entirely keeps their old session
-  until `CRK_ENTRA_SESSION_TTL_HOURS` runs out, so keep it short.
+  until their next (denied) sign-in attempt or until `CRK_ENTRA_SESSION_TTL_HOURS` runs out, so keep it short.
 
 ## Config
 

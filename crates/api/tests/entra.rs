@@ -256,25 +256,8 @@ async fn groups_claim_overage_and_errors(pool: PgPool) {
 
 #[sqlx::test(migrator = "MIGRATOR")]
 #[ignore = "needs DATABASE_URL"]
-async fn links_owner_row_and_agents_get_own_principal(pool: PgPool) {
+async fn agents_get_own_principal(pool: PgPool) {
     let t = T::new(pool, true).await;
-    let owner = t.staff("owner@corp.test").await;
-    let (s, _) = t
-        .login("shop-a", &json!({"oid": "oid-owner", "preferred_username": "owner@corp.test", "roles": ["Commerce.Owner"]}))
-        .await;
-    assert_eq!(s, StatusCode::OK);
-    assert_eq!(
-        t.staff("owner@corp.test").await,
-        owner,
-        "linked, not duplicated"
-    );
-    // password login still works for the linked row
-    let (s, _) = t
-        .call("POST", "/admin/api/v1/auth/login", None,
-            Some(json!({"shop": "shop-a", "email": "owner@corp.test", "password": "owner-password-123"})))
-        .await;
-    assert_eq!(s, StatusCode::OK);
-
     // app-only token (agent / daemon via client credentials): own principal, synthetic name
     let (s, tok) = t
         .login(
@@ -300,6 +283,198 @@ async fn links_owner_row_and_agents_get_own_principal(pool: PgPool) {
         )
         .await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+impl T {
+    /// A password staff row (as an owner would create it).
+    async fn add_password_staff(&self, email: &str, role: &str) {
+        let hash = commercerack_auth::password::hash_async("staff-password-123")
+            .await
+            .expect("hash");
+        let shop: uuid::Uuid = sqlx::query_scalar("SELECT id FROM shops WHERE handle = 'shop-a'")
+            .fetch_one(&self.pool)
+            .await
+            .expect("shop");
+        sqlx::query("INSERT INTO staff_users (id, shop_id, email, password_hash, role) VALUES ($1, $2, $3, $4, $5)")
+            .bind(uuid::Uuid::now_v7())
+            .bind(shop)
+            .bind(email)
+            .bind(hash)
+            .bind(role)
+            .execute(&self.pool)
+            .await
+            .expect("staff");
+    }
+
+    async fn password_login(&self, email: &str, password: &str) -> (StatusCode, Option<String>) {
+        let (s, v) = self
+            .call(
+                "POST",
+                "/admin/api/v1/auth/login",
+                None,
+                Some(json!({"shop": "shop-a", "email": email, "password": password})),
+            )
+            .await;
+        (s, v["token"].as_str().map(str::to_owned))
+    }
+
+    async fn link(&self, session: &str, extra: &Value) -> StatusCode {
+        self.call(
+            "POST",
+            "/admin/api/v1/auth/entra/link",
+            Some(session),
+            Some(json!({"access_token": self.token(extra)})),
+        )
+        .await
+        .0
+    }
+
+    async fn identities(&self) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM staff_identities")
+            .fetch_one(&self.pool)
+            .await
+            .expect("count")
+    }
+}
+
+/// Review round 4 F1: a sign-in name (`preferred_username`, mutable in Entra) never adopts an existing
+/// password staff row: not to raise it (Bob's password login would keep Owner after Entra drops the
+/// role) and not to lower it (a Staff-only principal named like the owner would demote the owner).
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn password_rows_are_not_adopted_by_sign_in_name(pool: PgPool) {
+    let t = T::new(pool, true).await;
+    t.add_password_staff("bob@corp.test", "staff").await;
+    let owner = t.staff("owner@corp.test").await;
+    let bob = t.staff("bob@corp.test").await;
+
+    let (s, _) = t
+        .login("shop-a", &json!({"oid": "oid-bob", "preferred_username": "bob@corp.test", "roles": ["Commerce.Owner"]}))
+        .await;
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "name taken: explicit link required"
+    );
+    assert_eq!(t.staff("bob@corp.test").await, bob, "role not raised");
+    let (s, _) = t
+        .login("shop-a", &json!({"oid": "oid-x", "preferred_username": "OWNER@corp.test", "roles": ["Commerce.Staff"]}))
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!(t.staff("owner@corp.test").await, owner, "owner not demoted");
+    assert_eq!(t.identities().await, 0, "nothing linked");
+    let (s, tok) = t
+        .password_login("bob@corp.test", "staff-password-123")
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        t.can_write(&tok.expect("t")).await,
+        StatusCode::FORBIDDEN,
+        "still staff"
+    );
+}
+
+/// Review round 4 F1: explicit link (password session + Entra token for the same person) makes the row
+/// Entra-managed: password cleared, role from Entra, and when Entra stops granting a role the row is
+/// demoted and its sessions end.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn explicit_link_then_role_loss_demotes(pool: PgPool) {
+    let t = T::new(pool, true).await;
+    t.add_password_staff("bob@corp.test", "staff").await;
+    let bob = t.staff("bob@corp.test").await;
+    let (_, pw) = t
+        .password_login("bob@corp.test", "staff-password-123")
+        .await;
+    let pw = pw.expect("pw session");
+    let as_bob = |roles: Value| json!({"oid": "oid-bob", "preferred_username": "robert@corp.test", "roles": roles});
+
+    assert_eq!(
+        t.link(&pw, &as_bob(json!([]))).await,
+        StatusCode::FORBIDDEN,
+        "no Entra role: link would lock him out"
+    );
+    assert_eq!(
+        t.link("crk_bogus", &as_bob(json!(["Commerce.Admin"])))
+            .await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        t.link(&pw, &as_bob(json!(["Commerce.Admin"]))).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        t.staff("bob@corp.test").await,
+        vec![(bob[0].0, "admin".to_owned())]
+    );
+    assert_eq!(
+        t.link(&pw, &as_bob(json!(["Commerce.Admin"]))).await,
+        StatusCode::CONFLICT,
+        "already linked"
+    );
+    let (s, _) = t
+        .password_login("bob@corp.test", "staff-password-123")
+        .await;
+    assert_eq!(
+        s,
+        StatusCode::UNAUTHORIZED,
+        "Entra-managed: password cleared"
+    );
+
+    let (s, tok) = t.login("shop-a", &as_bob(json!(["Commerce.Owner"]))).await;
+    assert_eq!(s, StatusCode::OK, "linked by oid, not by name");
+    let tok = tok.expect("t");
+    assert_eq!(t.staff("bob@corp.test").await[0].1, "owner");
+    assert_eq!(t.can_write(&tok).await, StatusCode::CREATED);
+
+    // Entra role removed (offboarding / JIT elevation ended): 403, row demoted, sessions ended
+    let (s, _) = t.login("shop-a", &as_bob(json!([]))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!(t.staff("bob@corp.test").await[0].1, "staff");
+    assert_eq!(
+        t.can_write(&tok).await,
+        StatusCode::UNAUTHORIZED,
+        "session revoked"
+    );
+    assert_eq!(
+        t.call("GET", "/admin/api/v1/shop", Some(&pw), None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+/// Review round 4 F1: the shop owner may link Entra too, but SSO never demotes or locks out the owner
+/// (their password stays the break-glass login).
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn owner_link_is_never_demoted_by_sso(pool: PgPool) {
+    let t = T::new(pool, true).await;
+    let owner = t.staff("owner@corp.test").await;
+    let (_, pw) = t
+        .password_login("owner@corp.test", "owner-password-123")
+        .await;
+    let as_owner = |roles: Value| json!({"oid": "oid-owner", "preferred_username": "owner@corp.test", "roles": roles});
+    assert_eq!(
+        t.link(&pw.expect("pw"), &as_owner(json!(["Commerce.Staff"])))
+            .await,
+        StatusCode::NO_CONTENT
+    );
+    let (s, tok) = t
+        .login("shop-a", &as_owner(json!(["Commerce.Staff"])))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(t.staff("owner@corp.test").await, owner, "still owner");
+    assert_eq!(t.can_write(&tok.expect("t")).await, StatusCode::CREATED);
+    let (s, _) = t.login("shop-a", &as_owner(json!([]))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!(
+        t.staff("owner@corp.test").await,
+        owner,
+        "role loss does not demote the owner"
+    );
+    let (s, _) = t
+        .password_login("owner@corp.test", "owner-password-123")
+        .await;
+    assert_eq!(s, StatusCode::OK, "break-glass password kept");
 }
 
 impl T {
