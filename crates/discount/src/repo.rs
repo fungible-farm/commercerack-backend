@@ -186,7 +186,6 @@ async fn check_products(tx: &mut Tx, d: &mut DiscountInput) -> Result<(), Error>
     }
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM products WHERE id = ANY($1)")
         .bind(&d.product_ids)
-        .bind(d.once_per_address)
         .fetch_one(&mut **tx)
         .await
         .db()?;
