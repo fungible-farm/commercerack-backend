@@ -148,3 +148,12 @@ gauntlet $base="origin/master":
     report=$(find .code-gauntlet -name '*.md' -type f -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -1 | cut -d' ' -f2-)
     if [ -z "$report" ]; then echo "no gauntlet report under .code-gauntlet/" >&2; exit 1; fi
     cp "$report" reviews/code-gauntlet.md && echo "report: reviews/code-gauntlet.md (from $report)"
+
+# App4.Dog giveaway: toy + "Shipping & handling" rate + product-scoped FREETOY code (docs/app4dog-giveaway.md)
+giveaway-seed shop="demo" email="owner@example.com":
+    SHOP={{shop}} OWNER_EMAIL={{email}} scripts/giveaway-seed.sh
+
+# headless Godot 4 client run against the API (examples/godot-shop; GODOT = path to a Godot 4.3+ binary)
+godot-shop code="FREETOY" email="player@example.com" api="http://localhost:8080" shop="localhost":
+    ${GODOT:-godot} --headless --path examples/godot-shop --import
+    ${GODOT:-godot} --headless --path examples/godot-shop --quit-after 600 -- --code={{code}} --email={{email}} --api={{api}} --shop={{shop}}
