@@ -343,3 +343,31 @@ async fn webhook(State(st): St, headers: HeaderMap, body: Bytes) -> Response {
         Err(e) => e.into_response(), // 5xx → Stripe retries with backoff for up to 3 days
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::is_ledger_event;
+
+    /// Review round 4 F2: exactly the types `status::from_event` consumes are retried when unparseable.
+    #[test]
+    fn ledger_event_types() {
+        for t in [
+            "payment_intent.succeeded",
+            "payment_intent.amount_capturable_updated",
+            "charge.refunded",
+            "charge.dispute.created",
+            "charge.dispute.closed",
+        ] {
+            assert!(is_ledger_event(t), "{t}");
+        }
+        for t in [
+            "customer.created",
+            "charge.succeeded",
+            "charge.refund.updated",
+            "payment_method.attached",
+            "",
+        ] {
+            assert!(!is_ledger_event(t), "{t}");
+        }
+    }
+}
