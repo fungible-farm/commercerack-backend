@@ -224,16 +224,24 @@ async fn oidc_login(
     let shop = caller.shop;
     st.limits.sso(&ip)?;
     let identity = verifier.verify(&body.access_token).await?;
+    commercerack_auth::revoke::ensure_not_revoked(
+        &st.pool,
+        &identity.issuer,
+        &identity.subject,
+        identity.issued_at,
+    )
+    .await?;
     let mut t = tx(&st, shop.id).await?;
     let cid = customer::sign_in_oidc(&mut t, shop.id, &identity, caller.customer_id).await?;
     let profile = customer::get(&mut t, cid).await?;
     commit(t).await?;
-    let token = token::create_session(
+    let token = token::create_idp_session(
         &st.pool,
         shop.id,
         token::Kind::Customer,
         cid,
         st.cfg.session_ttl_hours,
+        (&identity.issuer, &identity.subject),
     )
     .await?;
     Ok(Json(Session {

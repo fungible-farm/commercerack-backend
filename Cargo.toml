@@ -78,5 +78,7 @@ form_urlencoded = "1"
 proptest-state-machine = "0.9"
 hashlink = "0.11"
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto", "use_pem"] } # JWKS/JWT for OIDC (Zitadel); RustCrypto, no aws-lc
+ring = "0.17" # HMAC (webhook signatures); already the rustls/sqlx provider
+hex = "0.4"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 governor = { version = "0.10", default-features = false, features = ["std", "dashmap", "quanta"] }
