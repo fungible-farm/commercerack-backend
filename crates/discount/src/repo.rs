@@ -379,3 +379,65 @@ pub async fn release_order(tx: &mut Tx, order_id: Uuid) -> Result<u64, Error> {
     }
     Ok(ids.len() as u64)
 }
+
+/// Review round 4 F6: once-per-customer redemptions recorded before `email_key` hold the typed email, so
+/// an alias of an inbox that already redeemed (`a.b+x@gmail.com` → `ab@gmail.com`) passed `used_by`.
+/// Rewrites every `once_key` to `email_key(once_key)` once (marker `data_migrations`), per shop under its
+/// RLS and an advisory lock (replicas starting together). A rewrite that would collide with a canonical
+/// key already present for that code is skipped: that inbox is covered by the existing row. Returns rows
+/// rewritten (0 when already done).
+pub async fn backfill_once_keys(pool: &sqlx::PgPool) -> Result<u64, Error> {
+    const NAME: &str = "discount_once_key_canonical";
+    let done: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM data_migrations WHERE name = $1)")
+            .bind(NAME)
+            .fetch_one(pool)
+            .await
+            .db()?;
+    if done {
+        return Ok(0);
+    }
+    let shops: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM shops ORDER BY id")
+        .fetch_all(pool)
+        .await
+        .db()?;
+    let mut rewritten = 0;
+    for shop in shops {
+        let mut tx = commercerack_db::tenant_tx(pool, shop).await.db()?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('crk.discount_once_key_canonical'))")
+            .execute(&mut *tx)
+            .await
+            .db()?;
+        let rows: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
+            "SELECT id, discount_id, once_key::text FROM discount_redemptions \
+             WHERE once_key IS NOT NULL ORDER BY created_at, id",
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .db()?;
+        for (id, discount_id, raw) in rows {
+            let key = crate::email_key(&raw);
+            if key == raw {
+                continue;
+            }
+            rewritten += sqlx::query(
+                "UPDATE discount_redemptions SET once_key = $2 WHERE id = $1 AND NOT EXISTS \
+                 (SELECT 1 FROM discount_redemptions WHERE discount_id = $3 AND once_key = $2::citext AND id <> $1)",
+            )
+            .bind(id)
+            .bind(&key)
+            .bind(discount_id)
+            .execute(&mut *tx)
+            .await
+            .db()?
+            .rows_affected();
+        }
+        tx.commit().await.db()?;
+    }
+    sqlx::query("INSERT INTO data_migrations (name) VALUES ($1) ON CONFLICT DO NOTHING")
+        .bind(NAME)
+        .execute(pool)
+        .await
+        .db()?;
+    Ok(rewritten)
+}

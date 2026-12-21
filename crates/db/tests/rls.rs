@@ -138,6 +138,10 @@ async fn crk_app_grants_are_narrow(pool: PgPool) {
             "SELECT count(*) FROM stripe_unparsed_events",
             "read stripe_unparsed_events",
         ),
+        (
+            "INSERT INTO data_migrations (name) VALUES ('x')",
+            "write data_migrations",
+        ),
     ] {
         let mut tx = tenant_tx(&pool, a).await.expect("tx");
         let r = sqlx::query(sql).execute(&mut *tx).await;

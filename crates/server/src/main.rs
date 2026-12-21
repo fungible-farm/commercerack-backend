@@ -73,6 +73,16 @@ async fn main() -> anyhow::Result<()> {
         .run(&pool)
         .await
         .context("migrate")?;
+    // data rewrites that need Rust logic; each runs once (data_migrations)
+    let n = commercerack_discount::repo::backfill_once_keys(&pool)
+        .await
+        .context("backfill discount once_key")?;
+    if n > 0 {
+        tracing::info!(
+            rewritten = n,
+            "discount once_key backfill (review round 4 F6)"
+        );
+    }
     match cli.cmd {
         Cmd::Migrate | Cmd::Openapi => Ok(()),
         Cmd::Bootstrap {
