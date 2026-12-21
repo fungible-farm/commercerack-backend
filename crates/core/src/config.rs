@@ -4,6 +4,9 @@ use std::net::SocketAddr;
 
 use serde::{Deserialize, Serialize};
 
+/// Zitadel event types that end a user's shop sessions by default (`CRK_OIDC_REVOKE_EVENTS`).
+pub const DEFAULT_OIDC_REVOKE_EVENTS: &str = "user.deactivated,user.locked,user.removed,user.token.removed,user.refresh.token.removed,user.human.signed.out";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub database_url: String,
@@ -46,6 +49,12 @@ pub struct Config {
     pub oidc_issuer: String,
     /// Comma-separated accepted `aud` values (Zitadel project id / client ids); required with an issuer.
     pub oidc_audiences: String,
+    /// Zitadel Actions v2 target signing key for `POST /webhooks/zitadel` (revocation events); empty → 404.
+    pub oidc_webhook_signing_key: String,
+    /// Replay window for that webhook's `ZITADEL-Signature` timestamp, seconds; 0 = off.
+    pub oidc_webhook_tolerance_secs: i64,
+    /// Comma-separated Zitadel event types that end a user's shop sessions.
+    pub oidc_revoke_events: String,
     /// Staff SSO issuer (Microsoft Entra ID v2): `https://login.microsoftonline.com/<tenant id>/v2.0`;
     /// empty → `POST /admin/api/v1/auth/entra` is off (404). Customers never use it.
     pub entra_issuer: String,
@@ -79,6 +88,9 @@ impl Default for Config {
             trusted_proxy_hops: 0,
             oidc_issuer: String::new(),
             oidc_audiences: String::new(),
+            oidc_webhook_signing_key: String::new(),
+            oidc_webhook_tolerance_secs: 300,
+            oidc_revoke_events: DEFAULT_OIDC_REVOKE_EVENTS.into(),
             entra_issuer: String::new(),
             entra_audiences: String::new(),
             entra_group_roles: String::new(),

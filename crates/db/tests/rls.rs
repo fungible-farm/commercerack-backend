@@ -123,6 +123,14 @@ async fn crk_app_grants_are_narrow(pool: PgPool) {
         ),
         ("DELETE FROM stripe_events", "delete stripe_events"),
         (
+            "SELECT count(*) FROM oidc_revocations",
+            "read oidc_revocations",
+        ),
+        (
+            "INSERT INTO oidc_revocations (issuer, subject, event_type) VALUES ('i', 's', 'e')",
+            "write oidc_revocations",
+        ),
+        (
             "UPDATE shop_domains SET is_primary = false",
             "edit shop_domains",
         ),

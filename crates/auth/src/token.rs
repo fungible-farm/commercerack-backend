@@ -46,13 +46,39 @@ pub async fn create_session(
     subject_id: Id,
     ttl_hours: i64,
 ) -> Result<String, Error> {
+    insert_session(pool, shop_id, kind, subject_id, ttl_hours, None).await
+}
+
+/// Like [`create_session`], remembering the IdP login `(issuer, subject)` it came from, so an IdP
+/// revocation ends it (crate::revoke).
+pub async fn create_idp_session(
+    pool: &PgPool,
+    shop_id: Id,
+    kind: Kind,
+    subject_id: Id,
+    ttl_hours: i64,
+    idp: (&str, &str),
+) -> Result<String, Error> {
+    insert_session(pool, shop_id, kind, subject_id, ttl_hours, Some(idp)).await
+}
+
+async fn insert_session(
+    pool: &PgPool,
+    shop_id: Id,
+    kind: Kind,
+    subject_id: Id,
+    ttl_hours: i64,
+    idp: Option<(&str, &str)>,
+) -> Result<String, Error> {
     let t = generate();
-    sqlx::query("INSERT INTO sessions (token_hash, shop_id, kind, subject_id, expires_at) VALUES ($1, $2, $3, $4, $5)")
+    sqlx::query("INSERT INTO sessions (token_hash, shop_id, kind, subject_id, expires_at, idp_issuer, idp_subject) VALUES ($1, $2, $3, $4, $5, $6, $7)")
         .bind(digest(&t))
         .bind(shop_id)
         .bind(kind.as_str())
         .bind(subject_id)
         .bind(Utc::now() + Duration::hours(ttl_hours))
+        .bind(idp.map(|i| i.0))
+        .bind(idp.map(|i| i.1))
         .execute(pool)
         .await
         .db()?;

@@ -75,6 +75,8 @@ pub struct Identity {
     pub email_verified: bool,
     pub given_name: String,
     pub family_name: String,
+    /// Token `iat` (unix seconds): compared with revocations (crate::revoke).
+    pub issued_at: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -88,6 +90,8 @@ struct Discovery {
 #[derive(Debug, Deserialize)]
 struct Claims {
     sub: String,
+    #[serde(default)]
+    iat: Option<i64>,
     #[serde(flatten)]
     profile: Profile,
 }
@@ -298,6 +302,7 @@ impl Verifier {
             email_verified: profile.email_verified,
             given_name: profile.given_name,
             family_name: profile.family_name,
+            issued_at: claims.iat,
         })
     }
 
