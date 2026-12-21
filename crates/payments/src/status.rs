@@ -7,6 +7,8 @@ use stripe_shared::{
 };
 use utoipa::ToSchema;
 
+use crate::amount::from_stripe as to_minor;
+
 /// Mirrors the Stripe PaymentIntent lifecycle. `succeeded` and `canceled` are terminal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type, ToSchema)]
 #[sqlx(type_name = "payment_intent_status", rename_all = "snake_case")]
@@ -144,11 +146,12 @@ pub fn from_intent(pi: &PaymentIntent) -> Option<Transition> {
     let status = IntentStatus::from_stripe(&pi.status)?;
     let manual = matches!(pi.capture_method, PaymentIntentCaptureMethod::Manual);
     let obj = pi.id.to_string();
-    let txn = |kind, status, amount_minor, stripe_object_id, failure_code| Txn {
+    let cur = upper(&pi.currency);
+    let txn = |kind, status, stripe_amount, stripe_object_id, failure_code| Txn {
         kind,
         status,
-        amount_minor,
-        currency: upper(&pi.currency),
+        amount_minor: to_minor(&cur, stripe_amount),
+        currency: cur.clone(),
         stripe_object_id,
         failure_code,
     };
@@ -232,7 +235,7 @@ pub fn from_event(obj: &stripe_webhook::EventObject) -> Option<Transition> {
             txn: Some(Txn {
                 kind: TxnKind::Refund,
                 status: TxnStatus::Success,
-                amount_minor: c.amount_refunded, // cumulative per charge
+                amount_minor: to_minor(&upper(&c.currency), c.amount_refunded), // cumulative per charge
                 currency: upper(&c.currency),
                 stripe_object_id: c.id.to_string(),
                 failure_code: None,
@@ -252,7 +255,7 @@ pub fn from_event(obj: &stripe_webhook::EventObject) -> Option<Transition> {
                         | DisputeStatus::Prevented => TxnStatus::Success,
                         _ => TxnStatus::Pending,
                     },
-                    amount_minor: d.amount,
+                    amount_minor: to_minor(&upper(&d.currency), d.amount),
                     currency: upper(&d.currency),
                     stripe_object_id: d.id.to_string(),
                     failure_code: None,

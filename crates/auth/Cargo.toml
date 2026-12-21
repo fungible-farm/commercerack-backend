@@ -19,6 +19,7 @@ sqlx.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 utoipa.workspace = true
+tokio = { workspace = true, features = ["rt", "sync"] }
 
 [dev-dependencies]
 http-body-util.workspace = true

@@ -18,7 +18,7 @@ pub struct NewShop<'a> {
 
 pub async fn create_shop(pool: &PgPool, s: &NewShop<'_>) -> Result<Uuid, Error> {
     let id = new_id();
-    let hash = password::hash(s.owner_password)?;
+    let hash = password::hash_async(s.owner_password).await?;
     let mut tx = pool.begin().await.db()?;
     sqlx::query("INSERT INTO shops (id, handle, name, currency) VALUES ($1, $2, $3, $4)")
         .bind(id)

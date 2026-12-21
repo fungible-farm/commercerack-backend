@@ -20,7 +20,7 @@ sequenceDiagram
     participant DB as Postgres (RLS per shop)
     B->>A: GET /storefront/api/v1/payments/config
     A-->>B: publishable_key
-    B->>A: POST /storefront/api/v1/payments/intents {order_id} (X-Shop-Domain / Host)
+    B->>A: POST /storefront/api/v1/payments/intents {order_id, cart_id} (X-Shop-Domain / Host; Bearer if signed in)
     A->>O: amount_due(tx, order_id)
     A->>S: create PaymentIntent (idempotency key crk-order-amount-currency)
     A->>DB: payment_intents (metadata.shop_id/order_id set on the intent)
@@ -48,7 +48,7 @@ The tenant comes from the `commercerack_auth::Shop` extractor (`X-Shop-Domain`, 
 | Route | Body / result |
 |---|---|
 | `GET …/payments/config` | `{publishable_key, manual_capture}`. No secrets. |
-| `POST …/payments/intents` | `{order_id}` → `{id, stripe_intent_id, client_secret, amount_minor, currency}`. Errors: 404 unknown order (including another shop's, hidden by RLS); 409 order not payable or already paid/authorized; 422 currency unsupported by Stripe |
+| `POST …/payments/intents` | `{order_id, cart_id?}` → `{id, stripe_intent_id, client_secret, amount_minor, currency}`. Caller must be the order's signed-in customer (`Authorization: Bearer`) or a guest presenting the order's `cart_id`. Errors: 401 bad session; 404 unknown order, another shop's (RLS), or caller not its owner / cart holder; 409 order not payable or already paid/authorized; 422 currency unsupported by Stripe, or a three-decimal amount Stripe cannot charge exactly |
 | `POST /webhooks/stripe` | Verified with `Stripe-Signature` → `{result: {applied, order_event, order_outcome}}` or `{result: null}` for ignored types. 400 bad signature; 5xx makes Stripe retry |
 
 🚩 The amount comes from `commercerack_order::amount_due`, never from the browser.
@@ -188,8 +188,13 @@ Skipjack, ECHO, FeeFighters, PayLeap and Amazon Simple Pay, most of them defunct
 (gift card, points, manual). None of them is ported, and Stripe replaces all of the card and wallet modules.
 Gift cards are planned as a v1 feature in their own crate.
 
+## Currency units and webhook ordering
+
+- `amount::to_stripe` / `amount::from_stripe` convert between order minor units (ISO 4217 exponent) and Stripe's `amount` ([Stripe currencies](https://docs.stripe.com/currencies)). ISK and UGX are ISO zero-decimal but Stripe takes them ×100 (5 ISK → `500`). BHD, JOD, KWD, OMR and TND are three-decimal and must be multiples of 10; other amounts get a 422 and are never rounded. async-stripe-types has no variant for these five, so they are sent as the raw code.
+- Stripe does not order webhooks. A `charge.refunded` or lost dispute that arrives before its intent's capture is stored with `payment_transactions.deferred_from_minor` (`applied: "deferred"`) and replayed to the order when the capture arrives (`replayed` in the webhook result).
+
 ## Not yet
 
 - Refund and capture admin routes (`/admin/api/v1/payments/...`). Until they exist, use the Dashboard. Webhooks keep the ledger and the order in sync either way.
 - Stripe Connect for each shop's own account. Today there is a single platform account.
-- Some currencies use a different minor-unit exponent on Stripe than in ISO 4217 (for example HUF and TWD). Those need a mapping before they can be enabled.
+- HUF and TWD charge as two-decimal (ISO matches); only Stripe payouts treat them as zero-decimal, which this crate does not create.

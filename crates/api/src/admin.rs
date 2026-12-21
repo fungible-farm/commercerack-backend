@@ -84,7 +84,7 @@ async fn login(
             .await
             .db()?;
     let Some(shop_id) = shop_id else {
-        let _ = commercerack_auth::password::verify(&b.password, None); // timing parity
+        let _ = commercerack_auth::password::verify_async(&b.password, None).await; // timing parity
         return Err(Error::Unauthorized);
     };
     let mut t = tx(&st, shop_id).await?;
@@ -95,7 +95,7 @@ async fn login(
             .await
             .db()?;
     commit(t).await?;
-    match staff_password_check(row, &b.password, commercerack_auth::password::verify) {
+    match staff_password_check(row, &b.password, commercerack_auth::password::verify_async).await {
         Some(uid) => {
             let token = token::create_session(
                 &st.pool,
@@ -114,13 +114,13 @@ async fn login(
 
 /// Staff id when `password` matches the row's hash. Exactly one `verify` on every path (unknown email
 /// verifies against the dummy hash), so response time does not reveal which emails exist (review B4).
-fn staff_password_check(
+async fn staff_password_check(
     row: Option<(Uuid, String)>,
     password: &str,
-    verify: impl FnOnce(&str, Option<&str>) -> bool,
+    verify: impl AsyncFnOnce(&str, Option<&str>) -> bool,
 ) -> Option<Uuid> {
     let (uid, hash) = row.map_or((None, None), |(i, h)| (Some(i), Some(h)));
-    let ok = verify(password, hash.as_deref());
+    let ok = verify(password, hash.as_deref()).await;
     uid.filter(|_| ok)
 }
 
@@ -130,8 +130,8 @@ mod tests {
     use uuid::Uuid;
 
     /// Review B4: unknown email, wrong password and right password each cost exactly one verify.
-    #[test]
-    fn staff_login_verifies_exactly_once() {
+    #[tokio::test]
+    async fn staff_login_verifies_exactly_once() {
         let id = Uuid::now_v7();
         let row = || Some((id, "hash".to_owned()));
         for (row, pw, want) in [
@@ -140,10 +140,11 @@ mod tests {
             (row(), "right", Some(id)),
         ] {
             let mut calls = 0;
-            let got = staff_password_check(row, pw, |p, h| {
+            let got = staff_password_check(row, pw, async |p: &str, h: Option<&str>| {
                 calls += 1;
                 h == Some("hash") && p == "right"
-            });
+            })
+            .await;
             assert_eq!(got, want, "{pw}");
             assert_eq!(calls, 1, "{pw}: verify calls");
         }
@@ -491,6 +492,7 @@ async fn adjust_inventory(
         None => inventory::default_location(&mut t).await?,
     };
     let item = inventory::item_for_variant(&mut t, id).await?;
+    inventory::ensure_level(&mut t, s.shop_id, item, loc).await?;
     let l = inventory::adjust(
         &mut t,
         s.shop_id,
@@ -631,6 +633,7 @@ async fn record_transaction(
     )
     .await?;
     if out == order::Outcome::Rejected {
+        commit(t).await?; // keep the timeline (audit) entry of the rejected event; state is unchanged
         return Err(Error::conflict(
             "transaction not allowed in the current financial state",
         ));

@@ -11,7 +11,7 @@ Headless Shopify-alternative backend. No Perl/legacy compatibility; the Perl tre
 | db | pool, the **single** migration set (`crates/db/migrations`, `MIGRATOR`), `tenant_tx` |
 | auth | argon2id passwords, opaque bearer tokens (sha256 at rest), staff RBAC, API keys, `Shop`/`Staff`/`Customer` extractors |
 | catalog | products, options, variants, collections |
-| inventory | locations, items, levels (available/committed/incoming), append-only ledger |
+| inventory | locations, items, levels (available/committed/incoming), append-only ledger; sellable = active locations, checkout draws default-first then other locations, cancel/fulfill return to the drawn locations |
 | customer | customers (guest or registered, separate rows), addresses |
 | shipping | zones (countries, optional provinces) + rates (flat / weight / price tiers, free-over threshold); pure `quote()` |
 | tax | destination tax rates (country + province stack), half-even rounding; pure `compute()` |
@@ -32,9 +32,12 @@ Headless Shopify-alternative backend. No Perl/legacy compatibility; the Perl tre
 One database; every tenant table has `shop_id` and **forced RLS** (`crk_enable_tenant_rls`).
 Requests run in `tenant_tx`: `SET LOCAL ROLE crk_app` + `app.shop_id`, so RLS applies even to the table owner.
 Unset tenant → zero rows (fail closed). `tests/rls.rs` asserts every `shop_id` table has forced RLS.
-Production should log in as a non-superuser member of `crk_app` + `crk_relay`; `non_superuser_login_role_serves_admin_and_checkout`
+Production should log in as a non-superuser member of `crk_app` + `crk_relay` + `crk_platform`; `non_superuser_login_role_serves_admin_and_checkout`
 runs admin auth and a checkout that way (superuser test pools bypass RLS and once hid a staff-auth bug).
-Composite FKs `(shop_id, id)` stop child rows pointing across tenants.
+`crk_platform` holds the pre-tenant access (sessions, API keys, shop bootstrap); `crk_app` has no grant on
+`sessions` / `api_keys`, sees only its own `shops` row (may bump `order_seq` only), reads `shop_domains` and only
+inserts `stripe_events` (`tests/rls.rs` `crk_app_grants_are_narrow`).
+Composite FKs `(shop_id, id)` stop child rows pointing across tenants; `tenant_fks_include_shop_id` guards every FK.
 
 ## HTTP
 
@@ -44,7 +47,7 @@ Composite FKs `(shop_id, id)` stop child rows pointing across tenants.
 - Errors: `{"error": {"code": "not_found|invalid|conflict|unauthorized|forbidden|rate_limited|internal", "message": "…"}}`.
 - Rate limits (in process, per replica; 429 `rate_limited`): staff + customer login and registration, discount +
   gift card code attempts. Config below (`0` disables a limit).
-- Staff login runs exactly one argon2 verify whether the email exists or not (no timing oracle).
+- Staff login runs exactly one argon2 verify whether the email exists or not (no timing oracle). Argon2 runs on the blocking pool, at most one job per CPU (`password::hash_async` / `verify_async`).
 - Customers: `POST /customers` creates a **new registered** customer; a guest record with the same email (from
   guest checkouts) stays separate and its orders are **not** adopted, and later anonymous checkouts never attach
   to a registered account (only a logged-in checkout does). Linking guest orders to an account needs a
@@ -88,7 +91,7 @@ sequenceDiagram
   SF->>API: POST /carts/{id}/checkout
   API->>DB: lock cart, reprice, inventory available→committed, insert order, take order number last (one tx)
   API-->>SF: 201 Order (financial_status=pending, or paid when the total is 0)
-  SF->>API: POST /payments/intents {order_id}  (amount = order total − paid)
+  SF->>API: POST /payments/intents {order_id, cart_id}  (amount = order total − paid; owner or cart holder only)
   Note over API: Stripe webhook → order::record_payment → paid
 ```
 
@@ -179,7 +182,8 @@ iff the change committed. `commercerack worker` relays them (role `crk_relay`, t
 apalis worker renders + sends: created → order confirmation, paid → payment received, fulfilled → shipped
 (with tracking). Delivery is at-least-once; `Message-ID: <event id@commercerack>`.
 Config: `CRK_SMTP_URL` (`smtp://localhost:1025`, `smtps://…`, `file:///dir`, `stub:`), `CRK_MAIL_FROM`,
-`CRK_WORKER_POLL_MS`, `CRK_ORDER_PENDING_TTL`. The login role must be a member of `crk_app` and `crk_relay` (superuser in dev).
+`CRK_WORKER_POLL_MS`, `CRK_ORDER_PENDING_TTL`. The login role must be a member of `crk_app`, `crk_relay` and `crk_platform` (superuser in dev).
+The worker purges expired sessions every 15 min.
 The worker also runs the unpaid-order expiry sweep and, with `STRIPE_SECRET_KEY`, the payments sweep (cancel intents
 of cancelled orders, refund captures an order did not take; `docs/payments.md`).
 apalis keeps its own schema `apalis` (created by the worker; separate from `crates/db/migrations`).
@@ -203,4 +207,4 @@ just openapi                            # openapi.json for frontend client gener
 
 Automatic/BOGO discounts, stacking, gift card purchase as a product, claiming guest orders after email verification,
 a shared (cross-replica) rate limiter, carrier-calculated rates + handling fees, tax-inclusive pricing/exemptions, partial fulfillments + refunds tables, media reorder/alt edit + orphan sweep, search ranking/facets, outgoing webhooks (outbox is in place),
-cancellation email, mail retry backoff, staff user management endpoints, multi-location allocation (checkout commits at the default location).
+cancellation email, mail retry backoff, staff user management endpoints.
