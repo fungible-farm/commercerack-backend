@@ -15,6 +15,7 @@ pub mod bootstrap;
 pub mod extract;
 pub mod limit;
 pub mod storefront;
+pub mod zitadel_hook;
 
 use std::sync::Arc;
 
@@ -181,6 +182,10 @@ pub fn app_with(state: AppState, payments: Option<commercerack_payments::Payment
     let spec_json = spec.clone();
     router
         .route("/healthz", get(|| async { "ok" }))
+        .route(
+            "/webhooks/zitadel",
+            axum::routing::post(zitadel_hook::zitadel),
+        )
         .route(
             "/openapi.json",
             get(move || async move { axum::Json(spec_json) }),

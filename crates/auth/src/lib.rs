@@ -5,6 +5,7 @@ pub mod entra;
 pub mod extract;
 pub mod oidc;
 pub mod password;
+pub mod revoke;
 pub mod token;
 
 pub use extract::{Customer, IdentityLinker, MaybeCustomer, OidcBearer, Shop, Staff};

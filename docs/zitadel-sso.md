@@ -46,7 +46,36 @@ an IdP token (when `CRK_OIDC_ISSUER` is set). The first request in a shop links 
 `/auth/oidc` (same rules below, incl. 422 for an unverified email); later requests cost a signature check
 (cached JWKS) and one indexed lookup, and never call Zitadel. Clients that already hold a fresh Zitadel token
 (Godot, app4.dog) can skip the exchange; `/auth/oidc` stays for clients that prefer a long-lived `crk_`
-session. ⚠️ A direct token is valid until its `exp` even after logout at Zitadel (revocation webhook: next PR).
+session. Revocation (below) applies to both.
+
+## Revocation webhook (Zitadel Actions v2)
+
+`POST /webhooks/zitadel` is an Actions v2 **event** target. On a revoking user event the user's shop access ends
+immediately, in every shop:
+
+- every `crk_` session minted from that Zitadel login is deleted (`sessions.idp_issuer/idp_subject`; password
+  sessions of a linked account stay);
+- `oidc_revocations` records the time: Zitadel tokens with `iat` ≤ that time (or no `iat`) are refused as
+  bearer and by `/auth/oidc` until they expire. After reactivation a fresh login has a later `iat` and works.
+
+| Env | Default |
+|---|---|
+| `CRK_OIDC_WEBHOOK_SIGNING_KEY` | (off → 404) the target's `signingKey` |
+| `CRK_OIDC_WEBHOOK_TOLERANCE_SECS` | `300` replay window on the signed `t=`; `0` off |
+| `CRK_OIDC_REVOKE_EVENTS` | `user.deactivated,user.locked,user.removed,user.token.removed,user.refresh.token.removed,user.human.signed.out` |
+
+Signature: `ZITADEL-Signature: t=<unix>,v1=<hex HMAC-SHA256(key, "<t>.<raw body>")>` (any `v1` may match while
+keys rotate). Other event types are acknowledged (204) and ignored. Setup (Zitadel API / terraform):
+
+```sh
+# 1. target (async: Zitadel does not wait), keep the returned signingKey → CRK_OIDC_WEBHOOK_SIGNING_KEY
+POST /v2/actions/targets {"name":"crk-revoke","restAsync":{},"endpoint":"https://api.app4.dog/webhooks/zitadel","timeout":"10s"}
+# 2. one execution per event type
+PUT /v2/actions/executions {"condition":{"event":{"event":"user.locked"}},"targets":["<target id>"]}
+```
+
+⚠️ Async targets are not retried: if the API is down during the event, sessions live to their TTL; keep
+`CRK_SESSION_TTL_HOURS` modest.
 
 ## Account model (per shop)
 
@@ -141,4 +170,4 @@ linking + 409, unverified 422, disabled 404). Keys in `crates/auth/tests/fixture
 
 ## Not yet
 
-Revocation webhook, per-shop issuers (today: one issuer for the deployment).
+Per-shop issuers (today: one issuer for the deployment).

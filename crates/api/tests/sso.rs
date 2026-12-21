@@ -24,6 +24,7 @@ const IDP_KEY: &str = include_str!("../../auth/tests/fixtures/test-only-idp-key.
 const JWKS: &str = include_str!("../../auth/tests/fixtures/jwks.json");
 const AUD: &str = "app4dog-project";
 const SSO: &str = "/storefront/api/v1/auth/oidc";
+const HOOK_KEY: &str = "zitadel-target-signing-key";
 
 struct T {
     app: Router,
@@ -64,6 +65,7 @@ impl T {
             .await;
         let cfg = Config {
             media_store: "memory:".into(),
+            oidc_webhook_signing_key: HOOK_KEY.into(),
             ..Config::default()
         };
         let v = oidc.then(|| {
@@ -85,6 +87,11 @@ impl T {
 
     /// Access token for IdP user `sub` with `email` (verified or not) in the token claims.
     fn token(&self, sub: &str, email: &str, verified: bool) -> String {
+        self.token_iat(sub, email, verified, None)
+    }
+
+    /// Same with an `iat` claim (unix seconds).
+    fn token_iat(&self, sub: &str, email: &str, verified: bool, iat: Option<i64>) -> String {
         let now = i64::try_from(
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -94,8 +101,11 @@ impl T {
         .expect("i64");
         let mut h = Header::new(Algorithm::RS256);
         h.kid = Some("k1".into());
-        let c = json!({"iss": self.idp.uri(), "sub": sub, "aud": [AUD], "exp": now + 300,
+        let mut c = json!({"iss": self.idp.uri(), "sub": sub, "aud": [AUD], "exp": now + 300,
             "email": email, "email_verified": verified, "given_name": "Rex"});
+        if let Some(i) = iat {
+            c["iat"] = json!(i);
+        }
         encode(
             &h,
             &c,
@@ -466,4 +476,116 @@ async fn payments_accept_zitadel_bearer(pool: PgPool) {
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
     let res = app.oneshot(intent("garbage".into())).await.expect("res");
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+}
+
+fn now_secs() -> i64 {
+    i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_secs(),
+    )
+    .expect("i64")
+}
+
+impl T {
+    /// Zitadel Actions v2 event delivery, signed like Zitadel (`t=…,v1=hmac(t.body)`) with `key`.
+    async fn hook(&self, event_type: &str, user: &str, key: &str) -> StatusCode {
+        let body = json!({"aggregateID": user, "aggregateType": "user", "event_type": event_type,
+            "instanceID": "i1", "sequence": 7, "event_payload": "e30="})
+        .to_string();
+        let t = now_secs();
+        let k = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key.as_bytes());
+        let sig = hex::encode(ring::hmac::sign(&k, format!("{t}.{body}").as_bytes()).as_ref());
+        let req = Request::post("/webhooks/zitadel")
+            .header("zitadel-signature", format!("t={t},v1={sig}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .expect("req");
+        self.app.clone().oneshot(req).await.expect("res").status()
+    }
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn zitadel_event_revokes_sessions_and_direct_tokens(pool: PgPool) {
+    let t = T::new(pool.clone(), true).await;
+    let me = "/storefront/api/v1/customers/me";
+    let before = now_secs() - 5;
+    let tok = t.token_iat("u-rev", "rev@app4.test", true, Some(before));
+    let (_, a) = t.sso("shop.app4.test", &tok, None).await;
+    let (_, b) = t.sso("sh0p.app4.test", &tok, None).await;
+    let (sa, sb) = (
+        a["token"].as_str().expect("a"),
+        b["token"].as_str().expect("b"),
+    );
+    // a password session on another account is untouched by the IdP event
+    let (_, pw) = t
+        .call(
+            "/storefront/api/v1/customers",
+            "shop.app4.test",
+            None,
+            Some(json!({"email": "pw@app4.test", "password": "pw-password-1"})),
+        )
+        .await;
+    let pw = pw["token"].as_str().expect("pw").to_owned();
+    for (d, s) in [("shop.app4.test", sa), ("sh0p.app4.test", sb)] {
+        assert_eq!(t.call(me, d, Some(s), None).await.0, StatusCode::OK);
+    }
+    assert_eq!(
+        t.call(me, "shop.app4.test", Some(&tok), None).await.0,
+        StatusCode::OK
+    );
+
+    // unrelated / wrongly signed events change nothing
+    assert_eq!(
+        t.hook("user.human.added", "u-rev", HOOK_KEY).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        t.hook("user.locked", "u-rev", "wrong-key").await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        t.call(me, "shop.app4.test", Some(sa), None).await.0,
+        StatusCode::OK
+    );
+
+    // Zitadel locks the user: every shop session from that login ends now, direct tokens too
+    assert_eq!(
+        t.hook("user.locked", "u-rev", HOOK_KEY).await,
+        StatusCode::NO_CONTENT
+    );
+    for (d, s) in [("shop.app4.test", sa), ("sh0p.app4.test", sb)] {
+        assert_eq!(
+            t.call(me, d, Some(s), None).await.0,
+            StatusCode::UNAUTHORIZED,
+            "{d}"
+        );
+    }
+    assert_eq!(
+        t.call(me, "shop.app4.test", Some(&tok), None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        t.sso("shop.app4.test", &tok, None).await.0,
+        StatusCode::UNAUTHORIZED,
+        "no re-exchange"
+    );
+    assert_eq!(
+        t.call(me, "shop.app4.test", Some(&pw), None).await.0,
+        StatusCode::OK
+    );
+
+    // unlocked + fresh login (later iat) works again, same customer
+    let fresh = t.token_iat("u-rev", "rev@app4.test", true, Some(now_secs() + 2));
+    let (s, again) = t.call(me, "shop.app4.test", Some(&fresh), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(again["id"], a["customer"]["id"]);
+
+    let off = T::new_unconfigured(pool).await;
+    assert_eq!(
+        off.hook("user.locked", "u-rev", HOOK_KEY).await,
+        StatusCode::NOT_FOUND
+    );
 }
