@@ -17,6 +17,8 @@ doc_markdown = "allow"
 missing_errors_doc = "allow"
 
 [workspace.dependencies]
+# canonical email for once-per-customer keys (+tag, Gmail dots, case): no hand-rolled parsing
+structured-email-address = { version = "0.0.22", default-features = false, features = ["std"] }
 commercerack-core = { path = "crates/core" }
 commercerack-db = { path = "crates/db" }
 commercerack-auth = { path = "crates/auth" }
