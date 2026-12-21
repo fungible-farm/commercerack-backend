@@ -1,0 +1,25 @@
+# Godot example client: Zitadel device grant + bearer refresh vs a stub IdP (`just godot-sso-test`).
+name: godot
+on:
+  push:
+    branches: [master]
+    paths: ["examples/godot-shop/**", ".github/workflows/godot.yml"]
+  pull_request:
+    paths: ["examples/godot-shop/**", ".github/workflows/godot.yml"]
+permissions:
+  contents: read
+jobs:
+  godot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GODOT_VERSION: 4.3-stable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@just
+      - name: Godot (headless binary from the official release)
+        run: |
+          curl -fsSL -o /tmp/godot.zip "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_linux.x86_64.zip"
+          unzip -q /tmp/godot.zip -d /tmp/godot
+          echo "GODOT=/tmp/godot/Godot_v${GODOT_VERSION}_linux.x86_64" >> "$GITHUB_ENV"
+      - run: just godot-sso-test

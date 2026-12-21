@@ -8,3 +8,4 @@ config/features=PackedStringArray("4.3")
 
 [autoload]
 Shop="*res://shop_client.gd"
+ShopAuth="*res://zitadel_auth.gd"

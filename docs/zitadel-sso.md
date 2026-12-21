@@ -158,21 +158,21 @@ is in `aud` (= `CRK_OIDC_AUDIENCES`).
 - **Web** (anycommerce, app4.dog): any certified OIDC SPA library (e.g. `oidc-client-ts`), PKCE, then
   `POST /storefront/api/v1/auth/oidc`. Keep the `crk_` token as today. Refresh: re-exchange a fresh access
   token when the `crk_` session expires (`CRK_SESSION_TTL_HOURS`).
-- **Godot**: device grant (TV/console UX, no browser in the game) or loopback PKCE (desktop). Device grant:
-
-```gdscript
-# 1. POST {issuer}/oauth/v2/device_authorization  client_id=<godot app>&scope=openid email profile urn:zitadel:iam:org:project:id:<pid>:aud
-#    → {device_code, user_code, verification_uri_complete, interval}; show user_code / QR of verification_uri_complete
-# 2. poll POST {issuer}/oauth/v2/token  grant_type=urn:ietf:params:oauth:grant-type:device_code&device_code=…&client_id=…
-#    every `interval` s until 200 (authorization_pending / slow_down → keep polling)
-# 3. POST https://shop.app4.dog/storefront/api/v1/auth/oidc {"access_token": …} → crk_ token for shop calls
-```
+- **Godot**: device grant (TV/console UX, no browser in the game), implemented in
+  `examples/godot-shop/zitadel_auth.gd` (autoload `ShopAuth`, RFC 8628 + refresh): discovery (issuer must
+  match), `device_authorization` → `user_code` signal (show code + QR of `verification_uri_complete`) → poll
+  `token` (`authorization_pending` / `slow_down` +5 s) → JWT kept in memory. `Shop.call_api` sends it as the
+  bearer directly (no exchange) and refreshes it 60 s before `exp`; `invalid_grant` on refresh (revoked in
+  Zitadel) signs the player out. Zitadel app: *Native*, grant types Device Code + Refresh Token, access token
+  type **JWT**, scope adds `offline_access`. Test: `GODOT=… just godot-sso-test` (stub IdP,
+  `examples/godot-shop/tests/`). Run: `godot --path examples/godot-shop -- --issuer=https://auth.app4.dog
+  --client-id=… --project-id=… --shop=shop.app4.dog --api=https://shop.app4.dog`.
 
   On iOS/Android use the system browser session (ASWebAuthenticationSession / Custom Tabs) for PKCE: it shares
   the Zitadel cookie with Safari/Chrome, so a user signed in on app4.dog is signed in to the game too.
 - **Logout**: `POST /auth/logout` revokes the `crk_` session; global logout = Zitadel `end_session_endpoint`.
   A Zitadel-side block/revocation stops new exchanges; existing `crk_` sessions run to their TTL (set it short
-  for SSO-heavy shops, or follow-up: Zitadel Actions → revoke webhook).
+  for SSO-heavy shops) unless the Zitadel revocation webhook is configured (`POST /webhooks/zitadel`).
 
 ## Tests
 

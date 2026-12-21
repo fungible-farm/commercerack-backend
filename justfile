@@ -29,6 +29,17 @@ sso-test:
     cargo test -p commercerack-auth --lib entra
     cargo test -p commercerack-api --test sso --test sso_issuers --test entra -- --ignored
 
+# Godot device-grant client vs stub Zitadel (GODOT=/path/to/godot4 binary)
+godot-sso-test port="18765":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd examples/godot-shop
+    python3 -I tests/stub_idp.py {{port}} & stub=$!
+    trap 'kill $stub' EXIT
+    sleep 0.5
+    "${GODOT:-godot}" --headless --path . --import >/dev/null 2>&1 || true
+    STUB_PORT={{port}} "${GODOT:-godot}" --headless --path . --script res://tests/device_grant_test.gd
+
 # throwaway Postgres for api-test on :55432 (docker), prints DATABASE_URL to export
 test-db:
     docker run -d --rm --name crk-test-pg -p 127.0.0.1:55432:5432 -e POSTGRES_HOST_AUTH_METHOD=trust postgres:16

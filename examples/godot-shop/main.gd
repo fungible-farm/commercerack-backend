@@ -15,6 +15,18 @@ func _ready() -> void:
 		if a.begins_with("--api="): Shop.base_url = a.trim_prefix("--api=")
 		if a.begins_with("--email="): email = a.trim_prefix("--email=")
 		if a.begins_with("--shop="): Shop.shop_domain = a.trim_prefix("--shop=")
+		if a.begins_with("--issuer="): ShopAuth.issuer = a.trim_prefix("--issuer=")
+		if a.begins_with("--client-id="): ShopAuth.client_id = a.trim_prefix("--client-id=")
+		if a.begins_with("--project-id="): ShopAuth.project_id = a.trim_prefix("--project-id=")
+	if ShopAuth.issuer != "":  # Zitadel device grant; else guest checkout
+		ShopAuth.user_code.connect(func(code, uri, _full): log_line("sign in at %s with code %s" % [uri, code]))
+		var s := await ShopAuth.sign_in()
+		if not s.ok:
+			return log_line("sign-in failed: %s" % s.error)
+		var me := await Shop.me()
+		if me.ok:
+			email = me.body.email
+		log_line("signed in as %s" % (email if me.ok else "? (%d)" % me.status))
 	var r := await Shop.products()
 	if not r.ok:
 		return log_line("products failed: %s" % r.body)
