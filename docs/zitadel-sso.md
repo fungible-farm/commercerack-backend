@@ -34,7 +34,9 @@ sequenceDiagram
   runs its own OIDC client against it and gets a silent login (`prompt=none`) once the user signed in anywhere.
   The API stays bearer-only, so there is no `.app4.dog` cookie, no CSRF surface, and CORS stays as configured.
 - Verification (`commercerack_auth::oidc`, crate `jsonwebtoken` 12, RustCrypto backend): signature against the
-  IdP JWKS (asymmetric algs only, unknown `kid` → one refetch, throttled 30 s), `iss`, `aud`, `exp`, `nbf`.
+  IdP JWKS (asymmetric algs only, unknown `kid` → one refetch, throttled 30 s; the cached set expires after 1 h
+  and is replaced, so a key the IdP removed stops verifying without a restart, and an IdP outage past that age
+  fails closed), `iss`, `aud`, `exp`, `nbf`.
   Discovery is lazy: the API starts even when Zitadel is down (then `/auth/oidc` → 500).
 - Profile: email / `email_verified` / names from the token, else from userinfo (whose `sub` must match).
 
