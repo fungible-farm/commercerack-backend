@@ -46,7 +46,9 @@ Every storefront and payments endpoint also accepts the Zitadel access token its
 `Authorization: Bearer <zitadel JWT>`. A bearer starting with `crk_` is a session; anything else is verified as
 an IdP token (when `CRK_OIDC_ISSUER` is set). The first request in a shop links the customer exactly like
 `/auth/oidc` (same rules below, incl. 422 for an unverified email); later requests cost a signature check
-(cached JWKS) and one indexed lookup, and never call Zitadel. Clients that already hold a fresh Zitadel token
+(cached JWKS) and one indexed lookup, and never call Zitadel. A token that cannot be linked (e.g. unverified
+email) asks userinfo at most once per user per 60 s (answers cached per subject, a 401 per token), so it cannot
+turn storefront traffic into IdP calls (review round 4 F5). Clients that already hold a fresh Zitadel token
 (Godot, app4.dog) can skip the exchange; `/auth/oidc` stays for clients that prefer a long-lived `crk_`
 session. Revocation (below) applies to both.
 

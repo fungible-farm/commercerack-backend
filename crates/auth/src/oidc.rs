@@ -26,6 +26,11 @@ const JWKS_MIN_REFRESH: Duration = Duration::from_secs(30);
 /// Max age of the cached key set (review round 4 F3): after it the set is refetched and replaced, so a key
 /// the IdP removed stops verifying within this time, without a restart.
 const JWKS_MAX_AGE: Duration = Duration::from_secs(3600);
+/// How long a userinfo answer is reused (review round 4 F5): a profile per subject, a 401 per token. Bounds
+/// IdP calls from a signed-but-unlinkable token used as the storefront bearer to one per user per TTL.
+const USERINFO_TTL: Duration = Duration::from_secs(60);
+/// Entries kept at most; when full, expired ones are dropped, then everything.
+const USERINFO_CACHE_MAX: usize = 10_000;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Asymmetric only: an HS* token would let anyone holding a JWK "secret" forge identities.
 const ALLOWED: [Algorithm; 7] = [
@@ -101,7 +106,7 @@ struct Claims {
     profile: Profile,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize)]
 struct Profile {
     email: Option<String>,
     #[serde(default, deserialize_with = "lenient_bool")]
@@ -128,6 +133,14 @@ fn lenient_bool<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error
     })
 }
 
+/// A cached userinfo answer.
+#[derive(Debug, Clone)]
+enum Learned {
+    Profile(Profile),
+    /// The IdP answered 401 for this token.
+    Refused,
+}
+
 struct Keys {
     set: JwkSet,
     /// Last successful fetch.
@@ -147,6 +160,9 @@ pub struct Verifier {
     keys: RwLock<Keys>,
     min_refresh: Duration,
     max_age: Duration,
+    /// `"sub:<sub>"` → profile, `"tok:<sha256>"` → refused, with the time it was learned.
+    userinfo_cache: std::sync::Mutex<HashMap<String, (Instant, Learned)>>,
+    userinfo_ttl: Duration,
 }
 
 /// The JWK for `kid`; without a `kid` only an unambiguous single-key set.
@@ -185,7 +201,16 @@ impl Verifier {
             }),
             min_refresh: JWKS_MIN_REFRESH,
             max_age: JWKS_MAX_AGE,
+            userinfo_cache: std::sync::Mutex::default(),
+            userinfo_ttl: USERINFO_TTL,
         })
+    }
+
+    /// Override how long userinfo answers are reused (tests; default 60s).
+    #[must_use]
+    pub fn with_userinfo_ttl(mut self, d: Duration) -> Self {
+        self.userinfo_ttl = d;
+        self
     }
 
     /// Override the key-set max age (tests; default 1h).
@@ -343,7 +368,59 @@ impl Verifier {
         })
     }
 
+    fn cache_get(&self, key: &str) -> Option<Learned> {
+        let cache = self.userinfo_cache.lock().ok()?;
+        cache
+            .get(key)
+            .filter(|(at, _)| at.elapsed() < self.userinfo_ttl)
+            .map(|(_, p)| p.clone())
+    }
+
+    fn cache_put(&self, key: String, v: Learned) {
+        let Ok(mut cache) = self.userinfo_cache.lock() else {
+            return;
+        };
+        if cache.len() >= USERINFO_CACHE_MAX {
+            let ttl = self.userinfo_ttl;
+            cache.retain(|_, (at, _)| at.elapsed() < ttl);
+            if cache.len() >= USERINFO_CACHE_MAX {
+                cache.clear();
+            }
+        }
+        cache.insert(key, (Instant::now(), v));
+    }
+
+    /// Userinfo for a verified token (cached, [`USERINFO_TTL`]).
     async fn userinfo(&self, token: &str, sub: &str) -> Result<Profile, Error> {
+        let by_sub = format!("sub:{sub}");
+        let by_token = {
+            use base64::Engine;
+            let d = crate::token::digest(token);
+            format!(
+                "tok:{}",
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(d)
+            )
+        };
+        if let Some(Learned::Refused) = self.cache_get(&by_token) {
+            return Err(Error::Unauthorized);
+        }
+        if let Some(Learned::Profile(p)) = self.cache_get(&by_sub) {
+            return Ok(p);
+        }
+        match self.fetch_userinfo(token, sub).await {
+            Ok(p) => {
+                self.cache_put(by_sub, Learned::Profile(p.clone()));
+                Ok(p)
+            }
+            Err(Error::Unauthorized) => {
+                self.cache_put(by_token, Learned::Refused);
+                Err(Error::Unauthorized)
+            }
+            Err(e) => Err(e), // IdP unreachable: not cached
+        }
+    }
+
+    async fn fetch_userinfo(&self, token: &str, sub: &str) -> Result<Profile, Error> {
         let Some(url) = self.meta().await?.userinfo_endpoint.as_deref() else {
             return Ok(Profile::default());
         };
@@ -525,6 +602,52 @@ mod tests {
         assert_eq!(
             c.map(|c| c.audiences),
             Some(vec!["p1".to_owned(), "c2".to_owned()])
+        );
+    }
+
+    /// Review round 4 F5: the userinfo cache is bounded; when full, expired answers go first, then all.
+    #[test]
+    fn userinfo_cache_expires_and_is_bounded() {
+        use super::{Learned, USERINFO_CACHE_MAX, Verifier};
+        use std::time::{Duration, Instant};
+        let v = Verifier::new(OidcConfig {
+            issuer: "https://idp.test".into(),
+            audiences: vec!["a".into()],
+        })
+        .expect("verifier");
+        let old = Instant::now()
+            .checked_sub(Duration::from_secs(61))
+            .expect("uptime");
+        {
+            let mut c = v.userinfo_cache.lock().expect("lock");
+            for i in 0..USERINFO_CACHE_MAX - 1 {
+                c.insert(format!("old{i}"), (old, Learned::Refused));
+            }
+        }
+        v.cache_put("fresh".into(), Learned::Refused);
+        assert!(v.cache_get("old0").is_none(), "expired after 60s");
+        assert!(matches!(v.cache_get("fresh"), Some(Learned::Refused)));
+        assert_eq!(
+            v.userinfo_cache.lock().expect("lock").len(),
+            USERINFO_CACHE_MAX
+        );
+        v.cache_put("new".into(), Learned::Refused);
+        assert_eq!(
+            v.userinfo_cache.lock().expect("lock").len(),
+            2,
+            "full: expired dropped first"
+        );
+        {
+            let mut c = v.userinfo_cache.lock().expect("lock");
+            for i in 0..USERINFO_CACHE_MAX - 2 {
+                c.insert(format!("live{i}"), (Instant::now(), Learned::Refused));
+            }
+        }
+        v.cache_put("last".into(), Learned::Refused);
+        assert_eq!(
+            v.userinfo_cache.lock().expect("lock").len(),
+            1,
+            "full of live answers: cleared"
         );
     }
 }
