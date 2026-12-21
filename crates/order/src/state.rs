@@ -84,10 +84,15 @@ pub fn apply(cur: Fin, ev: PaymentEvent) -> Outcome {
         E::Captured { amount_minor } if amount_minor <= 0 => Outcome::Rejected,
         E::Captured { amount_minor } => match cur.status {
             S::Pending | S::Authorized | S::PartiallyPaid => {
-                let Some(paid) = cur.paid_minor.checked_add(amount_minor) else {
+                // over-capture (more than the order total) is an anomaly, never silently stored
+                let Some(paid) = cur
+                    .paid_minor
+                    .checked_add(amount_minor)
+                    .filter(|p| *p <= cur.total_minor)
+                else {
                     return Outcome::Rejected;
                 };
-                let status = if paid >= cur.total_minor {
+                let status = if paid == cur.total_minor {
                     S::Paid
                 } else {
                     S::PartiallyPaid

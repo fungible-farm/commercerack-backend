@@ -1,4 +1,4 @@
-# Rust workspace: fmt, clippy pedantic, unit tests, then DB-backed tests on Postgres 16 (matches infra image).
+# Rust workspace: fmt, clippy pedantic, unit + proptest tests, then DB-backed tests on Postgres 16 (matches infra image); mutants on PR diffs.
 name: rust
 on:
   push:
@@ -29,7 +29,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@just
       - run: just rust-ci
-      - run: just api-test-nonsuper # first: sqlx owns its _sqlx_test schema as the creating role
+      - run: just workflow-policy
       - run: just api-test
   docker:
     runs-on: ubuntu-latest
@@ -37,3 +37,46 @@ jobs:
       - uses: actions/checkout@v4
       - run: docker build -t commercerack:ci .
       - run: docker run --rm commercerack:ci openapi > /dev/null
+  # Mutation testing (cargo-mutants) of lines this PR changes, incl. the DB tests; full pure-crate run:
+  # `just mutants`. 16 round-robin shards (2 of 10 shards hit the 90 min timeout with the master base + 300 s test timeout). Each shard
+  # restores its own rust-cache, pre-builds the workspace tests and hands that target/ to the mutant
+  # build dirs (--copy-target=true), so mutants build incrementally instead of from cold. Each shard
+  # fails on any MISSED or TIMEOUT mutant: same gate as one unsharded run.
+  mutants:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      CARGO_TERM_COLOR: never
+      DATABASE_URL: postgres://postgres@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: mutants-${{ matrix.shard }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just,cargo-mutants
+      - run: cargo test --workspace --no-run
+      - run: just mutants-diff origin/${{ github.base_ref }} ${{ matrix.shard }}/16 -j 2 --copy-target=true
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutants.out-${{ matrix.shard }}
+          path: mutants.out

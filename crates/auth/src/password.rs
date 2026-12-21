@@ -1,9 +1,15 @@
 //! argon2id (RustCrypto defaults: m=19MiB, t=2, p=1 — OWASP baseline).
+//! Request handlers use [`hash_async`] / [`verify_async`]: Argon2 runs on tokio's blocking pool (never
+//! on an async worker), at most one job per CPU at a time (each also holds ~19 MiB).
+
+use std::num::NonZeroUsize;
+use std::sync::LazyLock;
 
 use argon2::Argon2;
 use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use commercerack_core::Error;
+use tokio::sync::Semaphore;
 
 pub const MIN_LEN: usize = 10;
 /// Cap input so an unauthenticated caller can't make Argon2 chew arbitrarily large bodies.
@@ -45,8 +51,70 @@ pub fn verify(password: &str, phc: Option<&str>) -> bool {
     ok && phc.is_some()
 }
 
+/// 🤓 bounds Argon2 memory + CPU: the blocking pool alone would run up to 512 jobs (~10 GiB) at once.
+static SLOTS: LazyLock<Semaphore> = LazyLock::new(|| {
+    Semaphore::new(std::thread::available_parallelism().map_or(4, NonZeroUsize::get))
+});
+
+async fn off_runtime<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Error> {
+    let _slot = SLOTS
+        .acquire()
+        .await
+        .map_err(|e| Error::Internal(e.to_string()))?;
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| Error::Internal(e.to_string()))
+}
+
+/// [`hash`] on the blocking pool.
+pub async fn hash_async(password: &str) -> Result<String, Error> {
+    let p = password.to_owned();
+    off_runtime(move || hash(&p)).await?
+}
+
+/// [`verify`] on the blocking pool; a failed worker counts as a mismatch (fail closed).
+pub async fn verify_async(password: &str, phc: Option<&str>) -> bool {
+    let (p, h) = (password.to_owned(), phc.map(str::to_owned));
+    off_runtime(move || verify(&p, h.as_deref()))
+        .await
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// PR 6 follow-up: Argon2 must not stall the async worker. On a single-threaded runtime a ticker
+    /// task only runs while the login awaits; an inline verify would leave it at 0.
+    #[tokio::test(flavor = "current_thread")]
+    async fn async_variants_run_off_the_runtime_thread() {
+        let h = super::hash_async("correct horse battery")
+            .await
+            .expect("hash");
+        let ticks = Arc::new(AtomicU32::new(0));
+        let t = Arc::clone(&ticks);
+        let ticker = tokio::spawn(async move {
+            loop {
+                t.fetch_add(1, Ordering::Relaxed);
+                tokio::task::yield_now().await;
+            }
+        });
+        assert!(super::verify_async("correct horse battery", Some(&h)).await);
+        assert!(
+            ticks.load(Ordering::Relaxed) > 0,
+            "runtime thread was blocked"
+        );
+        let before = ticks.load(Ordering::Relaxed);
+        assert!(!super::verify_async("wrong password!!", Some(&h)).await);
+        assert!(!super::verify_async("correct horse battery", None).await);
+        assert!(super::hash_async("short").await.is_err());
+        assert!(ticks.load(Ordering::Relaxed) > before);
+        ticker.abort();
+    }
+
     #[test]
     fn roundtrip_and_reject() {
         let h = super::hash("correct horse battery").expect("hash");

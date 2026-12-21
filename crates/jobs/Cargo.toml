@@ -1,0 +1,30 @@
+[package]
+name = "commercerack-jobs"
+description = "background jobs: outbox relay → apalis (Postgres) queue → notification worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+commercerack-core.workspace = true
+commercerack-db.workspace = true
+commercerack-events.workspace = true
+commercerack-notify.workspace = true
+commercerack-order.workspace = true
+commercerack-payments.workspace = true
+apalis.workspace = true
+apalis-postgres.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["time", "sync"] }
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+wiremock.workspace = true
+
+[lints]
+workspace = true

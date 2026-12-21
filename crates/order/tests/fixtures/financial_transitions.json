@@ -274,5 +274,88 @@
    "amount_minor": 1
   },
   "want": "rejected"
+ },
+ {
+  "name": "over-capture rejected (proptest regression: paid > total)",
+  "from": {
+   "status": "pending",
+   "total_minor": 1,
+   "paid_minor": 0,
+   "refunded_minor": 0
+  },
+  "event": {
+   "type": "captured",
+   "amount_minor": 1203
+  },
+  "want": "rejected"
+ },
+ {
+  "name": "capture beyond remaining balance rejected",
+  "from": {
+   "status": "partially_paid",
+   "total_minor": 1000,
+   "paid_minor": 400,
+   "refunded_minor": 0
+  },
+  "event": {
+   "type": "captured",
+   "amount_minor": 601
+  },
+  "want": "rejected"
+ },
+ {
+  "name": "zero auth rejected (mutants)",
+  "from": {
+   "status": "pending",
+   "total_minor": 1000,
+   "paid_minor": 0,
+   "refunded_minor": 0
+  },
+  "event": {
+   "type": "authorized",
+   "amount_minor": 0
+  },
+  "want": "rejected"
+ },
+ {
+  "name": "negative refund rejected (mutants)",
+  "from": {
+   "status": "paid",
+   "total_minor": 1000,
+   "paid_minor": 1000,
+   "refunded_minor": 0
+  },
+  "event": {
+   "type": "refunded",
+   "amount_minor": -100
+  },
+  "want": "rejected"
+ },
+ {
+  "name": "zero refund rejected (mutants)",
+  "from": {
+   "status": "paid",
+   "total_minor": 1000,
+   "paid_minor": 1000,
+   "refunded_minor": 0
+  },
+  "event": {
+   "type": "refunded",
+   "amount_minor": 0
+  },
+  "want": "rejected"
+ },
+ {
+  "name": "duplicate void ignored (mutants)",
+  "from": {
+   "status": "voided",
+   "total_minor": 1000,
+   "paid_minor": 0,
+   "refunded_minor": 0
+  },
+  "event": {
+   "type": "voided"
+  },
+  "want": "ignored"
  }
 ]

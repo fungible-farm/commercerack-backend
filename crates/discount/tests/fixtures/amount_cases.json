@@ -1,0 +1,21 @@
+[
+  {"why": "15% of 5000", "kind": "percentage", "value": 1500, "subtotal": 5000, "want": 750},
+  {"why": "percentage rounds down", "kind": "percentage", "value": 3333, "subtotal": 1001, "want": 333},
+  {"why": "100%", "kind": "percentage", "value": 10000, "subtotal": 4321, "want": 4321},
+  {"why": "fixed", "kind": "fixed", "value": 1000, "subtotal": 5000, "want": 1000},
+  {"why": "fixed capped at subtotal", "kind": "fixed", "value": 9000, "subtotal": 5000, "want": 5000},
+  {"why": "min subtotal met exactly", "kind": "fixed", "value": 500, "min": 5000, "subtotal": 5000, "want": 500},
+  {"why": "below min subtotal", "kind": "fixed", "value": 500, "min": 5000, "subtotal": 4999, "err": "below_minimum"},
+  {"why": "inactive", "kind": "fixed", "value": 500, "active": false, "subtotal": 5000, "err": "inactive"},
+  {"why": "not started", "kind": "fixed", "value": 500, "starts_in_s": 60, "subtotal": 5000, "err": "not_started"},
+  {"why": "started exactly now", "kind": "fixed", "value": 500, "starts_in_s": 0, "subtotal": 5000, "want": 500},
+  {"why": "expired", "kind": "fixed", "value": 500, "ends_in_s": -1, "subtotal": 5000, "err": "expired"},
+  {"why": "ends exactly now is expired", "kind": "fixed", "value": 500, "ends_in_s": 0, "subtotal": 5000, "err": "expired"},
+  {"why": "usage limit reached", "kind": "fixed", "value": 500, "limit": 3, "used": 3, "subtotal": 5000, "err": "usage_limit_reached"},
+  {"why": "one use left", "kind": "fixed", "value": 500, "limit": 3, "used": 2, "subtotal": 5000, "want": 500},
+  {"why": "empty cart", "kind": "percentage", "value": 5000, "subtotal": 0, "want": 0},
+  {"why": "product-scoped code, no entitled item in cart", "kind": "fixed", "value": 4900, "scoped": true, "subtotal": 0, "err": "no_eligible_items"},
+  {"why": "product-scoped fixed = toy price makes one toy free", "kind": "fixed", "value": 4900, "scoped": true, "subtotal": 9800, "want": 4900},
+  {"why": "unscoped code on an empty subtotal is still applicable (0)", "kind": "fixed", "value": 4900, "subtotal": 0, "want": 0},
+  {"why": "scoped, negative eligible subtotal is no eligible item (not below minimum)", "kind": "fixed", "value": 4900, "scoped": true, "subtotal": -1, "err": "no_eligible_items"}
+]

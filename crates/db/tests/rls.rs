@@ -85,3 +85,81 @@ async fn every_tenant_table_has_forced_rls(pool: PgPool) {
     .expect("query");
     assert!(missing.is_empty(), "tables without forced RLS: {missing:?}");
 }
+
+/// PR 6 follow-up: an FK between two tenant tables must carry `shop_id` on both sides, so a row can
+/// never point at another shop's row (RLS hides it but would not stop the reference).
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn tenant_fks_include_shop_id(pool: PgPool) {
+    let bad: Vec<String> = sqlx::query_scalar(
+        "SELECT c.conrelid::regclass::text || '.' || c.conname::text FROM pg_constraint c \
+         JOIN pg_attribute ls ON ls.attrelid = c.conrelid AND ls.attname = 'shop_id' \
+         JOIN pg_attribute rs ON rs.attrelid = c.confrelid AND rs.attname = 'shop_id' \
+         WHERE c.contype = 'f' AND c.connamespace = 'public'::regnamespace \
+           AND NOT (ls.attnum = ANY (c.conkey) AND rs.attnum = ANY (c.confkey)) ORDER BY 1",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("query");
+    assert!(bad.is_empty(), "tenant FKs without shop_id: {bad:?}");
+}
+
+/// PR 6 follow-up: request code (crk_app) cannot read or write sessions / API keys (looked up by the
+/// login role before the tenant is known), sees only its own shop and may only bump `order_seq`.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn crk_app_grants_are_narrow(pool: PgPool) {
+    let (a, b) = (shop(&pool, "shop-a").await, shop(&pool, "shop-b").await);
+    for (sql, what) in [
+        ("SELECT count(*) FROM sessions", "read sessions"),
+        ("DELETE FROM sessions", "delete sessions"),
+        ("SELECT count(*) FROM api_keys", "read api_keys"),
+        ("UPDATE api_keys SET revoked_at = now()", "revoke api keys"),
+        ("UPDATE shops SET name = 'x'", "rename shops"),
+        ("DELETE FROM shops", "delete shops"),
+        (
+            "INSERT INTO shops (id, handle, name) VALUES (gen_random_uuid(), 'zz', 'z')",
+            "create shops",
+        ),
+        ("DELETE FROM stripe_events", "delete stripe_events"),
+        (
+            "SELECT count(*) FROM oidc_revocations",
+            "read oidc_revocations",
+        ),
+        (
+            "INSERT INTO oidc_revocations (issuer, subject, event_type) VALUES ('i', 's', 'e')",
+            "write oidc_revocations",
+        ),
+        (
+            "UPDATE shop_domains SET is_primary = false",
+            "edit shop_domains",
+        ),
+        (
+            "SELECT count(*) FROM stripe_unparsed_events",
+            "read stripe_unparsed_events",
+        ),
+        (
+            "INSERT INTO data_migrations (name) VALUES ('x')",
+            "write data_migrations",
+        ),
+    ] {
+        let mut tx = tenant_tx(&pool, a).await.expect("tx");
+        let r = sqlx::query(sql).execute(&mut *tx).await;
+        let denied =
+            matches!(&r, Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("42501"));
+        assert!(denied, "crk_app may not {what}: {r:?}");
+    }
+    let mut tx = tenant_tx(&pool, a).await.expect("tx");
+    let ids: Vec<uuid::Uuid> = sqlx::query_scalar("SELECT id FROM shops")
+        .fetch_all(&mut *tx)
+        .await
+        .expect("shops");
+    assert_eq!(ids, [a], "only its own shop is visible");
+    let n = sqlx::query("UPDATE shops SET order_seq = order_seq + 1 WHERE id = ANY($1)")
+        .bind([a, b])
+        .execute(&mut *tx)
+        .await
+        .expect("order_seq")
+        .rows_affected();
+    assert_eq!(n, 1, "bumps only its own order_seq");
+}

@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::extract::{Body, commit, tx};
+use crate::limit::ClientIp;
 
 type R<T> = Result<Json<T>, Error>;
 
@@ -30,6 +31,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(register))
         .routes(routes!(login))
         .routes(routes!(logout))
+        .routes(routes!(oidc_login))
         .routes(routes!(me, update_me))
         .routes(routes!(my_addresses, add_address))
         .routes(routes!(delete_address))
@@ -38,6 +40,11 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(get_cart, update_cart))
         .routes(routes!(add_line))
         .routes(routes!(set_line, remove_line))
+        .routes(routes!(shipping_rates))
+        .routes(routes!(apply_discount))
+        .routes(routes!(remove_discount))
+        .routes(routes!(add_gift_card))
+        .routes(routes!(remove_gift_card))
         .routes(routes!(checkout))
         .routes(routes!(cart_order))
 }
@@ -98,16 +105,33 @@ async fn list_collections(State(st): State<AppState>, s: Shop) -> R<Vec<catalog:
     Ok(Json(c))
 }
 
-#[utoipa::path(get, path = "/collections/{handle}", tag = "storefront", responses((status = 200, body = catalog::Collection), (status = 404)))]
+#[utoipa::path(get, path = "/collections/{handle}", tag = "storefront", params(catalog::CollectionDetailQuery),
+    responses((status = 200, body = catalog::CollectionDetail), (status = 404)))]
 async fn get_collection(
     State(st): State<AppState>,
     s: Shop,
     Path(handle): Path<String>,
-) -> R<catalog::Collection> {
+    Query(q): Query<catalog::CollectionDetailQuery>,
+) -> R<catalog::CollectionDetail> {
     let mut t = tx(&st, s.id).await?;
-    let c = repo::get_collection_by_handle(&mut t, &handle, true).await?;
+    let collection = repo::get_collection_by_handle(&mut t, &handle, true).await?;
+    let page = repo::list_products(
+        &mut t,
+        s.currency,
+        &catalog::ProductQuery {
+            limit: q.limit,
+            collection: Some(collection.handle.clone()),
+            ..catalog::ProductQuery::default()
+        },
+        true,
+    )
+    .await?;
     commit(t).await?;
-    Ok(Json(c))
+    Ok(Json(catalog::CollectionDetail {
+        collection,
+        products: page.items,
+        products_next: page.next,
+    }))
 }
 
 // ------------------------------------------------------------------ customers
@@ -119,15 +143,19 @@ pub struct Session {
 }
 
 #[utoipa::path(post, path = "/customers", tag = "storefront", request_body = customer::Register,
-    responses((status = 201, body = Session), (status = 409), (status = 422)))]
+    responses((status = 201, body = Session), (status = 409), (status = 422), (status = 429)))]
 async fn register(
     State(st): State<AppState>,
     s: Shop,
+    ip: ClientIp,
     Body(b): Body<customer::Register>,
 ) -> Result<(StatusCode, Json<Session>), Error> {
+    let scope = format!("customer:{}", s.id);
+    st.limits.login(&ip, &scope, &b.email)?;
     let mut t = tx(&st, s.id).await?;
     let c = customer::register(&mut t, s.id, b).await?;
     commit(t).await?;
+    // not `login_succeeded`: unverified sign-ups must not fill the known-pair store (review round 3 R3-2)
     let token = token::create_session(
         &st.pool,
         s.id,
@@ -146,14 +174,22 @@ pub struct Login {
 }
 
 #[utoipa::path(post, path = "/auth/login", tag = "storefront", request_body = Login,
-    responses((status = 200, body = Session), (status = 401)))]
-async fn login(State(st): State<AppState>, s: Shop, Body(b): Body<Login>) -> R<Session> {
+    responses((status = 200, body = Session), (status = 401), (status = 429)))]
+async fn login(
+    State(st): State<AppState>,
+    s: Shop,
+    ip: ClientIp,
+    Body(b): Body<Login>,
+) -> R<Session> {
+    let scope = format!("customer:{}", s.id);
+    st.limits.login(&ip, &scope, &b.email)?;
     let mut t = tx(&st, s.id).await?;
     let id = customer::authenticate(&mut t, &b.email, &b.password)
         .await?
         .ok_or(Error::Unauthorized)?;
     let c = customer::get(&mut t, id).await?;
     commit(t).await?;
+    st.limits.login_succeeded(&ip, &scope, &b.email);
     let token = token::create_session(
         &st.pool,
         s.id,
@@ -163,6 +199,59 @@ async fn login(State(st): State<AppState>, s: Shop, Body(b): Body<Login>) -> R<S
     )
     .await?;
     Ok(Json(Session { token, customer: c }))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct OidcLogin {
+    /// Access token (JWT) from the shop's OIDC provider (Zitadel), obtained by the client with
+    /// authorization code + PKCE (web) or the device grant (Godot). Never an ID token.
+    pub access_token: String,
+}
+
+/// Exchange an SSO (Zitadel) access token for a storefront session. One IdP login maps to one customer
+/// per shop. Sent with a valid customer `Authorization: Bearer crk_…`, it links the SSO login to that
+/// logged-in (password) account instead. Without one, the IdP must vouch for the email: the shop's guest
+/// record for it becomes the account. 404 when the server has no `CRK_OIDC_ISSUER`.
+#[utoipa::path(post, path = "/auth/oidc", tag = "storefront", request_body = OidcLogin,
+    responses((status = 200, body = Session), (status = 401), (status = 404), (status = 409), (status = 422), (status = 429)))]
+async fn oidc_login(
+    State(st): State<AppState>,
+    caller: MaybeCustomer,
+    ip: ClientIp,
+    Body(body): Body<OidcLogin>,
+) -> R<Session> {
+    let shop = caller.shop;
+    let verifier = st
+        .oidc
+        .for_shop(&st.pool, shop.id)
+        .await?
+        .ok_or(Error::NotFound)?;
+    st.limits.sso(&ip)?;
+    let identity = verifier.verify(&body.access_token).await?;
+    commercerack_auth::revoke::ensure_not_revoked(
+        &st.pool,
+        &identity.issuer,
+        &identity.subject,
+        identity.issued_at,
+    )
+    .await?;
+    let mut t = tx(&st, shop.id).await?;
+    let cid = customer::sign_in_oidc(&mut t, shop.id, &identity, caller.customer_id).await?;
+    let profile = customer::get(&mut t, cid).await?;
+    commit(t).await?;
+    let token = token::create_idp_session(
+        &st.pool,
+        shop.id,
+        token::Kind::Customer,
+        cid,
+        st.cfg.session_ttl_hours,
+        (&identity.issuer, &identity.subject),
+    )
+    .await?;
+    Ok(Json(Session {
+        token,
+        customer: profile,
+    }))
 }
 
 #[utoipa::path(post, path = "/auth/logout", tag = "storefront", security(("bearer" = [])), responses((status = 204)))]
@@ -296,6 +385,71 @@ async fn update_cart(
     Ok(Json(c))
 }
 
+#[derive(Deserialize, ToSchema)]
+pub struct CodeBody {
+    pub code: String,
+}
+
+/// Apply a discount code (one per cart; replaces the previous). 422 with the reason when it does not apply.
+#[utoipa::path(post, path = "/carts/{id}/discount_codes", tag = "storefront", request_body = CodeBody,
+    responses((status = 200, body = cart::Cart), (status = 404), (status = 422), (status = 429)))]
+async fn apply_discount(
+    State(st): State<AppState>,
+    m: MaybeCustomer,
+    ip: ClientIp,
+    Path(id): Path<Uuid>,
+    Body(b): Body<CodeBody>,
+) -> R<cart::Cart> {
+    st.limits.code(&ip)?;
+    let mut t = tx(&st, m.shop.id).await?;
+    let c = cart::apply_discount(&mut t, id, m.customer_id, &b.code).await?;
+    commit(t).await?;
+    Ok(Json(c))
+}
+
+#[utoipa::path(delete, path = "/carts/{id}/discount_codes/{code}", tag = "storefront",
+    responses((status = 200, body = cart::Cart), (status = 404)))]
+async fn remove_discount(
+    State(st): State<AppState>,
+    m: MaybeCustomer,
+    Path((id, code)): Path<(Uuid, String)>,
+) -> R<cart::Cart> {
+    let mut t = tx(&st, m.shop.id).await?;
+    let c = cart::remove_discount(&mut t, id, m.customer_id, &code).await?;
+    commit(t).await?;
+    Ok(Json(c))
+}
+
+/// Apply a gift card by code (tender: reduces `totals.due`, debited at checkout).
+#[utoipa::path(post, path = "/carts/{id}/gift_cards", tag = "storefront", request_body = CodeBody,
+    responses((status = 200, body = cart::Cart), (status = 404), (status = 422), (status = 429)))]
+async fn add_gift_card(
+    State(st): State<AppState>,
+    m: MaybeCustomer,
+    ip: ClientIp,
+    Path(id): Path<Uuid>,
+    Body(b): Body<CodeBody>,
+) -> R<cart::Cart> {
+    st.limits.code(&ip)?;
+    let mut t = tx(&st, m.shop.id).await?;
+    let c = cart::add_gift_card(&mut t, m.shop.id, id, m.customer_id, &b.code).await?;
+    commit(t).await?;
+    Ok(Json(c))
+}
+
+#[utoipa::path(delete, path = "/carts/{id}/gift_cards/{gift_card_id}", tag = "storefront",
+    responses((status = 200, body = cart::Cart), (status = 404)))]
+async fn remove_gift_card(
+    State(st): State<AppState>,
+    m: MaybeCustomer,
+    Path((id, gift_card_id)): Path<(Uuid, Uuid)>,
+) -> R<cart::Cart> {
+    let mut t = tx(&st, m.shop.id).await?;
+    let c = cart::remove_gift_card(&mut t, id, m.customer_id, gift_card_id).await?;
+    commit(t).await?;
+    Ok(Json(c))
+}
+
 #[utoipa::path(post, path = "/carts/{id}/lines", tag = "storefront", request_body = cart::AddLine, responses((status = 200, body = cart::Cart)))]
 async fn add_line(
     State(st): State<AppState>,
@@ -342,8 +496,23 @@ async fn remove_line(
     Ok(Json(c))
 }
 
+/// Rates for the cart's lines + shipping address (422 without an address), cheapest first.
+/// Pick one with `PATCH /carts/{id} {"shipping_rate_id": …}`.
+#[utoipa::path(get, path = "/carts/{id}/shipping_rates", tag = "storefront",
+    responses((status = 200, body = Vec<commercerack_shipping::RateQuote>), (status = 404), (status = 422)))]
+async fn shipping_rates(
+    State(st): State<AppState>,
+    m: MaybeCustomer,
+    Path(id): Path<Uuid>,
+) -> R<Vec<commercerack_shipping::RateQuote>> {
+    let mut t = tx(&st, m.shop.id).await?;
+    let r = cart::shipping_rates(&mut t, id, m.customer_id).await?;
+    commit(t).await?;
+    Ok(Json(r))
+}
+
 /// Place the order. Idempotent: repeating it for the same cart returns the same order.
-/// Next step: `POST /storefront/api/v1/payments/intents` with the order id.
+/// Next step: `POST /storefront/api/v1/payments/intents` with the order id (+ `cart_id` for guests).
 #[utoipa::path(post, path = "/carts/{id}/checkout", tag = "storefront",
     responses((status = 201, body = order::Order), (status = 409, description = "insufficient inventory"), (status = 422)))]
 async fn checkout(
