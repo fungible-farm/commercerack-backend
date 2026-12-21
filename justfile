@@ -22,10 +22,12 @@ workflow-policy:
 api-test:
     cargo test --workspace -- --ignored
 
-# customer SSO (Zitadel OIDC): verifier against a mock IdP (no DB) + token-exchange e2e (needs DATABASE_URL)
+# SSO: customers via Zitadel, staff via Entra ID. Verifier + policy against a mock IdP (no DB), then
+# token-exchange e2e for both (needs DATABASE_URL)
 sso-test:
     cargo test -p commercerack-auth --test oidc
-    cargo test -p commercerack-api --test sso -- --ignored
+    cargo test -p commercerack-auth --lib entra
+    cargo test -p commercerack-api --test sso --test entra -- --ignored
 
 # throwaway Postgres for api-test on :55432 (docker), prints DATABASE_URL to export
 test-db:

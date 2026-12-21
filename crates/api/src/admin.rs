@@ -23,6 +23,7 @@ type R<T> = Result<Json<T>, Error>;
 pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(login))
+        .routes(routes!(entra_login))
         .routes(routes!(logout))
         .routes(routes!(shop))
         .routes(routes!(create_api_key))
@@ -89,27 +90,103 @@ async fn login(
     };
     let mut t = tx(&st, shop_id).await?;
     let row: Option<(Uuid, String)> =
-        sqlx::query_as("SELECT id, password_hash FROM staff_users WHERE email = $1::citext")
+        sqlx::query_as("SELECT id, password_hash FROM staff_users WHERE email = $1::citext AND password_hash IS NOT NULL")
             .bind(commercerack_core::normalize_email(&b.email))
             .fetch_optional(&mut *t)
             .await
             .db()?;
     commit(t).await?;
-    match staff_password_check(row, &b.password, commercerack_auth::password::verify_async).await {
-        Some(uid) => {
-            let token = token::create_session(
-                &st.pool,
-                shop_id,
-                token::Kind::Staff,
-                uid,
-                st.cfg.session_ttl_hours,
-            )
-            .await?;
-            st.limits.login_succeeded(&ip, &scope, &b.email);
-            Ok(Json(TokenResponse { token }))
+    let Some(uid) =
+        staff_password_check(row, &b.password, commercerack_auth::password::verify_async).await
+    else {
+        tracing::info!(target: "audit", event = "admin.login", method = "password", outcome = "failure",
+            shop_id = %shop_id, ip = %ip.0);
+        return Err(Error::Unauthorized);
+    };
+    let token = token::create_session(
+        &st.pool,
+        shop_id,
+        token::Kind::Staff,
+        uid,
+        st.cfg.session_ttl_hours,
+    )
+    .await?;
+    st.limits.login_succeeded(&ip, &scope, &b.email);
+    tracing::info!(target: "audit", event = "admin.login", method = "password", outcome = "success",
+        shop_id = %shop_id, staff_id = %uid, ip = %ip.0);
+    Ok(Json(TokenResponse { token }))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct EntraLogin {
+    /// Shop handle.
+    pub shop: String,
+    /// Microsoft Entra ID v2 access token for this API (user via auth code + PKCE, or an agent /
+    /// daemon via client credentials).
+    pub access_token: String,
+}
+
+/// Staff sign-in with Microsoft Entra ID. The role comes only from Entra: app roles `Commerce.Owner|Admin|Staff`
+/// (assign them to the managed security group), else `CRK_ENTRA_GROUP_ROLES`. No role → 403. The session
+/// lasts `CRK_ENTRA_SESSION_TTL_HOURS`. 404 when `CRK_ENTRA_ISSUER` is unset. Every outcome is audited.
+#[utoipa::path(post, path = "/auth/entra", tag = "admin", request_body = EntraLogin,
+    responses((status = 200, body = TokenResponse), (status = 401), (status = 403), (status = 404), (status = 429)))]
+async fn entra_login(
+    State(st): State<AppState>,
+    ip: crate::limit::ClientIp,
+    Body(b): Body<EntraLogin>,
+) -> R<TokenResponse> {
+    use commercerack_auth::entra::EntraClaims;
+    let entra = st.entra.as_ref().ok_or(Error::NotFound)?;
+    st.limits.sso(&ip)?;
+    let c: EntraClaims = match entra.verifier.verify_claims(&b.access_token).await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::info!(target: "audit", event = "admin.login", method = "entra", outcome = "failure",
+                reason = "invalid_token", shop = %b.shop, ip = %ip.0);
+            return Err(e);
         }
-        None => Err(Error::Unauthorized),
-    }
+    };
+    let audit_denied = |reason: &str| {
+        tracing::warn!(target: "audit", event = "admin.login", method = "entra", outcome = "denied", reason,
+            shop = %b.shop, entra_oid = %c.oid, entra_tid = %c.tid, azp = c.azp.as_deref().unwrap_or(""),
+            app_only = c.is_app(), ip = %ip.0);
+    };
+    let role = entra.policy.decide(&c).map_err(|d| {
+        audit_denied(d.as_str());
+        Error::Forbidden
+    })?;
+    let shop_id: Uuid = sqlx::query_scalar("SELECT id FROM shops WHERE handle = $1::citext")
+        .bind(&b.shop)
+        .fetch_optional(&st.pool)
+        .await
+        .db()?
+        .ok_or_else(|| {
+            audit_denied("unknown_shop");
+            Error::Forbidden
+        })?;
+    let mut t = tx(&st, shop_id).await?;
+    let uid = commercerack_auth::entra::sign_in_staff(
+        &mut t,
+        shop_id,
+        &entra.verifier.config().issuer,
+        &c,
+        role,
+    )
+    .await?;
+    commit(t).await?;
+    let token = token::create_session(
+        &st.pool,
+        shop_id,
+        token::Kind::Staff,
+        uid,
+        st.cfg.entra_session_ttl_hours,
+    )
+    .await?;
+    tracing::info!(target: "audit", event = "admin.login", method = "entra", outcome = "success",
+        shop_id = %shop_id, staff_id = %uid, role = role.as_str(), entra_oid = %c.oid, entra_tid = %c.tid,
+        azp = c.azp.as_deref().unwrap_or(""), app_only = c.is_app(), ip = %ip.0);
+    Ok(Json(TokenResponse { token }))
 }
 
 /// Staff id when `password` matches the row's hash. Exactly one `verify` on every path (unknown email

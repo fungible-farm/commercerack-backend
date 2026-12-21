@@ -46,6 +46,15 @@ pub struct Config {
     pub oidc_issuer: String,
     /// Comma-separated accepted `aud` values (Zitadel project id / client ids); required with an issuer.
     pub oidc_audiences: String,
+    /// Staff SSO issuer (Microsoft Entra ID v2): `https://login.microsoftonline.com/<tenant id>/v2.0`;
+    /// empty → `POST /admin/api/v1/auth/entra` is off (404). Customers never use it.
+    pub entra_issuer: String,
+    /// Comma-separated accepted `aud` (the API app registration's client id).
+    pub entra_audiences: String,
+    /// Optional `<group object id>=<owner|admin|staff>,…`; app roles `Commerce.*` take precedence.
+    pub entra_group_roles: String,
+    /// Lifetime of Entra staff sessions, hours (short: Entra group removal applies at next sign-in).
+    pub entra_session_ttl_hours: i64,
 }
 
 impl Default for Config {
@@ -70,6 +79,10 @@ impl Default for Config {
             trusted_proxy_hops: 0,
             oidc_issuer: String::new(),
             oidc_audiences: String::new(),
+            entra_issuer: String::new(),
+            entra_audiences: String::new(),
+            entra_group_roles: String::new(),
+            entra_session_ttl_hours: 8,
         }
     }
 }

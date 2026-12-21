@@ -113,6 +113,14 @@ where
     }
 }
 
+/// Every authenticated admin request is an `audit` event (who, which shop, what); joins `admin.login`
+/// (Entra oid / agent client id) on `staff_id`.
+fn audited(parts: &Parts, s: Staff) -> Staff {
+    tracing::info!(target: "audit", event = "admin.request", method = %parts.method, path = parts.uri.path(),
+        shop_id = %s.shop_id, staff_id = %s.actor_id, role = s.role.as_str(), api_key = s.via_api_key);
+    s
+}
+
 impl<S> FromRequestParts<S> for Staff
 where
     S: Send + Sync,
@@ -138,22 +146,28 @@ where
                 .as_deref()
                 .and_then(Role::parse)
                 .ok_or(Error::Unauthorized)?;
-            return Ok(Staff {
-                shop_id,
-                actor_id: uid,
-                role,
-                via_api_key: false,
-            });
+            return Ok(audited(
+                parts,
+                Staff {
+                    shop_id,
+                    actor_id: uid,
+                    role,
+                    via_api_key: false,
+                },
+            ));
         }
         let (shop_id, key_id, role) = token::lookup_api_key(&pool, t)
             .await?
             .ok_or(Error::Unauthorized)?;
-        Ok(Staff {
-            shop_id,
-            actor_id: key_id,
-            role,
-            via_api_key: true,
-        })
+        Ok(audited(
+            parts,
+            Staff {
+                shop_id,
+                actor_id: key_id,
+                role,
+                via_api_key: true,
+            },
+        ))
     }
 }
 
