@@ -169,6 +169,7 @@ pub async fn checkout(
             d.discount_id,
             id,
             &email,
+            &ship,
             d.amount.amount_minor,
         )
         .await?;
