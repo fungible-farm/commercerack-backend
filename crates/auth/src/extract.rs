@@ -40,6 +40,8 @@ pub struct OidcBearer {
 #[derive(serde::Deserialize)]
 struct Sub {
     sub: String,
+    #[serde(default)]
+    iat: Option<i64>,
 }
 
 /// Customer for an IdP access token used directly as the storefront bearer. Hot path: signature +
@@ -50,8 +52,9 @@ async fn customer_from_idp_token(
     shop_id: Id,
     t: &str,
 ) -> Result<Id, Error> {
-    let Sub { sub } = o.verifier.verify_claims(t).await?;
+    let Sub { sub, iat } = o.verifier.verify_claims(t).await?;
     let issuer = &o.verifier.config().issuer;
+    crate::revoke::ensure_not_revoked(pool, issuer, &sub, iat).await?;
     let mut tx = commercerack_db::tenant_tx(pool, shop_id).await.db()?;
     let linked: Option<Id> = sqlx::query_scalar(
         "SELECT customer_id FROM customer_identities WHERE issuer = $1 AND subject = $2",
