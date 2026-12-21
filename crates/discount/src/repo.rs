@@ -280,20 +280,25 @@ pub async fn used_by(tx: &mut Tx, id: Uuid, email: &str) -> Result<bool, Error> 
 /// The conditional UPDATE row-locks the code, so concurrent checkouts serialize and never exceed
 /// `usage_limit`; the `(discount_id, once_key)` unique index enforces once-per-customer.
 /// Errors are `Conflict` with the shopper-facing reason (the checkout tx rolls back).
-/// Whether a once-per-address code was redeemed for this shipping address (`address_key`).
+/// Why this shipping address cannot take a once-per-address code: already redeemed for its
+/// `address_key`, or no key at all (no street line left after normalisation).
 pub async fn used_at(
     tx: &mut Tx,
     id: Uuid,
     address: &commercerack_core::Address,
-) -> Result<bool, Error> {
-    sqlx::query_scalar(
+) -> Result<Option<Ineligible>, Error> {
+    let Some(key) = crate::address_key(address) else {
+        return Ok(Some(Ineligible::AddressRequired));
+    };
+    let used: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM discount_redemptions WHERE discount_id = $1 AND address_key = $2)",
     )
     .bind(id)
-    .bind(crate::address_key(address))
+    .bind(key)
     .fetch_one(&mut **tx)
     .await
-    .db()
+    .db()?;
+    Ok(used.then_some(Ineligible::AddressAlreadyUsed))
 }
 
 pub async fn redeem(
@@ -322,6 +327,10 @@ pub async fn redeem(
             .unwrap_or(Ineligible::UsageLimitReached);
         return Err(Error::conflict(why.to_string()));
     };
+    let address_key = match per_address.then(|| crate::address_key(address)) {
+        Some(None) => return Err(Error::conflict(Ineligible::AddressRequired.to_string())),
+        k => k.flatten(),
+    };
     let res = sqlx::query(
         "INSERT INTO discount_redemptions (id, shop_id, discount_id, order_id, once_key, address_key, amount_minor) \
          VALUES ($1, $2, $3, $4, $5, $6, $7)",
@@ -331,7 +340,7 @@ pub async fn redeem(
     .bind(id)
     .bind(order_id)
     .bind(once.then(|| crate::email_key(email)))
-    .bind(per_address.then(|| crate::address_key(address)))
+    .bind(address_key)
     .bind(amount_minor)
     .execute(&mut **tx)
     .await;

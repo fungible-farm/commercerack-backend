@@ -2989,6 +2989,29 @@ async fn giveaway_toy_free_shipping_charged(pool: PgPool) {
     .await
     .expect_err("address already redeemed");
     assert!(err.to_string().contains("shipping address"), "{err}");
+    drop(tx);
+
+    // review round 4 F4: a street line with nothing left after normalisation has no address key: the code
+    // is refused (not lumped together with every such address in the postcode), at apply and at redeem
+    let blank =
+        json!({"line1": " -- . ", "city": "London", "postal_code": "SW1A 1AA", "country": "GB"});
+    let (s, v, _) = attempt(json!("dash@q.test"), Some(blank.clone())).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert!(v.to_string().contains("street line"), "{v}");
+    let blank: commercerack_core::Address = serde_json::from_value(blank).expect("addr");
+    let mut tx = commercerack_db::tenant_tx(&t.pool, shop).await.expect("tx");
+    let err = commercerack_discount::repo::redeem(
+        &mut tx,
+        shop,
+        id(&d["id"]),
+        id(&tee_order["id"]),
+        "dash2@q.test",
+        &blank,
+        0,
+    )
+    .await
+    .expect_err("no address key");
+    assert!(err.to_string().contains("street line"), "{err}");
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

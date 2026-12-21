@@ -19,6 +19,10 @@ missing_errors_doc = "allow"
 [workspace.dependencies]
 # canonical email for once-per-customer keys (+tag, Gmail dots, case): no hand-rolled parsing
 structured-email-address = { version = "0.0.22", default-features = false, features = ["std"] }
+# once-per-address keys: NFKC + full case folding + UTS 39 confusable skeletons (non-ASCII streets, homoglyphs)
+caseless = "0.2"
+unicode-normalization = "0.1.26"
+unicode-security = "0.1.3"
 commercerack-core = { path = "crates/core" }
 commercerack-db = { path = "crates/db" }
 commercerack-auth = { path = "crates/auth" }

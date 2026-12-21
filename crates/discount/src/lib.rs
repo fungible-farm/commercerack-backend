@@ -69,6 +69,8 @@ pub enum Ineligible {
     AlreadyUsed,
     /// Once-per-address code already redeemed for this shipping address.
     AddressAlreadyUsed,
+    /// Once-per-address code, but the shipping address has no usable street line (`address_key` = `None`).
+    AddressRequired,
 }
 
 impl std::fmt::Display for Ineligible {
@@ -90,6 +92,9 @@ impl std::fmt::Display for Ineligible {
             Ineligible::AlreadyUsed => f.write_str("discount code already used by this customer"),
             Ineligible::AddressAlreadyUsed => {
                 f.write_str("discount code already used for this shipping address")
+            }
+            Ineligible::AddressRequired => {
+                f.write_str("discount code needs a shipping address with a street line")
             }
         }
     }
@@ -168,11 +173,17 @@ pub fn email_key(email: &str) -> String {
     }
 }
 
-/// Once-per-address key: `COUNTRY|POSTCODE|line1`, ASCII-alphanumeric, street suffixes abbreviated
-/// (USPS style), names / line2 / city ignored, so one building is one key.
+/// Once-per-address key: `COUNTRY|POSTCODE|line1`, street suffixes abbreviated (USPS style), names /
+/// line2 / city ignored, so one building is one key.
 /// e.g. `{line1: "1, BARK st.", postal_code: "78701", country: "us"}` → `US|78701|1barkst`.
+///
+/// Unicode-aware (review round 4 F4): NFKC (full-width forms), full case folding (`ß` = `ss`), and every
+/// non-ASCII character replaced by its UTS 39 confusable skeleton, so `東京都港区芝公園4-2-8` keeps its
+/// letters and a Cyrillic `а` in "Mаin St" is the Latin street. ASCII is kept as is (`1` and `l` stay
+/// distinct). `None` when nothing of `line1` is left: no key, so the code is refused rather than every
+/// such address sharing the postcode's key.
 #[must_use]
-pub fn address_key(a: &commercerack_core::Address) -> String {
+pub fn address_key(a: &commercerack_core::Address) -> Option<String> {
     const SUFFIX: &[(&str, &str)] = &[
         ("street", "st"),
         ("avenue", "ave"),
@@ -192,24 +203,48 @@ pub fn address_key(a: &commercerack_core::Address) -> String {
         ("east", "e"),
         ("west", "w"),
     ];
-    let alnum = |s: &str| -> String { s.chars().filter(char::is_ascii_alphanumeric).collect() };
-    let line1: String = a
-        .line1
-        .split(|c: char| !c.is_ascii_alphanumeric())
+    let line1: String = fold(&a.line1)
+        .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .map(|w| {
-            let w = w.to_ascii_lowercase();
             SUFFIX
                 .iter()
                 .find(|(long, _)| *long == w)
-                .map_or(w, |(_, short)| (*short).to_owned())
+                .map_or(w, |(_, short)| short)
         })
         .collect();
-    format!(
+    if line1.is_empty() {
+        return None;
+    }
+    let part = |s: &str| -> String {
+        fold(s)
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+            .to_uppercase()
+    };
+    Some(format!(
         "{}|{}|{line1}",
-        alnum(&a.country).to_ascii_uppercase(),
-        alnum(&a.postal_code).to_ascii_uppercase()
-    )
+        part(&a.country),
+        part(&a.postal_code)
+    ))
+}
+
+/// NFKC + case fold, then each non-ASCII char → its confusable skeleton (ASCII kept), NFC.
+fn fold(s: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    let folded = caseless::default_case_fold_str(&s.nfkc().collect::<String>());
+    let mut out = String::with_capacity(folded.len());
+    for c in folded.chars() {
+        if c.is_ascii() {
+            out.push(c);
+        } else {
+            let mut buf = [0u8; 4];
+            out.extend(unicode_security::skeleton(c.encode_utf8(&mut buf)));
+        }
+    }
+    let lower: String = out.nfc().collect();
+    caseless::default_case_fold_str(&lower)
 }
 
 /// Normalized code for lookup/display: trimmed, upper-case.
