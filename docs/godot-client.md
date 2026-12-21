@@ -16,8 +16,8 @@ SaaS or plugin platform: no app store, no outgoing webhooks yet (outbox exists).
 
 ## Option A: GDScript + `HTTPRequest` (start here)
 
-`examples/godot-shop/` is a runnable Godot 4.3 project: autoload `Shop` (`shop_client.gd`, ~70 lines) + a demo
-scene that lists products, adds one, sets address + email, picks the cheapest rate, applies a code, checks out and
+`examples/godot-shop/` is a runnable Godot 4.3 project: autoload `Shop` (`shop_client.gd`, ~80 lines), optional
+autoload `ShopAuth` (`zitadel_auth.gd`, Zitadel sign-in) + a demo scene that lists products, adds one, sets address + email, picks the cheapest rate, applies a code, checks out and
 creates a PaymentIntent.
 
 ```sh
@@ -49,6 +49,24 @@ func call_api(method: int, path: String, body: Variant = null) -> Dictionary:
 	return {"ok": res[1] >= 200 and res[1] < 300, "status": res[1],
 		"body": JSON.parse_string(res[3].get_string_from_utf8())}
 ```
+
+### Sign-in (Zitadel, unified with app4.dog)
+
+Autoload `ShopAuth` (`zitadel_auth.gd`) runs the OAuth device grant: the player scans a QR / enters a code on
+their phone, already signed in to app4.dog via Zitadel's own session, and the game gets a Zitadel JWT that
+`Shop` sends as `Authorization: Bearer` (refreshed before expiry). Signed-in orders attach to the same customer
+as shop.app4.dog. Details + Zitadel app settings: `docs/zitadel-sso.md` §Clients.
+
+```gdscript
+ShopAuth.issuer = "https://auth.app4.dog"; ShopAuth.client_id = "…"; ShopAuth.project_id = "…"
+ShopAuth.user_code.connect(func(code, uri, full): show_qr(full, code))
+if (await ShopAuth.sign_in()).ok:
+	var me := await Shop.me()   # 422 → email not verified at the IdP
+```
+
+Web export: the device grant works there too, but PKCE in the browser (e.g. `oidc-client-ts` via
+`JavaScriptBridge`, as the Vue storefront does) reuses the Zitadel cookie without a code; desktop can also use
+loopback PKCE. Neither is in the example.
 
 Rules: money is `{amount_minor: int, currency}` (never float); keep the cart id (persist it in `user://`) and
 re-`GET /carts/{id}` after every change, the server re-prices everything; treat 409 at checkout (stock or code
