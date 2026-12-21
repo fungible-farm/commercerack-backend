@@ -7,7 +7,8 @@ extends Node
 @export var base_url := "http://localhost:8080"
 ## Tenant: the shop's domain (X-Shop-Domain), e.g. "shop.app4.dog"; demo shop = "localhost".
 @export var shop_domain := "localhost"
-## Optional customer bearer token from POST /auth/login.
+## Optional customer bearer: a `crk_` session (POST /auth/login) or a Zitadel JWT.
+## When the `ShopAuth` autoload (zitadel_auth.gd) is signed in, its (auto-refreshed) token wins.
 var token := ""
 
 const SF := "/storefront/api/v1"
@@ -16,8 +17,12 @@ func call_api(method: int, path: String, body: Variant = null) -> Dictionary:
 	var req := HTTPRequest.new()
 	add_child(req)
 	var headers := PackedStringArray(["X-Shop-Domain: " + shop_domain, "Accept: application/json"])
-	if token != "":
-		headers.append("Authorization: Bearer " + token)
+	var bearer := token
+	var auth := get_node_or_null("/root/ShopAuth")
+	if auth != null and auth.access_token != "":
+		bearer = await auth.fresh_token()
+	if bearer != "":
+		headers.append("Authorization: Bearer " + bearer)
 	var data := ""
 	if body != null:
 		headers.append("Content-Type: application/json")
@@ -32,6 +37,9 @@ func call_api(method: int, path: String, body: Variant = null) -> Dictionary:
 	var text: String = (res[3] as PackedByteArray).get_string_from_utf8()
 	var parsed: Variant = JSON.parse_string(text) if text != "" else null
 	return {"ok": status >= 200 and status < 300, "status": status, "body": parsed}
+
+# --- signed-in customer (Zitadel bearer or crk_ session) -----------------------
+func me() -> Dictionary: return await call_api(HTTPClient.METHOD_GET, "/customers/me")  # 422: IdP email unverified
 
 # --- catalog ---------------------------------------------------------------
 func shop() -> Dictionary: return await call_api(HTTPClient.METHOD_GET, "/shop")
