@@ -20,30 +20,55 @@ struct ZitadelEvent {
     aggregate_id: String,
 }
 
+/// `(issuer, signing key)`: the default issuer's key plus `CRK_OIDC_WEBHOOK_KEYS` (allowed issuers only).
+fn webhook_keys(st: &AppState) -> Vec<(String, String)> {
+    let mut keys: Vec<(String, String)> = st
+        .cfg
+        .oidc_webhook_keys
+        .split(',')
+        .filter_map(|p| p.trim().rsplit_once('|'))
+        .filter(|(i, k)| !k.is_empty() && st.oidc.is_allowed(i))
+        .map(|(i, k)| (i.to_owned(), k.to_owned()))
+        .collect();
+    if let Some(d) = st.oidc.default_verifier()
+        && !st.cfg.oidc_webhook_signing_key.is_empty()
+    {
+        keys.push((
+            d.config().issuer.clone(),
+            st.cfg.oidc_webhook_signing_key.clone(),
+        ));
+    }
+    keys
+}
+
 pub async fn zitadel(
     State(st): State<AppState>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<StatusCode, Error> {
-    let key = st.cfg.oidc_webhook_signing_key.as_bytes();
-    let issuer = st.oidc.as_ref().map(|v| v.config().issuer.clone());
-    let (false, Some(issuer)) = (key.is_empty(), issuer) else {
+    let keys = webhook_keys(&st);
+    if keys.is_empty() {
         return Err(Error::NotFound);
-    };
+    }
     let sig = headers
         .get("zitadel-signature")
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
-    if !commercerack_auth::revoke::verify_signature(
-        sig,
-        &body,
-        key,
-        chrono::Utc::now().timestamp(),
-        st.cfg.oidc_webhook_tolerance_secs,
-    ) {
+    let now = chrono::Utc::now().timestamp();
+    // one target (and signing key) per issuer: the key that verifies names the issuer
+    let Some(issuer) = keys.into_iter().find_map(|(issuer, key)| {
+        commercerack_auth::revoke::verify_signature(
+            sig,
+            &body,
+            key.as_bytes(),
+            now,
+            st.cfg.oidc_webhook_tolerance_secs,
+        )
+        .then_some(issuer)
+    }) else {
         tracing::warn!(target: "audit", event = "oidc.webhook", outcome = "bad_signature");
         return Err(Error::Unauthorized);
-    }
+    };
     let ev: ZitadelEvent =
         serde_json::from_slice(&body).map_err(|e| Error::invalid(e.to_string()))?;
     let revoking = ev.aggregate_type == "user"

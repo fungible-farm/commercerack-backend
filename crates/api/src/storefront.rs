@@ -220,8 +220,12 @@ async fn oidc_login(
     ip: ClientIp,
     Body(body): Body<OidcLogin>,
 ) -> R<Session> {
-    let verifier = st.oidc.as_ref().ok_or(Error::NotFound)?;
     let shop = caller.shop;
+    let verifier = st
+        .oidc
+        .for_shop(&st.pool, shop.id)
+        .await?
+        .ok_or(Error::NotFound)?;
     st.limits.sso(&ip)?;
     let identity = verifier.verify(&body.access_token).await?;
     commercerack_auth::revoke::ensure_not_revoked(

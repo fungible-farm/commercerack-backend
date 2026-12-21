@@ -104,6 +104,19 @@ before, on the guest record). The verified owner sees them; nobody else can.
 | `CRK_OIDC_ISSUER` | `https://auth.app4.dog` (exactly the discovery `issuer`; trailing slash matters) |
 | `CRK_OIDC_AUDIENCES` | `<zitadel project id>` (comma-separated; any match passes) |
 
+## Per-shop issuers
+
+One deployment hosts stores of different endeavours; each shop may use its own IdP (another Zitadel instance or
+org), while `CRK_OIDC_ISSUER` stays the default for shops without one.
+
+- Operator allowlist `CRK_OIDC_ISSUERS` (comma-separated, IaC/env). Issuers are fetched server-side
+  (discovery, JWKS, userinfo), so a shop owner may only **pick** an allowed issuer, never type any URL (🚩 SSRF).
+- Owner API: `PUT /admin/api/v1/identity-provider {issuer, audiences}`, `GET` (admin), `DELETE` (back to default).
+- Exchange, direct bearer and revocation all use the shop's issuer; a token from another shop's IdP is 401.
+  Identities are per issuer: after switching, SSO customers sign in through the new IdP (new link, same rules).
+- Revocation per issuer: `CRK_OIDC_WEBHOOK_KEYS=<issuer>|<signing key>,…`; the key that verifies the
+  signature names the issuer (one Zitadel target per issuer).
+
 ## Zitadel setup (terraform, provider `zitadel/zitadel`)
 
 One project "app4dog-commerce", one app per client type. **Access token type must be JWT**: an opaque token can
@@ -170,4 +183,4 @@ linking + 409, unverified 422, disabled 404). Keys in `crates/auth/tests/fixture
 
 ## Not yet
 
-Per-shop issuers (today: one issuer for the deployment).
+Staff SSO for Zitadel is out of scope (staff use Entra, entra-admin.md).
