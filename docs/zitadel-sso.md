@@ -1,5 +1,7 @@
 # Customer SSO with Zitadel (OIDC)
 
+Customers only. Staff/admin sign in with Microsoft Entra ID: [entra-admin.md](entra-admin.md).
+
 One login across every App4.Dog property: `app4.dog`, `shop.app4.dog`, `sh0p.app4.dog` and the Godot game.
 Zitadel (`PromptExecution/infrastructure/terraform/app4dog-zitadel`) **authenticates**; this backend maps the
 Zitadel user to a customer per shop and issues its normal `crk_` session. Consistent with the Apple plan
@@ -129,5 +131,5 @@ linking + 409, unverified 422, disabled 404). Keys in `crates/auth/tests/fixture
 
 ## Not yet
 
-Staff SSO (map Zitadel project roles → `staff_users`), accepting Zitadel JWTs directly as storefront bearer (no
+Accepting Zitadel JWTs directly as storefront bearer (no
 exchange), revocation webhook, per-shop issuers (today: one issuer for the deployment).

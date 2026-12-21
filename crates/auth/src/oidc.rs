@@ -254,7 +254,12 @@ impl Verifier {
 
     /// Verify `token` and resolve the user's profile. Any token defect → `Unauthorized`;
     /// IdP unreachable → `Internal`.
-    pub async fn verify(&self, token: &str) -> Result<Identity, Error> {
+    /// Signature (JWKS), `iss`, `aud`, `exp`, `nbf`, `sub` checked; returns the token's claims as `T`.
+    /// Any token defect → `Unauthorized`; IdP unreachable → `Internal`.
+    pub async fn verify_claims<T: serde::de::DeserializeOwned>(
+        &self,
+        token: &str,
+    ) -> Result<T, Error> {
         let header = decode_header(token).map_err(|_| Error::Unauthorized)?;
         if !ALLOWED.contains(&header.alg) {
             return Err(Error::Unauthorized);
@@ -267,12 +272,17 @@ impl Verifier {
         v.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
         v.validate_nbf = true;
         v.leeway = 30;
-        let claims = decode::<Claims>(token, &key, &v)
+        Ok(decode::<T>(token, &key, &v)
             .map_err(|e| {
                 tracing::debug!(error = %e, "oidc token rejected");
                 Error::Unauthorized
             })?
-            .claims;
+            .claims)
+    }
+
+    /// Verify `token` and resolve the user's profile (token claims, else userinfo).
+    pub async fn verify(&self, token: &str) -> Result<Identity, Error> {
+        let claims: Claims = self.verify_claims(token).await?;
         let profile = if claims.profile.email.is_some() {
             claims.profile
         } else {
