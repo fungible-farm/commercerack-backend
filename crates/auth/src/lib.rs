@@ -7,7 +7,7 @@ pub mod oidc;
 pub mod password;
 pub mod token;
 
-pub use extract::{Customer, MaybeCustomer, Shop, Staff};
+pub use extract::{Customer, IdentityLinker, MaybeCustomer, OidcBearer, Shop, Staff};
 
 use serde::{Deserialize, Serialize};
 

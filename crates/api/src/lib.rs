@@ -71,6 +71,38 @@ impl AppState {
     }
 }
 
+/// Storefront extractors accept the IdP access token directly; first sight links it like `/auth/oidc`.
+struct CustomerLinker;
+
+impl commercerack_auth::IdentityLinker for CustomerLinker {
+    fn link<'a>(
+        &'a self,
+        pool: &'a PgPool,
+        shop_id: uuid::Uuid,
+        id: &'a commercerack_auth::oidc::Identity,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Result<uuid::Uuid, commercerack_core::Error>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let mut t = commercerack_db::tenant_tx(pool, shop_id)
+                .await
+                .map_err(commercerack_db::map_err)?;
+            let c = commercerack_customer::sign_in_oidc(&mut t, shop_id, id, None).await?;
+            extract::commit(t).await?;
+            Ok(c)
+        })
+    }
+}
+
+impl FromRef<AppState> for Option<commercerack_auth::OidcBearer> {
+    fn from_ref(s: &AppState) -> Self {
+        s.oidc.as_ref().map(|v| commercerack_auth::OidcBearer {
+            verifier: v.clone(),
+            linker: Arc::new(CustomerLinker),
+        })
+    }
+}
+
 impl FromRef<AppState> for PgPool {
     fn from_ref(s: &AppState) -> PgPool {
         s.pool.clone()
@@ -136,6 +168,7 @@ pub fn app(state: AppState) -> Router {
 pub fn app_with(state: AppState, payments: Option<commercerack_payments::PaymentsState>) -> Router {
     let (mut router, spec) = api();
     if let Some(p) = payments {
+        let p = p.with_oidc(Option::<commercerack_auth::OidcBearer>::from_ref(&state));
         let (pay, _) = commercerack_payments::storefront_routes(p.clone()).split_for_parts();
         router = router
             .nest(PAYMENTS_PREFIX, pay)

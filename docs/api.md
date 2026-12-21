@@ -53,7 +53,8 @@ Composite FKs `(shop_id, id)` stop child rows pointing across tenants; `tenant_f
   to a registered account (only a logged-in checkout does). Linking guest orders to an account needs a
   verified email: SSO login provides it (below).
 - Customer SSO (Zitadel / any OIDC IdP): `POST /auth/oidc {"access_token"}` → the same `{token, customer}` as
-  password login. One IdP login = one customer **per shop**. See [zitadel-sso.md](zitadel-sso.md).
+  password login. One IdP login = one customer **per shop**. The Zitadel access token also works directly as
+  the storefront/payments bearer (non-`crk_` bearer). See [zitadel-sso.md](zitadel-sso.md).
 - Staff SSO (Microsoft Entra ID, never Zitadel): `POST /admin/api/v1/auth/entra {shop, access_token}`; role from
   Entra app roles / managed group; every admin login and request is an `audit` event. See [entra-admin.md](entra-admin.md).
 

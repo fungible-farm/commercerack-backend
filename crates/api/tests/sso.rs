@@ -104,6 +104,26 @@ impl T {
         .expect("sign")
     }
 
+    /// Access token with only the standard claims (no email/profile).
+    fn token_without_profile(&self, sub: &str) -> String {
+        let now = i64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_secs(),
+        )
+        .expect("i64");
+        let mut h = Header::new(Algorithm::RS256);
+        h.kid = Some("k1".into());
+        let c = json!({"iss": self.idp.uri(), "sub": sub, "aud": [AUD], "exp": now + 300});
+        encode(
+            &h,
+            &c,
+            &EncodingKey::from_rsa_pem(IDP_KEY.as_bytes()).expect("pem"),
+        )
+        .expect("sign")
+    }
+
     async fn call(
         &self,
         uri: &str,
@@ -329,4 +349,121 @@ impl T {
             idp: MockServer::start().await,
         }
     }
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn zitadel_token_is_the_storefront_bearer(pool: PgPool) {
+    let t = T::new(pool.clone(), true).await;
+    let me = "/storefront/api/v1/customers/me";
+    // no /auth/oidc call: the first request with the Zitadel token links the customer
+    let tok = t.token("u-direct", "direct@app4.test", true);
+    let (s, a) = t.call(me, "shop.app4.test", Some(&tok), None).await;
+    assert_eq!(s, StatusCode::OK, "{a}");
+    assert_eq!(a["email"], "direct@app4.test");
+    let (_, again) = t.call(me, "shop.app4.test", Some(&tok), None).await;
+    assert_eq!(again["id"], a["id"]);
+    // same customer the exchange endpoint resolves to
+    let (_, ex) = t.sso("shop.app4.test", &tok, None).await;
+    assert_eq!(ex["customer"]["id"], a["id"]);
+    // other shop: its own customer
+    let (_, b) = t.call(me, "sh0p.app4.test", Some(&tok), None).await;
+    assert_ne!(b["id"], a["id"]);
+    // forged / garbage / unverified-first-sight tokens
+    let (s, _) = t
+        .call(me, "shop.app4.test", Some("eyJhbGciOi.x.y"), None)
+        .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _) = t
+        .call(
+            me,
+            "shop.app4.test",
+            Some(&t.token("u-unv", "unv@app4.test", false)),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    // anonymous requests stay anonymous; OIDC off → an IdP token is just an invalid bearer
+    let (s, _) = t
+        .call("/storefront/api/v1/shop", "shop.app4.test", None, None)
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let off = T::new_unconfigured(pool).await;
+    let (s, _) = off.call(me, "shop.app4.test", Some(&tok), None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn userinfo_only_on_first_sight(pool: PgPool) {
+    let t = T::new(pool, true).await;
+    // a token without profile claims (Zitadel default): profile comes from userinfo, once
+    let tok = t.token_without_profile("u-lean");
+    Mock::given(method("GET"))
+        .and(path("/userinfo"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"sub": "u-lean", "email": "lean@app4.test", "email_verified": true}),
+        ))
+        .expect(1)
+        .mount(&t.idp)
+        .await;
+    for _ in 0..3 {
+        let (s, v) = t
+            .call(
+                "/storefront/api/v1/customers/me",
+                "shop.app4.test",
+                Some(&tok),
+                None,
+            )
+            .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["email"], "lean@app4.test");
+    }
+    t.idp.verify().await;
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn payments_accept_zitadel_bearer(pool: PgPool) {
+    let t = T::new(pool.clone(), true).await;
+    let pay = commercerack_payments::PaymentsState::new(
+        pool.clone(),
+        commercerack_payments::Config {
+            stripe_secret_key: "sk_test_x".into(),
+            stripe_publishable_key: "pk_test_x".into(),
+            stripe_webhook_secret: "whsec_x".into(),
+            stripe_api_base: Some("http://127.0.0.1:9".into()), // never reached
+            payments_capture: None,
+        },
+    )
+    .expect("payments");
+    let v = Verifier::new(OidcConfig {
+        issuer: t.idp.uri(),
+        audiences: vec![AUD.into()],
+    })
+    .expect("verifier");
+    let cfg = Config {
+        media_store: "memory:".into(),
+        ..Config::default()
+    };
+    let app = commercerack_api::app_with(
+        AppState::new(pool, cfg).expect("state").with_oidc(Some(v)),
+        Some(pay),
+    );
+    let intent = |bearer: String| {
+        Request::post("/storefront/api/v1/payments/intents")
+            .header("x-shop-domain", "shop.app4.test")
+            .header("authorization", format!("Bearer {bearer}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"order_id": uuid::Uuid::now_v7()}).to_string(),
+            ))
+            .expect("req")
+    };
+    // the payer is authenticated by the Zitadel token (unknown order → not found, not unauthorized)
+    let tok = t.token("u-pay", "pay@app4.test", true);
+    let res = app.clone().oneshot(intent(tok)).await.expect("res");
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    let res = app.oneshot(intent("garbage".into())).await.expect("res");
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 }
