@@ -134,6 +134,10 @@ async fn crk_app_grants_are_narrow(pool: PgPool) {
             "UPDATE shop_domains SET is_primary = false",
             "edit shop_domains",
         ),
+        (
+            "SELECT count(*) FROM stripe_unparsed_events",
+            "read stripe_unparsed_events",
+        ),
     ] {
         let mut tx = tenant_tx(&pool, a).await.expect("tx");
         let r = sqlx::query(sql).execute(&mut *tx).await;

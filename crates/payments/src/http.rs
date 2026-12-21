@@ -218,6 +218,67 @@ async fn create_intent(
     }))
 }
 
+/// Event types `status::from_event` turns into ledger changes.
+fn is_ledger_event(event_type: &str) -> bool {
+    event_type.starts_with("payment_intent.")
+        || event_type == "charge.refunded"
+        || event_type.starts_with("charge.dispute.")
+}
+
+/// An authentic event the SDK cannot parse (review round 4 F2): kept verbatim in `stripe_unparsed_events`
+/// (attempts counted). A type the ledger consumes → 5xx, so Stripe retries for up to 3 days and the
+/// payments sweep reconciles the intent meanwhile; any other type is acked (we would ignore it anyway).
+async fn unparseable(pool: &sqlx::PgPool, payload: &str, error: &str) -> Response {
+    let raw: serde_json::Value = serde_json::from_str(payload)
+        .unwrap_or_else(|_| serde_json::Value::String(payload.to_owned()));
+    let field = |k: &str| raw.get(k).and_then(serde_json::Value::as_str).unwrap_or("");
+    let (id, event_type) = (field("id"), field("type"));
+    let id = if id.is_empty() {
+        let d = commercerack_auth::token::digest(payload);
+        format!(
+            "sha256:{}",
+            d.iter().fold(String::new(), |mut h, b| {
+                let _ = std::fmt::Write::write_fmt(&mut h, format_args!("{b:02x}"));
+                h
+            })
+        )
+    } else {
+        id.to_owned()
+    };
+    let kept = sqlx::query(
+        "INSERT INTO stripe_unparsed_events (id, event_type, payload, error) VALUES ($1, $2, $3, $4) \
+         ON CONFLICT (id) DO UPDATE SET attempts = stripe_unparsed_events.attempts + 1, \
+         last_seen_at = now(), error = excluded.error",
+    )
+    .bind(&id)
+    .bind(event_type)
+    .bind(&raw)
+    .bind(error)
+    .execute(pool)
+    .await;
+    if let Err(e) = kept {
+        tracing::error!(event = id, error = %e, "keep unparseable webhook");
+        return Error::Internal("webhook store".into()).into_response();
+    }
+    // an unreadable type may be a ledger event: retry rather than drop
+    if event_type.is_empty() || is_ledger_event(event_type) {
+        tracing::error!(
+            event = id,
+            event_type,
+            error,
+            "webhook authentic but unparseable; kept, Stripe retries"
+        );
+        return Error::Internal("unparseable ledger event".into()).into_response();
+    }
+    tracing::warn!(
+        event = id,
+        event_type,
+        error,
+        "webhook authentic but unparseable; kept and acked"
+    );
+    Json(serde_json::json!({ "result": { "applied": "unparseable" } })).into_response()
+}
+
 async fn webhook(State(st): St, headers: HeaderMap, body: Bytes) -> Response {
     let bad = |m: &str| {
         (
@@ -237,12 +298,9 @@ async fn webhook(State(st): St, headers: HeaderMap, body: Bytes) -> Response {
     };
     let event = match Webhook::construct_event(payload, sig, &st.0.cfg.stripe_webhook_secret) {
         Ok(e) => e,
-        // authentic (signature + timestamp verified) but the SDK can't parse it (API-version drift / unknown
-        // type): ack so Stripe doesn't retry for 3 days and disable the endpoint; loud log for follow-up.
+        // authentic (signature + timestamp verified) but the SDK can't parse it (API-version drift)
         Err(stripe_webhook::WebhookError::BadParse(m)) => {
-            tracing::error!(error = %m, "webhook authentic but unparseable; acked");
-            return Json(serde_json::json!({ "result": { "applied": "unparseable" } }))
-                .into_response();
+            return unparseable(&st.0.pool, payload, &m).await;
         }
         Err(e) => {
             tracing::warn!(error = %e, "webhook rejected");

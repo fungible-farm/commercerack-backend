@@ -49,7 +49,7 @@ The tenant comes from the `commercerack_auth::Shop` extractor (`X-Shop-Domain`, 
 |---|---|
 | `GET …/payments/config` | `{publishable_key, manual_capture}`. No secrets. |
 | `POST …/payments/intents` | `{order_id, cart_id?}` → `{id, stripe_intent_id, client_secret, amount_minor, currency}`. Caller must be the order's signed-in customer (`Authorization: Bearer`) or a guest presenting the order's `cart_id`. Errors: 401 bad session; 404 unknown order, another shop's (RLS), or caller not its owner / cart holder; 409 order not payable or already paid/authorized; 422 currency unsupported by Stripe, or a three-decimal amount Stripe cannot charge exactly |
-| `POST /webhooks/stripe` | Verified with `Stripe-Signature` → `{result: {applied, order_event, order_outcome}}` or `{result: null}` for ignored types. 400 bad signature; 5xx makes Stripe retry |
+| `POST /webhooks/stripe` | Verified with `Stripe-Signature` → `{result: {applied, order_event, order_outcome}}` or `{result: null}` for ignored types. 400 bad signature; 5xx makes Stripe retry (also for authentic but unparseable ledger events, kept in `stripe_unparsed_events`) |
 
 🚩 The amount comes from `commercerack_order::amount_due`, never from the browser.
 
@@ -105,8 +105,22 @@ max(`CRK_WORKER_POLL_MS`, 5 s), per shop in a tenant tx, Stripe called outside a
   and is **not** applied to the order: an over-paid order stays `paid`. Only refunds beyond that reach the
   order. Replays (same event id, or the same cumulative amount under a new id) change nothing.
 
+- **Missed webhooks** (review round 4 F2): an intent still open locally 10 minutes after creation (and less than
+  7 days old) is fetched from Stripe (`GET /v1/payment_intents/{id}`), at most every 15 minutes
+  (`payment_intents.reconciled_at`, ≤ 100 per shop per pass). A different status is applied exactly like a
+  webhook (`ledger::apply_event`, event id `reconcile:<pi>:<Status>`), so a `payment_intent.succeeded` that was
+  never delivered or could not be parsed still pays the order (or flags a capture on a cancelled order for
+  refund) instead of letting unpaid-order expiry cancel it. The real webhook arriving later is a no-op.
+
 A failed Stripe call is logged and retried on the next sweep. Tests: `cancelled_order_cancels_open_intent`,
-`capture_on_cancelled_or_paid_order_is_refunded` (wiremock).
+`capture_on_cancelled_or_paid_order_is_refunded`, `sweep_reconciles_open_intent_with_stripe`,
+`sweep_rechecks_open_intents_sparingly` (wiremock).
+
+**Unparseable events.** An event whose signature verifies but that the SDK cannot parse (API-version drift) is
+stored verbatim in `stripe_unparsed_events` (`attempts`, `error`, raw `payload`). If its type is one the ledger
+consumes (`payment_intent.*`, `charge.refunded`, `charge.dispute.*`) the webhook answers 500, so Stripe retries
+for up to 3 days while the sweep above reconciles the intent; other types are acked (200). Forged events are
+400 and never stored. Watch that table (and the `error` log) after any Stripe API-version change.
 
 ## Configuration (env, `Config::from_env`)
 
