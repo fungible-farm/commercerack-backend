@@ -267,6 +267,25 @@ mod tests {
     }
 
     #[test]
+    fn from_parts_off_on_and_errors() {
+        use super::Entra;
+        assert!(matches!(Entra::from_parts("", "", ""), Ok(None)));
+        let e = Entra::from_parts(
+            "https://login.microsoftonline.com/t/v2.0",
+            "api-app",
+            "g=admin",
+        )
+        .expect("ok")
+        .expect("on");
+        assert_eq!(e.verifier.config().audiences, vec!["api-app".to_owned()]);
+        assert_eq!(e.policy.group_roles, vec![("g".to_owned(), Role::Admin)]);
+        assert!(Entra::from_parts("https://login.microsoftonline.com/t/v2.0", "", "").is_err());
+        assert!(
+            Entra::from_parts("https://login.microsoftonline.com/t/v2.0", "a", "g=root").is_err()
+        );
+    }
+
+    #[test]
     fn policy_parse_errors() {
         assert_eq!(Policy::parse(" ").expect("empty"), Policy::default());
         assert!(Policy::parse("g").is_err());
