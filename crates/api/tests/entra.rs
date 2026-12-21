@@ -212,7 +212,11 @@ async fn app_role_from_managed_group_controls_access(pool: PgPool) {
         )
         .await;
     assert_eq!(s, StatusCode::FORBIDDEN);
-    assert!(t.staff("bob@corp.test").await.is_empty());
+    assert_eq!(
+        t.staff("bob@corp.test").await,
+        vec![],
+        "nothing provisioned"
+    );
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
