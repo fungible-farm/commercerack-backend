@@ -270,6 +270,10 @@ async fn logged_in_password_account_links_explicitly(pool: PgPool) {
     // from now on SSO alone reaches Bob's account
     let (_, again) = t.sso("shop.app4.test", &tok, None).await;
     assert_eq!(id(&again), id(&pw));
+    // re-linking to the account it is already linked to is a no-op, not a conflict
+    let (s, same) = t.sso("shop.app4.test", &tok, Some(&bob_session)).await;
+    assert_eq!(s, StatusCode::OK, "{same}");
+    assert_eq!(id(&same), id(&pw));
 
     // the same IdP login cannot be re-linked to a different account
     let (_, other) = t
