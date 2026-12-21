@@ -1286,3 +1286,39 @@ async fn create_intent_requires_the_order_owner(pool: PgPool) {
     ok(c);
     assert_eq!(body["amount_minor"], 1999, "{body}");
 }
+
+/// Refund delivered before the capture of an intent whose order was cancelled meanwhile: the capture is not
+/// the order's (refund_due), so the replayed refund settles as our auto-refund and never reaches the order.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn deferred_refund_on_cancelled_order_settles_as_auto_refund(pool: PgPool) {
+    let t = setup(pool).await;
+    cancel_order(&t).await;
+    let (_, body) = t
+        .hook(
+            &event("evt_r", "charge.refunded", refunded_charge(&t, 1999)),
+            WHSEC,
+        )
+        .await;
+    assert_eq!(body["result"]["applied"], "deferred", "{body}");
+    let (_, body) = t
+        .hook(
+            &event("evt_c", "payment_intent.succeeded", pi(&t, "succeeded")),
+            WHSEC,
+        )
+        .await;
+    assert_eq!(body["result"]["order_outcome"], "rejected", "{body}");
+    assert!(
+        body["result"].get("replayed").is_none(),
+        "nothing reached the order: {body}"
+    );
+    assert_eq!(t.order_fin().await.2, 0, "order not refunded");
+    let (due, auto): (i64, i64) = sqlx::query_as(
+        "SELECT refund_due_minor, auto_refunded_minor FROM payment_intents WHERE stripe_intent_id = $1",
+    )
+    .bind(PI)
+    .fetch_one(&t.pool)
+    .await
+    .expect("intent");
+    assert_eq!((due, auto), (1999, 1999));
+}
