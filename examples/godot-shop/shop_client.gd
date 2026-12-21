@@ -57,8 +57,13 @@ func checkout(cart_id: String) -> Dictionary:
 	return await call_api(HTTPClient.METHOD_POST, "/carts/%s/checkout" % cart_id)  # 201 Order
 ## Stripe PaymentIntent for what the order still owes → {client_secret, amount_minor, currency}.
 ## Confirm it with Stripe.js / a native Stripe SDK (docs/godot-client.md §Payment); 404 if payments are off.
-func payment_intent(order_id: String) -> Dictionary:
-	return await call_api(HTTPClient.METHOD_POST, "/payments/intents", {"order_id": order_id})
+## Guests prove ownership with the cart the order came from (an order id alone → 404);
+## a signed-in player (Bearer token) may pass cart_id = "".
+func payment_intent(order_id: String, cart_id: String) -> Dictionary:
+	var body := {"order_id": order_id}
+	if cart_id != "":
+		body["cart_id"] = cart_id
+	return await call_api(HTTPClient.METHOD_POST, "/payments/intents", body)
 
 static func fmt(m: Dictionary) -> String:
 	# display only; assumes 2-decimal currencies (JPY etc.: use the wasm core's Money::format)

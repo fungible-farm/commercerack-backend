@@ -60,7 +60,7 @@ GET   /storefront/api/v1/carts/{id}/shipping_rates   → [{rate_id, name:"Shippi
 PATCH /storefront/api/v1/carts/{id}                  {shipping_rate_id}
 POST  /storefront/api/v1/carts/{id}/discount_codes   {code:"FREETOY"}   → totals {subtotal 4900, discount 4900, shipping 995, total 995}
 POST  /storefront/api/v1/carts/{id}/checkout         → 201 Order {total 995, financial_status:"pending"}
-POST  /storefront/api/v1/payments/intents            {order_id}         → {client_secret, amount_minor: 995}
+POST  /storefront/api/v1/payments/intents            {order_id, cart_id} → {client_secret, amount_minor: 995}
       Stripe.js / native SDK confirms → webhook → order "paid" → worker emails confirmation
 ```
 

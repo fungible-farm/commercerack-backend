@@ -45,5 +45,5 @@ func _ready() -> void:
 		return log_line("checkout failed: %s" % o.body)
 	log_line("order #%d total %s (%s)" % [o.body.number, Shop.fmt(o.body.total), o.body.financial_status])
 	if o.body.financial_status == "pending":
-		var pi := await Shop.payment_intent(o.body.id)
+		var pi := await Shop.payment_intent(o.body.id, id)
 		log_line("payment intent: %s" % ("ready" if pi.ok else str(pi.status)))
