@@ -1,0 +1,29 @@
+[package]
+name = "commercerack-discount"
+description = "discount codes: pure eligibility/amount rules + tenant repo (atomic usage at checkout)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+commercerack-core.workspace = true
+commercerack-db.workspace = true
+chrono.workspace = true
+serde.workspace = true
+sqlx.workspace = true
+structured-email-address.workspace = true
+caseless.workspace = true
+unicode-normalization.workspace = true
+unicode-security.workspace = true
+utoipa.workspace = true
+uuid.workspace = true
+validator.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

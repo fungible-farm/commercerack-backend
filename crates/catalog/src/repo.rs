@@ -10,8 +10,8 @@ use validator::Validate;
 
 use crate::variants::{self, handle_for};
 use crate::{
-    Collection, CollectionInput, OptionInput, Page, Product, ProductInput, ProductOption,
-    ProductPatch, ProductQuery, ProductStatus, Variant, VariantInput, VariantPatch,
+    Collection, CollectionInput, Media, NewMedia, OptionInput, Page, Product, ProductInput,
+    ProductOption, ProductPatch, ProductQuery, ProductStatus, Variant, VariantInput, VariantPatch,
 };
 
 #[derive(sqlx::FromRow)]
@@ -354,14 +354,21 @@ pub async fn list_products(
     } else {
         q.status
     };
+    // 🤓 with `collection`, order (and the keyset cursor) is (position, id) inside that collection;
+    // without it, m.position is NULL for every row and the order is plain id (uuid v7 = creation).
+    let like = q.q.as_deref().map(|t| format!("%{}%", escape_like(t)));
     let rows: Vec<ProductRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {PRODUCT_COLS} FROM products p \
-         WHERE ($1::uuid IS NULL OR p.id > $1) \
+         LEFT JOIN LATERAL (SELECT cp.position FROM collection_products cp JOIN collections c ON c.id = cp.collection_id \
+              WHERE $4::citext IS NOT NULL AND cp.product_id = p.id AND c.handle = $4::citext AND (c.published OR NOT $5)) m ON true \
+         WHERE ($4::citext IS NULL OR m.position IS NOT NULL) \
+           AND ($1::uuid IS NULL OR CASE WHEN $4::citext IS NULL THEN p.id > $1 ELSE (m.position, p.id) > (( \
+                SELECT cp.position FROM collection_products cp JOIN collections c ON c.id = cp.collection_id \
+                WHERE cp.product_id = $1 AND c.handle = $4::citext), $1) END) \
            AND ($2::text IS NULL OR p.status = $2) \
-           AND ($3::text IS NULL OR p.title ILIKE '%' || replace(replace($3, '%', '\\%'), '_', '\\_') || '%') \
-           AND ($4::citext IS NULL OR EXISTS (SELECT 1 FROM collection_products cp JOIN collections c ON c.id = cp.collection_id \
-                WHERE cp.product_id = p.id AND c.handle = $4::citext AND (c.published OR NOT $5))) \
-         ORDER BY p.id LIMIT $6"
+           AND ($3::text IS NULL OR p.search @@ websearch_to_tsquery('english', $3) OR p.title ILIKE $7 \
+                OR EXISTS (SELECT 1 FROM variants v WHERE v.product_id = p.id AND v.sku ILIKE $7)) \
+         ORDER BY m.position, p.id LIMIT $6"
     )))
     .bind(q.after)
     .bind(status.map(ProductStatus::as_str))
@@ -369,6 +376,7 @@ pub async fn list_products(
     .bind(q.collection.as_deref())
     .bind(storefront)
     .bind(limit + 1)
+    .bind(like)
     .fetch_all(&mut **tx)
     .await
     .db()?;
@@ -383,6 +391,19 @@ pub async fn list_products(
         None
     };
     Ok(Page { items, next })
+}
+
+/// Escape `%`, `_` and `\\` so user text is matched literally by `ILIKE` (default escape `\\`).
+#[must_use]
+pub fn escape_like(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// Load options + variants (+ sellable stock) for many products in 3 queries.
@@ -414,6 +435,7 @@ async fn hydrate(
     .await
     .db()?;
     let stock = inventory::sellable(tx, &vars.iter().map(|v| v.id).collect::<Vec<_>>()).await?;
+    let mut by_media = media_for(tx, &ids).await?;
     let mut by_opt: HashMap<Uuid, Vec<ProductOption>> = HashMap::new();
     for (pid, id, name, position, values) in opts {
         by_opt.entry(pid).or_default().push(ProductOption {
@@ -444,6 +466,7 @@ async fn hydrate(
         .map(|r| Product {
             options: by_opt.remove(&r.id).unwrap_or_default(),
             variants: by_var.remove(&r.id).unwrap_or_default(),
+            media: by_media.remove(&r.id).unwrap_or_default(),
             id: r.id,
             handle: r.handle,
             title: r.title,
@@ -456,6 +479,104 @@ async fn hydrate(
             updated_at: r.updated_at,
         })
         .collect())
+}
+
+// ------------------------------------------------------------------ media
+
+async fn media_for(tx: &mut Tx, ids: &[Uuid]) -> Result<HashMap<Uuid, Vec<Media>>, Error> {
+    let rows: Vec<(Uuid, Uuid, String, String, i32, i32, String)> = sqlx::query_as(
+        "SELECT product_id, id, url, alt, width, height, thumb_url FROM product_media \
+         WHERE product_id = ANY($1) ORDER BY product_id, position",
+    )
+    .bind(ids)
+    .fetch_all(&mut **tx)
+    .await
+    .db()?;
+    let mut out: HashMap<Uuid, Vec<Media>> = HashMap::new();
+    for (pid, id, url, alt, width, height, thumbnail_url) in rows {
+        out.entry(pid).or_default().push(Media {
+            id,
+            url,
+            alt,
+            width,
+            height,
+            thumbnail_url,
+        });
+    }
+    Ok(out)
+}
+
+/// Append an image after the product's last one (product row locked → positions stay unique).
+pub async fn add_media(
+    tx: &mut Tx,
+    shop_id: Uuid,
+    product_id: Uuid,
+    m: &NewMedia,
+) -> Result<Media, Error> {
+    if m.alt.chars().count() > 512 {
+        return Err(Error::invalid("alt: at most 512 characters"));
+    }
+    sqlx::query("SELECT 1 FROM products WHERE id = $1 FOR UPDATE")
+        .bind(product_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .db()?
+        .ok_or(Error::NotFound)?;
+    sqlx::query(
+        "INSERT INTO product_media (id, shop_id, product_id, position, alt, content_type, byte_size, width, height, key, url, thumb_key, thumb_url) \
+         VALUES ($1, $2, $3, (SELECT coalesce(max(position) + 1, 0) FROM product_media WHERE product_id = $3), $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+    )
+    .bind(m.id)
+    .bind(shop_id)
+    .bind(product_id)
+    .bind(&m.alt)
+    .bind(&m.content_type)
+    .bind(m.byte_size)
+    .bind(m.width)
+    .bind(m.height)
+    .bind(&m.key)
+    .bind(&m.url)
+    .bind(&m.thumb_key)
+    .bind(&m.thumb_url)
+    .execute(&mut **tx)
+    .await
+    .db()?;
+    Ok(Media {
+        id: m.id,
+        url: m.url.clone(),
+        alt: m.alt.clone(),
+        width: m.width,
+        height: m.height,
+        thumbnail_url: m.thumb_url.clone(),
+    })
+}
+
+/// Delete one image; returns its storage keys (original, thumbnail) for the caller to remove.
+pub async fn delete_media(
+    tx: &mut Tx,
+    product_id: Uuid,
+    media_id: Uuid,
+) -> Result<(String, String), Error> {
+    sqlx::query_as(
+        "DELETE FROM product_media WHERE id = $1 AND product_id = $2 RETURNING key, thumb_key",
+    )
+    .bind(media_id)
+    .bind(product_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .db()?
+    .ok_or(Error::NotFound)
+}
+
+/// Storage keys of every image of a product (to clean up after deleting the product).
+pub async fn media_keys(tx: &mut Tx, product_id: Uuid) -> Result<Vec<String>, Error> {
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT key, thumb_key FROM product_media WHERE product_id = $1")
+            .bind(product_id)
+            .fetch_all(&mut **tx)
+            .await
+            .db()?;
+    Ok(rows.into_iter().flat_map(|(a, b)| [a, b]).collect())
 }
 
 // ------------------------------------------------------------------ collections
@@ -532,4 +653,15 @@ pub async fn set_collection_products(
     .await
     .db()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::escape_like;
+
+    #[test]
+    fn like_metacharacters_are_literal() {
+        assert_eq!(escape_like(r"100%_a\b"), r"100\%\_a\\b");
+        assert_eq!(escape_like("tee"), "tee");
+    }
 }

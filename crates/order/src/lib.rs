@@ -8,7 +8,11 @@ use commercerack_cart as cart;
 use commercerack_core::{Address, Currency, Error, Money, money::parse_currency, new_id};
 use commercerack_customer as customer;
 use commercerack_db::{DbResultExt, Tx};
+use commercerack_discount as discount;
+use commercerack_events::{self as events, Topic};
+use commercerack_giftcard as giftcard;
 use commercerack_inventory as inventory;
+use commercerack_shipping as shipping;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -97,7 +101,8 @@ const ORDER_COLS: &str = "id, number, customer_id, email::text AS email, currenc
     discount_minor, total_minor, paid_minor, refunded_minor, status, financial_status, fulfillment_status, cancelled_at, created_at";
 
 /// Place an order from a cart. Idempotent per cart: a completed cart returns its existing order.
-/// One tx: lock cart → reprice from catalog → commit inventory → insert order snapshot → complete cart.
+/// One tx: lock cart → reprice from catalog → commit inventory → insert order snapshot → redeem discount +
+/// debit gift cards → complete cart → order number (last lock) → events; zero total → paid.
 pub async fn checkout(
     tx: &mut Tx,
     shop_id: Uuid,
@@ -128,6 +133,151 @@ pub async fn checkout(
         .shipping_address
         .clone()
         .ok_or_else(|| Error::invalid("shipping_address is required"))?;
+    preflight(tx, &c, cart_id, who).await?;
+    let customer_id = match c.customer_id.or(who) {
+        Some(id) => id,
+        None => customer::ensure_guest(tx, shop_id, &email).await?,
+    };
+    let id = new_id();
+    // Order numbers are per shop and gapless, so taking one locks the `shops` row until commit. Insert
+    // with a unique placeholder and take the real number last, after every lock that can wait
+    // (stock, discount, gift cards): concurrent checkouts in a shop overlap instead of queueing.
+    let placeholder: i64 = sqlx::query_scalar("SELECT -nextval('order_number_placeholder_seq')")
+        .fetch_one(&mut **tx)
+        .await
+        .db()?;
+    let reference = format!("order:{id}");
+    let qty: Vec<(Uuid, i32)> = c.lines.iter().map(|l| (l.variant_id, l.quantity)).collect();
+    inventory::commit(tx, shop_id, &qty, &reference).await?;
+    let t = &c.totals;
+    insert_order(tx, shop_id, id, placeholder, &c, customer_id, &email).await?;
+    insert_lines(tx, shop_id, id, &c.lines).await?;
+    insert_address(tx, shop_id, id, "shipping", &ship).await?;
+    event(
+        tx,
+        shop_id,
+        id,
+        "placed",
+        serde_json::json!({ "cart_id": cart_id, "shipping_rate": c.shipping_rate, "tax_lines": c.tax_lines, "discount_codes": c.discount_codes }),
+    )
+    .await?;
+    for d in &c.discount_codes {
+        // atomic: usage limit + once-per-customer under concurrency (409 → whole checkout rolls back)
+        discount::repo::redeem(
+            tx,
+            shop_id,
+            d.discount_id,
+            id,
+            &email,
+            &ship,
+            d.amount.amount_minor,
+        )
+        .await?;
+    }
+    let (taken, refs) = debit_gift_cards(tx, shop_id, id, &c.gift_cards).await?;
+    cart::mark_completed(tx, cart_id).await?;
+    assign_number(tx, shop_id, id).await?;
+    let placed = emit(tx, shop_id, Topic::OrderCreated, id).await?;
+    if taken > 0 {
+        record_payment(
+            tx,
+            shop_id,
+            id,
+            PaymentEvent::Captured {
+                amount_minor: taken,
+            },
+            &refs,
+        )
+        .await?;
+    }
+    let free = t.total.amount_minor == 0;
+    if free {
+        settle_zero_total(tx, shop_id, id).await?;
+    }
+    if taken == 0 && !free {
+        Ok(placed)
+    } else {
+        get(tx, id).await
+    }
+}
+
+/// Take the shop's next order number (row lock on `shops` until commit) and set it on the order.
+async fn assign_number(tx: &mut Tx, shop_id: Uuid, id: Uuid) -> Result<(), Error> {
+    let number: i64 = sqlx::query_scalar(
+        "UPDATE shops SET order_seq = order_seq + 1 WHERE id = $1 RETURNING order_seq",
+    )
+    .bind(shop_id)
+    .fetch_one(&mut **tx)
+    .await
+    .db()?;
+    sqlx::query("UPDATE orders SET number = $2 WHERE id = $1")
+        .bind(id)
+        .bind(number)
+        .execute(&mut **tx)
+        .await
+        .db()?;
+    Ok(())
+}
+
+/// Debit the cart's gift cards (row-locked, so concurrent orders never overspend a card). Returns the
+/// sum taken and the tender reference (`gift_card:<last4>,…`), recorded as one capture by the caller.
+/// A card spent concurrently covers less; the rest stays `amount_due` for the card/wallet payment. A card
+/// emptied (or disabled) concurrently fails `redeem` with 409: the shopper retries on a re-priced cart.
+async fn debit_gift_cards(
+    tx: &mut Tx,
+    shop_id: Uuid,
+    order_id: Uuid,
+    cards: &[cart::AppliedGiftCard],
+) -> Result<(i64, String), Error> {
+    let mut taken = 0i64;
+    let mut refs = Vec::new();
+    for g in cards.iter().filter(|g| g.amount.amount_minor > 0) {
+        // > 0: `redeem` takes min(want, balance) from a usable card, whose balance is positive
+        let t = giftcard::repo::redeem(tx, shop_id, g.id, order_id, g.amount.amount_minor).await?;
+        taken = taken.saturating_add(t);
+        refs.push(format!("gift_card:{}", g.last4));
+    }
+    Ok((taken, refs.join(",")))
+}
+
+/// Nothing to collect (100 % discount, free shipping): the order is paid at checkout and `order.paid`
+/// fires. The state machine rejects `Captured{0}`, so this is its own timeline entry.
+async fn settle_zero_total(tx: &mut Tx, shop_id: Uuid, id: Uuid) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE orders SET financial_status = 'paid' WHERE id = $1 AND financial_status = 'pending' AND total_minor = 0",
+    )
+    .bind(id)
+    .execute(&mut **tx)
+    .await
+    .db()?;
+    event(
+        tx,
+        shop_id,
+        id,
+        "payment",
+        serde_json::json!({ "event": { "type": "zero_total" }, "reference": "zero_total", "outcome": "paid" }),
+    )
+    .await?;
+    emit(tx, shop_id, Topic::OrderPaid, id).await?;
+    Ok(())
+}
+
+/// Cart-level checks before any write: shipping rate, product availability, discount still applies.
+async fn preflight(
+    tx: &mut Tx,
+    c: &cart::Cart,
+    cart_id: Uuid,
+    who: Option<Uuid>,
+) -> Result<(), Error> {
+    // Shops with no rates configured ship free; otherwise a rate valid for the address is required.
+    if c.shipping_rate.is_none() && shipping::repo::any_rates(tx).await? {
+        let available = cart::shipping_rates(tx, cart_id, who).await?;
+        return Err(Error::invalid(if available.is_empty() {
+            "no shipping rates for this address"
+        } else {
+            "shipping_rate_id is required (see GET /carts/{id}/shipping_rates)"
+        }));
+    }
     let inactive: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM cart_lines l JOIN variants v ON v.id = l.variant_id JOIN products p ON p.id = v.product_id \
          WHERE l.cart_id = $1 AND p.status <> 'active'",
@@ -139,21 +289,28 @@ pub async fn checkout(
     if inactive > 0 {
         return Err(Error::invalid("cart contains unavailable products"));
     }
-    let customer_id = match c.customer_id.or(who) {
-        Some(id) => Some(id),
-        None => customer::ensure_guest(tx, shop_id, &email).await?,
-    };
-    let id = new_id();
-    let number: i64 = sqlx::query_scalar(
-        "UPDATE shops SET order_seq = order_seq + 1 WHERE id = $1 RETURNING order_seq",
-    )
-    .bind(shop_id)
-    .fetch_one(&mut **tx)
-    .await
-    .db()?;
-    let reference = format!("order:{id}");
-    let qty: Vec<(Uuid, i32)> = c.lines.iter().map(|l| (l.variant_id, l.quantity)).collect();
-    inventory::commit(tx, shop_id, &qty, &reference).await?;
+    if let Some(m) = c.discount_codes.iter().find_map(|d| d.message.clone()) {
+        return Err(Error::conflict(m)); // 409 like a lost usage race: shopper removes the code or fixes the cart
+    }
+    Ok(())
+}
+
+/// Load the order and append it to the outbox under `topic` (same tx as the change).
+async fn emit(tx: &mut Tx, shop_id: Uuid, topic: Topic, id: Uuid) -> Result<Order, Error> {
+    let o = get(tx, id).await?;
+    events::publish(tx, shop_id, topic, id, &o).await?;
+    Ok(o)
+}
+
+async fn insert_order(
+    tx: &mut Tx,
+    shop_id: Uuid,
+    id: Uuid,
+    number: i64,
+    c: &cart::Cart,
+    customer_id: Uuid,
+    email: &str,
+) -> Result<(), Error> {
     let t = &c.totals;
     sqlx::query(
         "INSERT INTO orders (id, shop_id, number, cart_id, customer_id, email, currency, subtotal_minor, shipping_minor, tax_minor, discount_minor, total_minor) \
@@ -162,9 +319,9 @@ pub async fn checkout(
     .bind(id)
     .bind(shop_id)
     .bind(number)
-    .bind(cart_id)
+    .bind(c.id)
     .bind(customer_id)
-    .bind(&email)
+    .bind(email)
     .bind(&c.currency)
     .bind(t.subtotal.amount_minor)
     .bind(t.shipping.amount_minor)
@@ -174,18 +331,7 @@ pub async fn checkout(
     .execute(&mut **tx)
     .await
     .db()?;
-    insert_lines(tx, shop_id, id, &c.lines).await?;
-    insert_address(tx, shop_id, id, "shipping", &ship).await?;
-    event(
-        tx,
-        shop_id,
-        id,
-        "placed",
-        serde_json::json!({ "cart_id": cart_id }),
-    )
-    .await?;
-    cart::mark_completed(tx, cart_id).await?;
-    get(tx, id).await
+    Ok(())
 }
 
 async fn insert_lines(
@@ -245,6 +391,17 @@ async fn insert_address(
     .await
     .db()?;
     Ok(())
+}
+
+/// Append an entry to the order timeline (`Order.events`), e.g. a payments anomaly for operators.
+pub async fn annotate(
+    tx: &mut Tx,
+    shop_id: Uuid,
+    order_id: Uuid,
+    kind: &str,
+    data: serde_json::Value,
+) -> Result<(), Error> {
+    event(tx, shop_id, order_id, kind, data).await
 }
 
 async fn event(
@@ -421,8 +578,10 @@ async fn open_qty(tx: &mut Tx, id: Uuid) -> Result<Vec<(Uuid, i32)>, Error> {
         .db()
 }
 
-/// Cancel an open order: release committed stock; void the payment if no money moved.
-/// Paid orders stay paid (refund separately) — the `cancelled` event tells the payment provider to act.
+/// Cancel an open order: release committed stock, give the discount use back, credit gift card tender;
+/// void the payment if no money moved. Paid orders stay paid (refund separately). Stripe is reconciled
+/// by the worker's payments sweep (`commercerack_payments::sweep`): it cancels the order's open intents,
+/// and a capture that still arrives is flagged by the webhook and refunded.
 pub async fn cancel(tx: &mut Tx, shop_id: Uuid, id: Uuid, reason: &str) -> Result<Order, Error> {
     let (status, fstatus, fin) = lock(tx, id).await?;
     if status == "cancelled" {
@@ -437,6 +596,24 @@ pub async fn cancel(tx: &mut Tx, shop_id: Uuid, id: Uuid, reason: &str) -> Resul
     }
     let qty = open_qty(tx, id).await?;
     inventory::release(tx, shop_id, &qty, &format!("order:{id}")).await?;
+    discount::repo::release_order(tx, id).await?;
+    // gift card tender goes back to the cards; card/wallet money is refunded via the provider
+    let credited = giftcard::repo::refund_order(tx, shop_id, id).await?;
+    let fin = if credited > 0 {
+        record_payment(
+            tx,
+            shop_id,
+            id,
+            PaymentEvent::Refunded {
+                amount_minor: credited,
+            },
+            "gift_card",
+        )
+        .await?;
+        lock(tx, id).await?.2
+    } else {
+        fin
+    };
     let fin_status = match state::apply(fin, PaymentEvent::Voided) {
         Outcome::Applied(f) => f.status,
         _ => fin.status,
@@ -455,7 +632,7 @@ pub async fn cancel(tx: &mut Tx, shop_id: Uuid, id: Uuid, reason: &str) -> Resul
         serde_json::json!({ "reason": reason }),
     )
     .await?;
-    get(tx, id).await
+    emit(tx, shop_id, Topic::OrderCancelled, id).await
 }
 
 /// Fulfill every remaining line (single shipment). Partial fulfillments come with the fulfillments table.
@@ -492,7 +669,49 @@ pub async fn fulfill(
         serde_json::json!({ "tracking": tracking }),
     )
     .await?;
-    get(tx, id).await
+    emit(tx, shop_id, Topic::OrderFulfilled, id).await
+}
+
+/// Storefront payer check (payments gap 3): may this caller pay order `id`?
+/// Yes for the signed-in customer the order belongs to, or for whoever presents the order's cart id
+/// (the guest's capability, as in `GET /carts/{id}/order`) unless that cart is bound to another customer.
+/// Anything else is `NotFound`, so order ids are not an existence oracle.
+pub async fn authorize_payer(
+    tx: &mut Tx,
+    id: Uuid,
+    who: Option<Uuid>,
+    cart_capability: Option<Uuid>,
+) -> Result<(), Error> {
+    let row: Option<(Option<Uuid>, Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
+        "SELECT o.customer_id, o.cart_id, c.customer_id FROM orders o \
+         LEFT JOIN carts c ON c.id = o.cart_id WHERE o.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await
+    .db()?;
+    let (owner, cart, cart_owner) = row.ok_or(Error::NotFound)?;
+    if may_pay(owner, cart, cart_owner, who, cart_capability) {
+        Ok(())
+    } else {
+        Err(Error::NotFound)
+    }
+}
+
+/// Pure rule behind [`authorize_payer`].
+#[must_use]
+pub fn may_pay(
+    owner: Option<Uuid>,
+    cart: Option<Uuid>,
+    cart_owner: Option<Uuid>,
+    who: Option<Uuid>,
+    cart_capability: Option<Uuid>,
+) -> bool {
+    let signed_in_owner = who.is_some() && who == owner;
+    let holds_cart = cart_capability.is_some()
+        && cart_capability == cart
+        && cart_owner.is_none_or(|o| Some(o) == who);
+    signed_in_owner || holds_cart
 }
 
 /// Amount still to collect, for payment providers (`OrderAmounts` in commercerack-payments).
@@ -541,5 +760,64 @@ pub async fn record_payment(
         serde_json::json!({ "event": ev, "reference": reference, "outcome": out }),
     )
     .await?;
+    if becomes_paid(fin.status, out) {
+        emit(tx, shop_id, Topic::OrderPaid, id).await?;
+    }
     Ok(out)
+}
+
+/// `order.paid` fires once: on the transition into `paid`, not on later events while paid.
+#[must_use]
+pub fn becomes_paid(before: FinancialStatus, out: Outcome) -> bool {
+    matches!(out, Outcome::Applied(f) if f.status == FinancialStatus::Paid && before != FinancialStatus::Paid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FinancialStatus as S, Outcome, becomes_paid, state::Fin};
+
+    fn applied(status: S) -> Outcome {
+        Outcome::Applied(Fin {
+            status,
+            total_minor: 10,
+            paid_minor: 10,
+            refunded_minor: 0,
+        })
+    }
+
+    #[test]
+    fn paid_event_only_on_transition_into_paid() {
+        assert!(becomes_paid(S::Pending, applied(S::Paid)));
+        assert!(becomes_paid(S::PartiallyPaid, applied(S::Paid)));
+        assert!(!becomes_paid(S::Paid, applied(S::Paid)));
+        assert!(!becomes_paid(S::Pending, applied(S::PartiallyPaid)));
+        assert!(!becomes_paid(S::Pending, Outcome::Rejected));
+        assert!(!becomes_paid(S::Pending, Outcome::Ignored));
+    }
+
+    #[test]
+    fn may_pay_rules() {
+        use super::may_pay;
+        let (alice, bob, cart) = (
+            Some(uuid::Uuid::from_u128(1)),
+            Some(uuid::Uuid::from_u128(2)),
+            Some(uuid::Uuid::from_u128(3)),
+        );
+        let other_cart = Some(uuid::Uuid::from_u128(4));
+        // signed-in owner, with or without the cart id
+        assert!(may_pay(alice, cart, alice, alice, None));
+        assert!(may_pay(alice, cart, alice, alice, cart));
+        // guest cart (unbound): the cart id is the capability, signed in or not
+        assert!(may_pay(bob, cart, None, None, cart));
+        assert!(may_pay(bob, cart, None, alice, cart));
+        // refused: id alone, wrong cart, another customer, bound cart presented by others
+        assert!(!may_pay(alice, cart, alice, None, None));
+        assert!(!may_pay(bob, cart, None, None, other_cart));
+        assert!(!may_pay(alice, cart, alice, bob, None));
+        assert!(!may_pay(alice, cart, alice, bob, cart));
+        assert!(!may_pay(alice, cart, alice, None, cart));
+        // orders without an owner / cart (admin-created) are not storefront-payable
+        assert!(!may_pay(None, None, None, None, None));
+        assert!(!may_pay(None, None, None, alice, None));
+    }
 }

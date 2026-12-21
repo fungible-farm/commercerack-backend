@@ -12,6 +12,8 @@ pub enum Error {
     Unauthorized,
     #[error("forbidden")]
     Forbidden,
+    #[error("too many requests; retry later")]
+    RateLimited,
     #[error("internal: {0}")]
     Internal(String),
 }
@@ -38,6 +40,7 @@ impl axum::response::IntoResponse for Error {
             Error::Conflict(_) => (S::CONFLICT, "conflict"),
             Error::Unauthorized => (S::UNAUTHORIZED, "unauthorized"),
             Error::Forbidden => (S::FORBIDDEN, "forbidden"),
+            Error::RateLimited => (S::TOO_MANY_REQUESTS, "rate_limited"),
             Error::Internal(_) => (S::INTERNAL_SERVER_ERROR, "internal"),
         };
         // 🚩 never leak internal detail (SQL, paths) to clients

@@ -4,6 +4,9 @@ use std::net::SocketAddr;
 
 use serde::{Deserialize, Serialize};
 
+/// Zitadel event types that end a user's shop sessions by default (`CRK_OIDC_REVOKE_EVENTS`).
+pub const DEFAULT_OIDC_REVOKE_EVENTS: &str = "user.deactivated,user.locked,user.removed,user.token.removed,user.refresh.token.removed,user.human.signed.out";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub database_url: String,
@@ -12,6 +15,61 @@ pub struct Config {
     pub session_ttl_hours: i64,
     /// Comma-separated CORS origins for the storefront; empty → none.
     pub cors_origins: String,
+    /// Mail transport for `commercerack worker`: `smtp://host:port`, `smtps://…`, `file:///dir`, `stub:`.
+    pub smtp_url: String,
+    /// Envelope sender; the display name is the shop name.
+    pub mail_from: String,
+    /// Worker idle poll interval (outbox relay + job fetch), milliseconds.
+    pub worker_poll_ms: u64,
+    /// Product media storage: `file://<dir>` (served at `/media/*`), `s3://bucket[/prefix]` (AWS_* env), `memory:`.
+    pub media_store: String,
+    /// Public URL prefix for stored media keys (CDN / bucket URL for S3).
+    pub media_public_url: String,
+    /// Upload size limit in bytes.
+    pub media_max_bytes: usize,
+    /// Thumbnail bounding box, pixels.
+    pub media_thumb_px: u32,
+    /// `commercerack worker` cancels open orders still unpaid after this long, releasing their stock,
+    /// discount use and gift card debits (`1800`, `45s`, `30m`, `2h`; `0` disables).
+    pub order_pending_ttl: String,
+    /// Login attempts (staff + customer, incl. registration) per client IP per minute; 0 = unlimited.
+    pub rate_login_ip_per_min: u32,
+    /// Login attempts per account (shop + email) from one client IP (IPv6: /64) per minute; 0 = unlimited.
+    pub rate_login_account_per_min: u32,
+    /// Login attempts per account from all clients together per minute (distributed guessing); clients
+    /// that logged in to the account successfully before are exempt. 0 = unlimited.
+    pub rate_login_account_global_per_min: u32,
+    /// Discount / gift card code attempts per client IP per minute; 0 = unlimited.
+    pub rate_codes_per_min: u32,
+    /// Reverse proxies in front of the API that append to `X-Forwarded-For`. The rate-limit client IP
+    /// is the N-th entry from the right (what the outermost trusted proxy saw); `0` = the TCP peer.
+    pub trusted_proxy_hops: usize,
+    /// OIDC issuer for customer SSO (Zitadel), e.g. `https://auth.app4.dog`; empty → `POST
+    /// /storefront/api/v1/auth/oidc` is off (404). Must equal the IdP's advertised `issuer` exactly.
+    pub oidc_issuer: String,
+    /// Comma-separated accepted `aud` values (Zitadel project id / client ids); required with an issuer.
+    pub oidc_audiences: String,
+    /// Further OIDC issuers a shop may select as its own provider (comma-separated; the default issuer is
+    /// always allowed). Operator-controlled on purpose: issuers are fetched server-side.
+    pub oidc_issuers: String,
+    /// Webhook signing keys of those issuers: `<issuer>|<key>,…` (the default issuer uses
+    /// `CRK_OIDC_WEBHOOK_SIGNING_KEY`).
+    pub oidc_webhook_keys: String,
+    /// Zitadel Actions v2 target signing key for `POST /webhooks/zitadel` (revocation events); empty → 404.
+    pub oidc_webhook_signing_key: String,
+    /// Replay window for that webhook's `ZITADEL-Signature` timestamp, seconds; 0 = off.
+    pub oidc_webhook_tolerance_secs: i64,
+    /// Comma-separated Zitadel event types that end a user's shop sessions.
+    pub oidc_revoke_events: String,
+    /// Staff SSO issuer (Microsoft Entra ID v2): `https://login.microsoftonline.com/<tenant id>/v2.0`;
+    /// empty → `POST /admin/api/v1/auth/entra` is off (404). Customers never use it.
+    pub entra_issuer: String,
+    /// Comma-separated accepted `aud` (the API app registration's client id).
+    pub entra_audiences: String,
+    /// Optional `<group object id>=<owner|admin|staff>,…`; app roles `Commerce.*` take precedence.
+    pub entra_group_roles: String,
+    /// Lifetime of Entra staff sessions, hours (short: Entra group removal applies at next sign-in).
+    pub entra_session_ttl_hours: i64,
 }
 
 impl Default for Config {
@@ -21,6 +79,30 @@ impl Default for Config {
             bind: SocketAddr::from(([0, 0, 0, 0], 8080)),
             session_ttl_hours: 24 * 30,
             cors_origins: String::new(),
+            smtp_url: "smtp://localhost:1025".into(),
+            mail_from: "orders@localhost".into(),
+            worker_poll_ms: 1000,
+            media_store: "file://./var/media".into(),
+            media_public_url: "/media".into(),
+            media_max_bytes: 10 * 1024 * 1024,
+            media_thumb_px: 400,
+            order_pending_ttl: "30m".into(),
+            rate_login_ip_per_min: 30,
+            rate_login_account_per_min: 10,
+            rate_login_account_global_per_min: 100,
+            rate_codes_per_min: 20,
+            trusted_proxy_hops: 0,
+            oidc_issuer: String::new(),
+            oidc_audiences: String::new(),
+            oidc_issuers: String::new(),
+            oidc_webhook_keys: String::new(),
+            oidc_webhook_signing_key: String::new(),
+            oidc_webhook_tolerance_secs: 300,
+            oidc_revoke_events: DEFAULT_OIDC_REVOKE_EVENTS.into(),
+            entra_issuer: String::new(),
+            entra_audiences: String::new(),
+            entra_group_roles: String::new(),
+            entra_session_ttl_hours: 8,
         }
     }
 }
@@ -28,6 +110,14 @@ impl Default for Config {
 impl Config {
     pub fn load() -> Result<Self, Box<figment::Error>> {
         use figment::providers::{Env, Serialized};
+        if std::env::var_os("CRK_TRUST_FORWARDED_FOR").is_some() {
+            // removed (review round 2 F2): leftmost X-Forwarded-For is client-controlled
+            return Err(Box::new(figment::Error::from(
+                "CRK_TRUST_FORWARDED_FOR was removed: set CRK_TRUSTED_PROXY_HOPS (number of proxies \
+                 in front of the API that append to X-Forwarded-For, e.g. 1 behind one nginx)"
+                    .to_owned(),
+            )));
+        }
         figment::Figment::from(Serialized::defaults(Self::default()))
             .merge(Env::prefixed("CRK_"))
             .extract()

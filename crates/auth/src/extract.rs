@@ -2,7 +2,8 @@
 //!
 //! - `Shop`: tenant from `X-Shop-Domain` header, else `Host` (port stripped), via `shop_domains`.
 //! - `Staff`: admin principal from `Authorization: Bearer` (staff session or API key).
-//! - `Customer` / `MaybeCustomer`: storefront principal; token's shop must equal the request's `Shop`.
+//! - `Customer` / `MaybeCustomer`: storefront principal; a `crk_` session token (its shop must equal the
+//!   request's `Shop`) or, with OIDC on, the IdP (Zitadel) access token itself (docs/zitadel-sso.md).
 
 use axum::extract::{FromRef, FromRequestParts};
 use axum::http::request::Parts;
@@ -10,8 +11,71 @@ use commercerack_core::{Currency, Error, Id, money::parse_currency};
 use commercerack_db::DbResultExt;
 use sqlx::PgPool;
 
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
 use crate::Role;
+use crate::oidc::{Identity, Registry, Verifier};
 use crate::token::{self, Kind};
+
+/// Links a first-seen IdP identity to this shop's customer. Implemented by the API with
+/// `commercerack_customer::sign_in_oidc` (auth cannot depend on the customer crate).
+pub trait IdentityLinker: Send + Sync {
+    fn link<'a>(
+        &'a self,
+        pool: &'a PgPool,
+        shop_id: Id,
+        id: &'a Identity,
+    ) -> Pin<Box<dyn Future<Output = Result<Id, Error>> + Send + 'a>>;
+}
+
+/// OIDC bearer support for the storefront extractors; state provides `Option<OidcBearer>` (`None` = off).
+#[derive(Clone)]
+pub struct OidcBearer {
+    pub registry: Arc<Registry>,
+    pub linker: Arc<dyn IdentityLinker>,
+}
+
+#[derive(serde::Deserialize)]
+struct Sub {
+    sub: String,
+    #[serde(default)]
+    iat: Option<i64>,
+}
+
+/// Customer for an IdP access token used directly as the storefront bearer. Hot path: signature +
+/// claims (cached JWKS) and one indexed lookup; the IdP (userinfo) is only asked on first sight.
+async fn customer_from_idp_token(
+    pool: &PgPool,
+    o: &OidcBearer,
+    shop_id: Id,
+    t: &str,
+) -> Result<Id, Error> {
+    // the shop's own issuer (or the default): a token from another shop's IdP is refused
+    let v: Arc<Verifier> = o
+        .registry
+        .for_shop(pool, shop_id)
+        .await?
+        .ok_or(Error::Unauthorized)?;
+    let Sub { sub, iat } = v.verify_claims(t).await?;
+    let issuer = &v.config().issuer;
+    crate::revoke::ensure_not_revoked(pool, issuer, &sub, iat).await?;
+    let mut tx = commercerack_db::tenant_tx(pool, shop_id).await.db()?;
+    let linked: Option<Id> = sqlx::query_scalar(
+        "SELECT customer_id FROM customer_identities WHERE issuer = $1 AND subject = $2",
+    )
+    .bind(issuer)
+    .bind(&sub)
+    .fetch_optional(&mut *tx)
+    .await
+    .db()?;
+    tx.commit().await.db()?;
+    match linked {
+        Some(c) => Ok(c),
+        None => o.linker.link(pool, shop_id, &v.verify(t).await?).await,
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Shop {
@@ -113,6 +177,14 @@ where
     }
 }
 
+/// Every authenticated admin request is an `audit` event (who, which shop, what); joins `admin.login`
+/// (Entra oid / agent client id) on `staff_id`.
+fn audited(parts: &Parts, s: Staff) -> Staff {
+    tracing::info!(target: "audit", event = "admin.request", method = %parts.method, path = parts.uri.path(),
+        shop_id = %s.shop_id, staff_id = %s.actor_id, role = s.role.as_str(), api_key = s.via_api_key);
+    s
+}
+
 impl<S> FromRequestParts<S> for Staff
 where
     S: Send + Sync,
@@ -124,12 +196,12 @@ where
         let pool = PgPool::from_ref(state);
         let t = bearer(parts).ok_or(Error::Unauthorized)?;
         if let Some((shop_id, uid)) = token::lookup_session(&pool, t, Kind::Staff).await? {
-            // role read live so demotions take effect immediately. staff_users is FORCE RLS → needs a tenant tx.
+            // role read live so demotions take effect immediately. staff_users has forced RLS: read it in
+            // the session's tenant tx, or a non-superuser login sees no rows (review B2).
             let mut tx = commercerack_db::tenant_tx(&pool, shop_id).await.db()?;
             let role: Option<String> =
-                sqlx::query_scalar("SELECT role FROM staff_users WHERE id = $1 AND shop_id = $2")
+                sqlx::query_scalar("SELECT role FROM staff_users WHERE id = $1")
                     .bind(uid)
-                    .bind(shop_id)
                     .fetch_optional(&mut *tx)
                     .await
                     .db()?;
@@ -138,22 +210,28 @@ where
                 .as_deref()
                 .and_then(Role::parse)
                 .ok_or(Error::Unauthorized)?;
-            return Ok(Staff {
-                shop_id,
-                actor_id: uid,
-                role,
-                via_api_key: false,
-            });
+            return Ok(audited(
+                parts,
+                Staff {
+                    shop_id,
+                    actor_id: uid,
+                    role,
+                    via_api_key: false,
+                },
+            ));
         }
         let (shop_id, key_id, role) = token::lookup_api_key(&pool, t)
             .await?
             .ok_or(Error::Unauthorized)?;
-        Ok(Staff {
-            shop_id,
-            actor_id: key_id,
-            role,
-            via_api_key: true,
-        })
+        Ok(audited(
+            parts,
+            Staff {
+                shop_id,
+                actor_id: key_id,
+                role,
+                via_api_key: true,
+            },
+        ))
     }
 }
 
@@ -161,6 +239,7 @@ impl<S> FromRequestParts<S> for MaybeCustomer
 where
     S: Send + Sync,
     PgPool: FromRef<S>,
+    Option<OidcBearer>: FromRef<S>,
 {
     type Rejection = Error;
 
@@ -173,6 +252,15 @@ where
             });
         };
         let pool = PgPool::from_ref(state);
+        if !t.starts_with("crk_") {
+            // not one of our tokens: an IdP access token, if OIDC is on
+            let o = Option::<OidcBearer>::from_ref(state).ok_or(Error::Unauthorized)?;
+            let cid = customer_from_idp_token(&pool, &o, shop.id, t).await?;
+            return Ok(MaybeCustomer {
+                shop,
+                customer_id: Some(cid),
+            });
+        }
         match token::lookup_session(&pool, t, Kind::Customer).await? {
             Some((shop_id, cid)) if shop_id == shop.id => Ok(MaybeCustomer {
                 shop,
@@ -187,6 +275,7 @@ impl<S> FromRequestParts<S> for Customer
 where
     S: Send + Sync,
     PgPool: FromRef<S>,
+    Option<OidcBearer>: FromRef<S>,
 {
     type Rejection = Error;
 

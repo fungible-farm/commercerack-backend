@@ -18,8 +18,13 @@ uuid.workspace = true
 chrono.workspace = true
 validator.workspace = true
 commercerack-inventory.workspace = true
+commercerack-shipping.workspace = true
+commercerack-tax.workspace = true
+commercerack-discount.workspace = true
+commercerack-giftcard.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 http-body-util.workspace = true
 tower.workspace = true
 serde_json.workspace = true

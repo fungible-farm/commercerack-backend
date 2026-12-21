@@ -1,0 +1,24 @@
+[package]
+name = "commercerack-giftcard"
+description = "gift cards: hashed codes, balance ledger, checkout tender, refund on cancel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+commercerack-core.workspace = true
+commercerack-db.workspace = true
+chrono.workspace = true
+rand.workspace = true
+serde.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+utoipa.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

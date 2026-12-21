@@ -1,0 +1,14 @@
+[
+  {"from":"requires_payment_method","to":"requires_action","ok":true},
+  {"from":"requires_action","to":"processing","ok":true},
+  {"from":"processing","to":"succeeded","ok":true},
+  {"from":"processing","to":"requires_payment_method","ok":true},
+  {"from":"requires_payment_method","to":"succeeded","ok":true},
+  {"from":"requires_capture","to":"succeeded","ok":true},
+  {"from":"requires_capture","to":"canceled","ok":true},
+  {"from":"requires_payment_method","to":"requires_payment_method","ok":false},
+  {"from":"succeeded","to":"processing","ok":false},
+  {"from":"succeeded","to":"canceled","ok":false},
+  {"from":"canceled","to":"succeeded","ok":false},
+  {"from":"canceled","to":"requires_payment_method","ok":false}
+]

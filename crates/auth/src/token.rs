@@ -46,17 +46,57 @@ pub async fn create_session(
     subject_id: Id,
     ttl_hours: i64,
 ) -> Result<String, Error> {
+    insert_session(pool, shop_id, kind, subject_id, ttl_hours, None).await
+}
+
+/// Like [`create_session`], remembering the IdP login `(issuer, subject)` it came from, so an IdP
+/// revocation ends it (crate::revoke).
+pub async fn create_idp_session(
+    pool: &PgPool,
+    shop_id: Id,
+    kind: Kind,
+    subject_id: Id,
+    ttl_hours: i64,
+    idp: (&str, &str),
+) -> Result<String, Error> {
+    insert_session(pool, shop_id, kind, subject_id, ttl_hours, Some(idp)).await
+}
+
+async fn insert_session(
+    pool: &PgPool,
+    shop_id: Id,
+    kind: Kind,
+    subject_id: Id,
+    ttl_hours: i64,
+    idp: Option<(&str, &str)>,
+) -> Result<String, Error> {
     let t = generate();
-    sqlx::query("INSERT INTO sessions (token_hash, shop_id, kind, subject_id, expires_at) VALUES ($1, $2, $3, $4, $5)")
+    sqlx::query("INSERT INTO sessions (token_hash, shop_id, kind, subject_id, expires_at, idp_issuer, idp_subject) VALUES ($1, $2, $3, $4, $5, $6, $7)")
         .bind(digest(&t))
         .bind(shop_id)
         .bind(kind.as_str())
         .bind(subject_id)
         .bind(Utc::now() + Duration::hours(ttl_hours))
+        .bind(idp.map(|i| i.0))
+        .bind(idp.map(|i| i.1))
         .execute(pool)
         .await
         .db()?;
     Ok(t)
+}
+
+/// End every session of one staff user (review round 4 F1: Entra stopped granting a role). Returns how
+/// many were deleted.
+pub async fn revoke_staff_sessions(pool: &PgPool, shop_id: Id, staff_id: Id) -> Result<u64, Error> {
+    Ok(sqlx::query(
+        "DELETE FROM sessions WHERE shop_id = $1 AND kind = 'staff' AND subject_id = $2",
+    )
+    .bind(shop_id)
+    .bind(staff_id)
+    .execute(pool)
+    .await
+    .db()?
+    .rows_affected())
 }
 
 pub async fn revoke_session(pool: &PgPool, token: &str) -> Result<(), Error> {

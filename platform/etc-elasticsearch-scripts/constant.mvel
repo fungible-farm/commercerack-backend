@@ -1,1 +1,0 @@
-(isdef constant && constant instanceof Integer) ? constant : 1;

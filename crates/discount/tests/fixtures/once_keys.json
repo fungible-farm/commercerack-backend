@@ -1,0 +1,17 @@
+{
+  "emails": [
+    {"why": "case + whitespace", "in": "  Rex@Example.COM ", "want": "rex@example.com"},
+    {"why": "plus subaddress stripped", "in": "rex+freetoy2@example.com", "want": "rex@example.com"},
+    {"why": "gmail dots + tag + case", "in": "R.E.X+a@Gmail.com", "want": "rex@gmail.com"},
+    {"why": "googlemail is gmail", "in": "r.ex@googlemail.com", "want": "rex@gmail.com"},
+    {"why": "dots kept outside gmail", "in": "r.ex@example.com", "want": "r.ex@example.com"},
+    {"why": "unparseable: trimmed + lowercased, never empty", "in": " Not An Email ", "want": "not an email"}
+  ],
+  "addresses": [
+    {"why": "baseline", "in": {"line1": "1 Bark Street", "city": "Austin", "postal_code": "78701", "country": "US"}, "want": "US|78701|1barkst"},
+    {"why": "case, punctuation, suffix abbreviation", "in": {"line1": "1, BARK st.", "city": "austin", "postal_code": "78701 ", "country": "us"}, "want": "US|78701|1barkst"},
+    {"why": "line2 / name ignored (same building)", "in": {"first_name": "Other", "line1": "1 Bark Street", "line2": "Unit B", "city": "Austin", "postal_code": "78701", "country": "US"}, "want": "US|78701|1barkst"},
+    {"why": "postcode spacing (UK)", "in": {"line1": "10 Downing Road", "city": "London", "postal_code": "sw1a 2aa", "country": "GB"}, "want": "GB|SW1A2AA|10downingrd"},
+    {"why": "different house", "in": {"line1": "2 Bark Street", "city": "Austin", "postal_code": "78701", "country": "US"}, "want": "US|78701|2barkst"}
+  ]
+}

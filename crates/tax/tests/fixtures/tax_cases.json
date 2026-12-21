@@ -1,0 +1,21 @@
+{
+  "rates": [
+    {"id": "00000000-0000-0000-0000-0000000000c1", "country": "GB", "province": null, "rate_bps": 2000, "name": "VAT", "shipping_taxable": true},
+    {"id": "00000000-0000-0000-0000-0000000000c2", "country": "CA", "province": null, "rate_bps": 500, "name": "GST", "shipping_taxable": true},
+    {"id": "00000000-0000-0000-0000-0000000000c3", "country": "CA", "province": "BC", "rate_bps": 700, "name": "BC PST", "shipping_taxable": false},
+    {"id": "00000000-0000-0000-0000-0000000000c4", "country": "US", "province": "NY", "rate_bps": 400, "name": "NY State", "shipping_taxable": true},
+    {"id": "00000000-0000-0000-0000-0000000000c5", "country": "US", "province": "CA", "rate_bps": 725, "name": "CA State", "shipping_taxable": false}
+  ],
+  "cases": [
+    {"name": "no rate for country", "subtotal_minor": 1000, "shipping_minor": 500, "country": "FR", "province": "", "want": []},
+    {"name": "country rate incl shipping", "subtotal_minor": 5000, "shipping_minor": 500, "country": "GB", "province": "", "want": [["VAT", 1100]]},
+    {"name": "country + province stack; PST excludes shipping", "subtotal_minor": 10000, "shipping_minor": 1000, "country": "CA", "province": "bc", "want": [["GST", 550], ["BC PST", 700]]},
+    {"name": "province not listed -> country rate only", "subtotal_minor": 10000, "shipping_minor": 0, "country": "CA", "province": "ON", "want": [["GST", 500]]},
+    {"name": "US without province -> nothing", "subtotal_minor": 10000, "shipping_minor": 0, "country": "US", "province": "", "want": []},
+    {"name": "half-even: .5 rounds to even (down)", "subtotal_minor": 50, "shipping_minor": 0, "country": "CA", "province": "", "want": [["GST", 2]]},
+    {"name": "half-even: .5 rounds to even (up)", "subtotal_minor": 70, "shipping_minor": 0, "country": "CA", "province": "", "want": [["GST", 4]]},
+    {"name": "above half rounds up", "subtotal_minor": 11, "shipping_minor": 0, "country": "US", "province": "CA", "want": [["CA State", 1]]},
+    {"name": "below half rounds down", "subtotal_minor": 137, "shipping_minor": 0, "country": "US", "province": "NY", "want": [["NY State", 5]]},
+    {"name": "zero subtotal", "subtotal_minor": 0, "shipping_minor": 0, "country": "GB", "province": "", "want": [["VAT", 0]]}
+  ]
+}

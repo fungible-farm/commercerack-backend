@@ -1,12 +1,2 @@
 target
 .git
-lib
-modules
-platform
-patches
-samples
-scripts
-servers
-syndication-maps
-utils
-uwsgi

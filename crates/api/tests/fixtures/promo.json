@@ -1,0 +1,19 @@
+{
+  "discounts": [
+    {"code": "save10", "kind": "percentage", "value": 1000, "min_subtotal_minor": 5000, "usage_limit": 5},
+    {"code": "FIVER", "kind": "fixed", "value": 500, "once_per_customer": true},
+    {"code": "ONCE", "kind": "fixed", "value": 100, "usage_limit": 1},
+    {"code": "LATER", "kind": "percentage", "value": 5000, "starts_at": "2999-01-01T00:00:00Z"}
+  ],
+  "invalid_discounts": [
+    {"why": "percentage over 100%", "body": {"code": "X1", "kind": "percentage", "value": 10001}},
+    {"why": "bad characters", "body": {"code": "no spaces", "kind": "fixed", "value": 1}},
+    {"why": "zero value", "body": {"code": "X2", "kind": "fixed", "value": 0}},
+    {"why": "window reversed", "body": {"code": "X3", "kind": "fixed", "value": 1, "starts_at": "2030-01-02T00:00:00Z", "ends_at": "2030-01-01T00:00:00Z"}}
+  ],
+  "ordering": {
+    "why": "4 x 2500 = 10000 ships free (free_over 10000); SAVE10 → base 9000 < threshold → shipping 500; VAT 20% on 9000 + 500",
+    "before": [10000, 0, 0, 2000, 12000],
+    "after":  [10000, 1000, 500, 1900, 11400]
+  }
+}

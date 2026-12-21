@@ -1,0 +1,4 @@
+# apalis-postgres uses sqlx compile-time macros with a shipped .sqlx cache; without this, a set
+# DATABASE_URL (api-test, CI) makes them query our DB at build time, where the apalis schema is absent.
+[env]
+SQLX_OFFLINE = { value = "true", force = true }

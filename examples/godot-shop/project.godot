@@ -1,0 +1,11 @@
+; Minimal Godot 4 storefront client for the CommerceRack storefront API (docs/godot-client.md).
+config_version=5
+
+[application]
+config/name="CommerceRack Godot Shop"
+run/main_scene="res://main.tscn"
+config/features=PackedStringArray("4.3")
+
+[autoload]
+Shop="*res://shop_client.gd"
+ShopAuth="*res://zitadel_auth.gd"
