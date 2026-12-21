@@ -35,7 +35,7 @@ pub struct AppState {
     pub media: commercerack_media::Store,
     pub limits: Arc<limit::Limits>,
     /// Customer SSO token verifier (Zitadel); `None` → OIDC login off.
-    pub oidc: Option<Arc<commercerack_auth::oidc::Verifier>>,
+    pub oidc: Arc<commercerack_auth::oidc::Registry>,
     /// Staff SSO (Microsoft Entra ID); `None` → Entra login off.
     pub entra: Option<Arc<commercerack_auth::entra::Entra>>,
 }
@@ -52,7 +52,7 @@ impl AppState {
             limits: Arc::new(limit::Limits::new(&cfg)),
             cfg: Arc::new(cfg),
             media,
-            oidc: None,
+            oidc: Arc::new(commercerack_auth::oidc::Registry::new(None, "")),
             entra: None,
         })
     }
@@ -67,7 +67,10 @@ impl AppState {
     /// Enable OIDC customer login (`POST /storefront/api/v1/auth/oidc`).
     #[must_use]
     pub fn with_oidc(mut self, v: Option<commercerack_auth::oidc::Verifier>) -> Self {
-        self.oidc = v.map(Arc::new);
+        self.oidc = Arc::new(commercerack_auth::oidc::Registry::new(
+            v,
+            &self.cfg.oidc_issuers,
+        ));
         self
     }
 }
@@ -97,8 +100,8 @@ impl commercerack_auth::IdentityLinker for CustomerLinker {
 
 impl FromRef<AppState> for Option<commercerack_auth::OidcBearer> {
     fn from_ref(s: &AppState) -> Self {
-        s.oidc.as_ref().map(|v| commercerack_auth::OidcBearer {
-            verifier: v.clone(),
+        Some(commercerack_auth::OidcBearer {
+            registry: s.oidc.clone(),
             linker: Arc::new(CustomerLinker),
         })
     }

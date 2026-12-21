@@ -27,7 +27,7 @@ api-test:
 sso-test:
     cargo test -p commercerack-auth --test oidc
     cargo test -p commercerack-auth --lib entra
-    cargo test -p commercerack-api --test sso --test entra -- --ignored
+    cargo test -p commercerack-api --test sso --test sso_issuers --test entra -- --ignored
 
 # throwaway Postgres for api-test on :55432 (docker), prints DATABASE_URL to export
 test-db:

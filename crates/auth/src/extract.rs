@@ -16,7 +16,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use crate::Role;
-use crate::oidc::{Identity, Verifier};
+use crate::oidc::{Identity, Registry, Verifier};
 use crate::token::{self, Kind};
 
 /// Links a first-seen IdP identity to this shop's customer. Implemented by the API with
@@ -33,7 +33,7 @@ pub trait IdentityLinker: Send + Sync {
 /// OIDC bearer support for the storefront extractors; state provides `Option<OidcBearer>` (`None` = off).
 #[derive(Clone)]
 pub struct OidcBearer {
-    pub verifier: Arc<Verifier>,
+    pub registry: Arc<Registry>,
     pub linker: Arc<dyn IdentityLinker>,
 }
 
@@ -52,8 +52,14 @@ async fn customer_from_idp_token(
     shop_id: Id,
     t: &str,
 ) -> Result<Id, Error> {
-    let Sub { sub, iat } = o.verifier.verify_claims(t).await?;
-    let issuer = &o.verifier.config().issuer;
+    // the shop's own issuer (or the default): a token from another shop's IdP is refused
+    let v: Arc<Verifier> = o
+        .registry
+        .for_shop(pool, shop_id)
+        .await?
+        .ok_or(Error::Unauthorized)?;
+    let Sub { sub, iat } = v.verify_claims(t).await?;
+    let issuer = &v.config().issuer;
     crate::revoke::ensure_not_revoked(pool, issuer, &sub, iat).await?;
     let mut tx = commercerack_db::tenant_tx(pool, shop_id).await.db()?;
     let linked: Option<Id> = sqlx::query_scalar(
@@ -67,11 +73,7 @@ async fn customer_from_idp_token(
     tx.commit().await.db()?;
     match linked {
         Some(c) => Ok(c),
-        None => {
-            o.linker
-                .link(pool, shop_id, &o.verifier.verify(t).await?)
-                .await
-        }
+        None => o.linker.link(pool, shop_id, &v.verify(t).await?).await,
     }
 }
 
