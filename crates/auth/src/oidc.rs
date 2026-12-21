@@ -203,6 +203,12 @@ impl Verifier {
             .await
     }
 
+    /// Refetch throttle; checked before and again under the write lock (a concurrent miss may have
+    /// just refetched).
+    fn recently_fetched(&self, keys: &Keys) -> bool {
+        keys.fetched.is_some_and(|t| t.elapsed() < self.min_refresh)
+    }
+
     async fn key(&self, kid: Option<&str>) -> Result<Jwk, Error> {
         let pick = |set: &JwkSet| -> Option<Jwk> {
             match kid {
@@ -216,7 +222,7 @@ impl Verifier {
             if let Some(k) = pick(&keys.set) {
                 return Ok(k);
             }
-            if keys.fetched.is_some_and(|t| t.elapsed() < self.min_refresh) {
+            if self.recently_fetched(&keys) {
                 return Err(Error::Unauthorized);
             }
         }
@@ -225,7 +231,7 @@ impl Verifier {
         if let Some(k) = pick(&keys.set) {
             return Ok(k);
         }
-        if keys.fetched.is_some_and(|t| t.elapsed() < self.min_refresh) {
+        if self.recently_fetched(&keys) {
             return Err(Error::Unauthorized);
         }
         let uri = &self.meta().await?.jwks_uri;
