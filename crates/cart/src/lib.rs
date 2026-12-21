@@ -1,5 +1,5 @@
 //! commercerack-cart: carts and lines, priced live from the catalog (server-side; the client never sends prices).
-//! 🤓 pricing order (legacy CART2 checklist): subtotal → discount → shipping → tax (`pricing`).
+//! 🤓 pricing order: subtotal → discount → shipping → tax (`pricing`).
 //! Discount = the applied code if still eligible (commercerack-discount). Shipping = the selected rate if it
 //! still quotes for the address and discounted subtotal (commercerack-shipping); tax = destination rates on the
 //! discounted subtotal (+ shipping where taxable) (commercerack-tax). No address → both 0.

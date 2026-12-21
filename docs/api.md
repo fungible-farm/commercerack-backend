@@ -1,7 +1,6 @@
 # CommerceRack API (Rust, greenfield)
 
-Headless Shopify-alternative backend. No Perl/legacy compatibility; the Perl tree was removed (history: `89969e0`, reference only)
-(plan: `port-map/00-rust-port-plan.md`).
+Headless Shopify-alternative backend on Postgres.
 
 ## Crates (`crates/<dir>` → package `commercerack-<dir>`)
 

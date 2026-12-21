@@ -6,7 +6,7 @@ Stripe **PaymentIntents** with `automatic_payment_methods`. The storefront rende
 for a card form. One backend path covers every wallet, so there is no separate Apple Pay or Google Pay
 integration.
 
-Greenfield design: there is no legacy schema or Perl compatibility. Ids are uuid v7. Money is `i64` minor
+Ids are uuid v7. Money is `i64` minor
 units plus an uppercase ISO 4217 currency.
 
 ## Flow
@@ -195,16 +195,9 @@ The order flips to `paid` when the forwarded `payment_intent.succeeded` arrives.
 
 Test cards: `4242 4242 4242 4242` succeeds, and `4000 0000 0000 9995` declines with `insufficient_funds`.
 
-## Replaced legacy code (reference only)
-
-`lib/ZPAY/*` holds 15 Perl gateway modules. These include Authorize.Net, Payflow, PayPal NVP/EC/WPS, LinkPoint,
-Skipjack, ECHO, FeeFighters, PayLeap and Amazon Simple Pay, most of them defunct, plus internal tenders
-(gift card, points, manual). None of them is ported, and Stripe replaces all of the card and wallet modules.
-Gift cards are planned as a v1 feature in their own crate.
-
 ## Currency units and webhook ordering
 
-- `amount::to_stripe` / `amount::from_stripe` convert between order minor units (ISO 4217 exponent) and Stripe's `amount` ([Stripe currencies](https://docs.stripe.com/currencies)). ISK and UGX are ISO zero-decimal but Stripe takes them ×100 (5 ISK → `500`). BHD, JOD, KWD, OMR and TND are three-decimal and must be multiples of 10; other amounts get a 422 and are never rounded. async-stripe-types has no variant for these five, so they are sent as the raw code.
+- Major currencies only: `amount::stripe_currency` accepts currencies where Stripe's `amount` unit equals the ISO minor unit (USD, EUR, GBP, AUD, CAD, JPY, …). ISK, UGX and the three-decimal BHD/JOD/KWD/OMR/TND are refused (422) before any Stripe call.
 - Stripe does not order webhooks. A `charge.refunded` or lost dispute that arrives before its intent's capture is stored with `payment_transactions.deferred_from_minor` (`applied: "deferred"`) and replayed to the order when the capture arrives (`replayed` in the webhook result).
 
 ## Not yet

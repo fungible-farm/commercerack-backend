@@ -175,7 +175,6 @@ async fn create_intent(
     }
     let code = due.currency.code().to_owned(); // "USD"
     let currency = amount::stripe_currency(&code)?;
-    let stripe_amount = amount::to_stripe(&code, due.amount_minor)?; // ISK/UGX ×100, KWD… steps of 10
     let capture = if s.cfg.manual_capture() {
         PaymentIntentCaptureMethod::Manual
     } else {
@@ -186,7 +185,7 @@ async fn create_intent(
         ("order_id".to_owned(), req.order_id.to_string()),
     ]);
     // automatic_payment_methods: Dashboard-enabled methods → card + Apple Pay + Google Pay wallets.
-    let create = CreatePaymentIntent::new(stripe_amount, currency)
+    let create = CreatePaymentIntent::new(due.amount_minor, currency)
         .automatic_payment_methods(CreatePaymentIntentAutomaticPaymentMethods::new(true))
         .capture_method(capture)
         .metadata(meta);
@@ -307,6 +306,12 @@ async fn webhook(State(st): St, headers: HeaderMap, body: Bytes) -> Response {
             return bad("invalid signature or payload");
         }
     };
+    // Connect events (another account's objects) carry `account`; this endpoint serves the platform account only.
+    if event.account.is_some() {
+        tracing::warn!(event = %event.id, "ignoring Connect event");
+        return Json(serde_json::json!({ "result": { "applied": "ignored_account" } }))
+            .into_response();
+    }
     let Some(t) = status::from_event(&event.data.object) else {
         return Json(serde_json::json!({ "result": null })).into_response(); // ignored event type
     };

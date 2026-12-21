@@ -1,4 +1,4 @@
-//! Order financial state machine (pure). Replaces legacy ZPAY 3-digit codes with explicit states.
+//! Order financial state machine (pure): explicit states, no numeric status codes.
 //! Payment providers report `PaymentEvent`s; `apply` decides the next state or rejects/ignores it.
 
 use serde::{Deserialize, Serialize};

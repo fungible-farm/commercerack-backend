@@ -6,7 +6,7 @@ then the fix made it pass. DB tests are `#[sqlx::test] #[ignore]` (`just api-tes
 
 ## 2026-12-14: review-council + code-gauntlet on PR 8 (reviewed head `83c0e06`)
 
-Reports: `review-council.md` (council) and `code-gauntlet.md` (gauntlet), base `origin/master` `89969e0`.
+Reports: `review-council.md` (council) and `code-gauntlet.md` (gauntlet), base `origin/master` at review time.
 Backend only; the frontend findings (anycommerce) are out of scope here.
 
 | # | finding (source, severity) | verified how | regression test (failed first with) | fix commit |
