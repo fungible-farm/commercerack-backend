@@ -26,6 +26,11 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(entra_login))
         .routes(routes!(logout))
         .routes(routes!(shop))
+        .routes(routes!(
+            get_identity_provider,
+            put_identity_provider,
+            delete_identity_provider
+        ))
         .routes(routes!(create_api_key))
         .routes(routes!(list_products, create_product))
         .routes(routes!(get_product, update_product, delete_product))
@@ -52,6 +57,92 @@ async fn currency(st: &AppState, shop_id: Uuid) -> Result<Currency, Error> {
         .await
         .db()?;
     parse_currency(&c)
+}
+
+// ------------------------------------------------------------------ customer SSO provider
+
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct IdentityProvider {
+    /// OIDC issuer; must be the default (`CRK_OIDC_ISSUER`) or listed in `CRK_OIDC_ISSUERS`.
+    pub issuer: String,
+    /// Accepted `aud` values (Zitadel project id).
+    pub audiences: Vec<String>,
+}
+
+/// This shop's customer SSO issuer; 404 = the deployment default applies.
+#[utoipa::path(get, path = "/identity-provider", tag = "admin", security(("bearer" = [])),
+    responses((status = 200, body = IdentityProvider), (status = 404)))]
+async fn get_identity_provider(State(st): State<AppState>, s: Staff) -> R<IdentityProvider> {
+    s.require(Role::Admin)?;
+    let mut t = tx(&st, s.shop_id).await?;
+    let row: Option<(String, Vec<String>)> =
+        sqlx::query_as("SELECT issuer, audiences FROM shop_identity_providers")
+            .fetch_optional(&mut *t)
+            .await
+            .db()?;
+    commit(t).await?;
+    let (issuer, audiences) = row.ok_or(Error::NotFound)?;
+    Ok(Json(IdentityProvider { issuer, audiences }))
+}
+
+/// Set this shop's customer SSO issuer (owner). Existing SSO customers of another issuer keep their
+/// accounts but must sign in through the new issuer (identities are per issuer).
+#[utoipa::path(put, path = "/identity-provider", tag = "admin", security(("bearer" = [])), request_body = IdentityProvider,
+    responses((status = 200, body = IdentityProvider), (status = 403), (status = 422)))]
+async fn put_identity_provider(
+    State(st): State<AppState>,
+    s: Staff,
+    Body(b): Body<IdentityProvider>,
+) -> R<IdentityProvider> {
+    s.require(Role::Owner)?;
+    let audiences: Vec<String> = b
+        .audiences
+        .iter()
+        .map(|a| a.trim().to_owned())
+        .filter(|a| !a.is_empty())
+        .collect();
+    // allowlist + audiences check (and warms the verifier)
+    st.oidc.get(commercerack_auth::oidc::OidcConfig {
+        issuer: b.issuer.clone(),
+        audiences: audiences.clone(),
+    })?;
+    let mut t = tx(&st, s.shop_id).await?;
+    sqlx::query(
+        "INSERT INTO shop_identity_providers (shop_id, issuer, audiences) VALUES ($1, $2, $3) \
+         ON CONFLICT (shop_id) DO UPDATE SET issuer = excluded.issuer, audiences = excluded.audiences",
+    )
+    .bind(s.shop_id)
+    .bind(&b.issuer)
+    .bind(&audiences)
+    .execute(&mut *t)
+    .await
+    .db()?;
+    commit(t).await?;
+    tracing::info!(target: "audit", event = "admin.identity_provider.set", shop_id = %s.shop_id,
+        staff_id = %s.actor_id, issuer = %b.issuer);
+    Ok(Json(IdentityProvider {
+        issuer: b.issuer,
+        audiences,
+    }))
+}
+
+/// Back to the deployment default issuer (owner).
+#[utoipa::path(delete, path = "/identity-provider", tag = "admin", security(("bearer" = [])),
+    responses((status = 204), (status = 403)))]
+async fn delete_identity_provider(
+    State(st): State<AppState>,
+    s: Staff,
+) -> Result<StatusCode, Error> {
+    s.require(Role::Owner)?;
+    let mut t = tx(&st, s.shop_id).await?;
+    sqlx::query("DELETE FROM shop_identity_providers")
+        .execute(&mut *t)
+        .await
+        .db()?;
+    commit(t).await?;
+    tracing::info!(target: "audit", event = "admin.identity_provider.cleared", shop_id = %s.shop_id,
+        staff_id = %s.actor_id);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ------------------------------------------------------------------ auth

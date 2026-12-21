@@ -11,6 +11,8 @@
 //! opaque token cannot be audience-checked locally and userinfo alone accepts tokens minted for ANY
 //! client of the instance (confused deputy).
 
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use commercerack_core::Error;
@@ -334,9 +336,149 @@ impl Verifier {
     }
 }
 
+/// `(issuer, audiences)`.
+type CacheKey = (String, Vec<String>);
+
+/// Per-shop OIDC issuers. Each shop uses its `shop_identity_providers` row, else the deployment default
+/// (`CRK_OIDC_ISSUER`). A shop may only pick an issuer the operator allows (`CRK_OIDC_ISSUERS` + the
+/// default): issuers are fetched server-side (discovery, JWKS, userinfo), so letting a shop owner name any
+/// URL would be SSRF into the API's network.
+pub struct Registry {
+    default: Option<Arc<Verifier>>,
+    allowed: Vec<String>,
+    cache: std::sync::Mutex<HashMap<CacheKey, Arc<Verifier>>>,
+}
+
+impl Registry {
+    /// `extra_issuers`: comma-separated, from `CRK_OIDC_ISSUERS`.
+    #[must_use]
+    pub fn new(default: Option<Verifier>, extra_issuers: &str) -> Self {
+        let mut allowed: Vec<String> = extra_issuers
+            .split(',')
+            .map(str::trim)
+            .filter(|i| !i.is_empty())
+            .map(String::from)
+            .collect();
+        allowed.extend(default.as_ref().map(|v| v.config().issuer.clone()));
+        Self {
+            default: default.map(Arc::new),
+            allowed,
+            cache: std::sync::Mutex::default(),
+        }
+    }
+
+    #[must_use]
+    pub fn default_verifier(&self) -> Option<&Arc<Verifier>> {
+        self.default.as_ref()
+    }
+
+    #[must_use]
+    pub fn is_allowed(&self, issuer: &str) -> bool {
+        self.allowed.iter().any(|a| a == issuer)
+    }
+
+    /// Verifier for `cfg` (shared per issuer + audiences: one JWKS cache each). Not allowed → `Invalid`.
+    pub fn get(&self, cfg: OidcConfig) -> Result<Arc<Verifier>, Error> {
+        if !self.is_allowed(&cfg.issuer) {
+            return Err(Error::invalid(format!(
+                "issuer {} is not in CRK_OIDC_ISSUERS",
+                cfg.issuer
+            )));
+        }
+        if cfg.audiences.is_empty() {
+            return Err(Error::invalid("audiences required"));
+        }
+        if let Some(d) = self.default.as_ref().filter(|d| *d.config() == cfg) {
+            return Ok(d.clone());
+        }
+        let mut cache = self
+            .cache
+            .lock()
+            .map_err(|_| Error::Internal("oidc registry poisoned".into()))?;
+        if let Some(v) = cache.get(&(cfg.issuer.clone(), cfg.audiences.clone())) {
+            return Ok(v.clone());
+        }
+        let key = (cfg.issuer.clone(), cfg.audiences.clone());
+        let v = Arc::new(Verifier::new(cfg)?);
+        cache.insert(key, v.clone());
+        Ok(v)
+    }
+
+    /// The verifier for this shop: its own provider, else the default; `None` = SSO off for the shop.
+    pub async fn for_shop(
+        &self,
+        pool: &sqlx::PgPool,
+        shop_id: commercerack_core::Id,
+    ) -> Result<Option<Arc<Verifier>>, Error> {
+        use commercerack_db::DbResultExt;
+        let mut tx = commercerack_db::tenant_tx(pool, shop_id).await.db()?;
+        let row: Option<(String, Vec<String>)> =
+            sqlx::query_as("SELECT issuer, audiences FROM shop_identity_providers")
+                .fetch_optional(&mut *tx)
+                .await
+                .db()?;
+        tx.commit().await.db()?;
+        match row {
+            // an issuer the operator removed from the allowlist locks the shop's SSO, loudly
+            Some((issuer, audiences)) => self
+                .get(OidcConfig { issuer, audiences })
+                .map(Some)
+                .map_err(|e| {
+                    tracing::error!(shop_id = %shop_id, error = %e, "shop identity provider not usable");
+                    Error::Unauthorized
+                }),
+            None => Ok(self.default.clone()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::OidcConfig;
+    use super::{OidcConfig, Registry, Verifier};
+    use std::sync::Arc;
+
+    fn cfg(i: &str, a: &str) -> OidcConfig {
+        OidcConfig {
+            issuer: i.into(),
+            audiences: vec![a.into()],
+        }
+    }
+
+    #[test]
+    fn registry_allowlist_and_cache() {
+        let d = Verifier::new(cfg("https://a", "pa")).expect("v");
+        let r = Registry::new(Some(d), " https://b , ");
+        assert!(r.is_allowed("https://a") && r.is_allowed("https://b"));
+        assert!(!r.is_allowed("https://c") && !r.is_allowed(""));
+        assert!(r.get(cfg("https://c", "p")).is_err(), "not allowlisted");
+        assert!(
+            r.get(OidcConfig {
+                issuer: "https://b".into(),
+                audiences: vec![]
+            })
+            .is_err()
+        );
+        let d1 = r.get(cfg("https://a", "pa")).expect("default");
+        assert!(
+            Arc::ptr_eq(&d1, r.default_verifier().expect("d")),
+            "default reused"
+        );
+        let b1 = r.get(cfg("https://b", "pb")).expect("b");
+        assert!(
+            Arc::ptr_eq(&b1, &r.get(cfg("https://b", "pb")).expect("b")),
+            "cached"
+        );
+        assert!(
+            !Arc::ptr_eq(&b1, &r.get(cfg("https://b", "other")).expect("b2")),
+            "per audience"
+        );
+        assert!(!Arc::ptr_eq(
+            &d1,
+            &r.get(cfg("https://a", "other")).expect("a2")
+        ));
+        let none = Registry::new(None, "");
+        assert!(none.default_verifier().is_none() && !none.is_allowed("https://a"));
+    }
 
     #[test]
     fn config_parse() {
