@@ -1,0 +1,594 @@
+//! `/admin/api/v1`: staff/API-key authenticated. RBAC: reads = staff, writes = admin, keys = owner/admin.
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use commercerack_auth::{Role, Staff, token};
+use commercerack_catalog::{self as catalog, repo};
+use commercerack_core::{Currency, Error, money::parse_currency};
+use commercerack_customer as customer;
+use commercerack_db::DbResultExt;
+use commercerack_inventory as inventory;
+use commercerack_order as order;
+use serde::{Deserialize, Serialize};
+use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::{router::OpenApiRouter, routes};
+use uuid::Uuid;
+
+use crate::AppState;
+use crate::extract::{Body, commit, tx};
+
+type R<T> = Result<Json<T>, Error>;
+
+pub fn routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(login))
+        .routes(routes!(logout))
+        .routes(routes!(shop))
+        .routes(routes!(create_api_key))
+        .routes(routes!(list_products, create_product))
+        .routes(routes!(get_product, update_product, delete_product))
+        .routes(routes!(add_variant))
+        .routes(routes!(update_variant, delete_variant))
+        .routes(routes!(list_collections, create_collection))
+        .routes(routes!(set_collection_products))
+        .routes(routes!(list_locations, create_location))
+        .routes(routes!(get_inventory, set_inventory))
+        .routes(routes!(adjust_inventory))
+        .routes(routes!(list_customers))
+        .routes(routes!(get_customer))
+        .routes(routes!(list_orders))
+        .routes(routes!(get_order))
+        .routes(routes!(cancel_order))
+        .routes(routes!(fulfill_order))
+        .routes(routes!(record_transaction))
+}
+
+async fn currency(st: &AppState, shop_id: Uuid) -> Result<Currency, Error> {
+    let c: String = sqlx::query_scalar("SELECT currency FROM shops WHERE id = $1")
+        .bind(shop_id)
+        .fetch_one(&st.pool)
+        .await
+        .db()?;
+    parse_currency(&c)
+}
+
+// ------------------------------------------------------------------ auth
+
+#[derive(Deserialize, ToSchema)]
+pub struct StaffLogin {
+    /// Shop handle.
+    pub shop: String,
+    pub email: String,
+    pub password: String,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct TokenResponse {
+    pub token: String,
+}
+
+#[utoipa::path(post, path = "/auth/login", tag = "admin", request_body = StaffLogin,
+    responses((status = 200, body = TokenResponse), (status = 401)))]
+async fn login(State(st): State<AppState>, Body(b): Body<StaffLogin>) -> R<TokenResponse> {
+    let shop_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM shops WHERE handle = $1::citext")
+            .bind(&b.shop)
+            .fetch_optional(&st.pool)
+            .await
+            .db()?;
+    let Some(shop_id) = shop_id else {
+        let _ = commercerack_auth::password::verify(&b.password, None); // timing parity
+        return Err(Error::Unauthorized);
+    };
+    let mut t = tx(&st, shop_id).await?;
+    let row: Option<(Uuid, String)> =
+        sqlx::query_as("SELECT id, password_hash FROM staff_users WHERE email = $1::citext")
+            .bind(&b.email)
+            .fetch_optional(&mut *t)
+            .await
+            .db()?;
+    commit(t).await?;
+    let (uid, hash) = row.map_or((None, None), |(i, h)| (Some(i), Some(h)));
+    match uid {
+        Some(uid) if commercerack_auth::password::verify(&b.password, hash.as_deref()) => {
+            let token = token::create_session(
+                &st.pool,
+                shop_id,
+                token::Kind::Staff,
+                uid,
+                st.cfg.session_ttl_hours,
+            )
+            .await?;
+            Ok(Json(TokenResponse { token }))
+        }
+        _ => {
+            let _ = commercerack_auth::password::verify(&b.password, None);
+            Err(Error::Unauthorized)
+        }
+    }
+}
+
+#[utoipa::path(post, path = "/auth/logout", tag = "admin", security(("bearer" = [])), responses((status = 204)))]
+async fn logout(
+    State(st): State<AppState>,
+    _s: Staff,
+    headers: axum::http::HeaderMap,
+) -> Result<StatusCode, Error> {
+    if let Some(t) = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+    {
+        token::revoke_session(&st.pool, t.trim()).await?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize, ToSchema, sqlx::FromRow)]
+pub struct ShopInfo {
+    pub id: Uuid,
+    pub handle: String,
+    pub name: String,
+    pub currency: String,
+}
+
+#[utoipa::path(get, path = "/shop", tag = "admin", security(("bearer" = [])), responses((status = 200, body = ShopInfo)))]
+async fn shop(State(st): State<AppState>, s: Staff) -> R<ShopInfo> {
+    let i = sqlx::query_as(
+        "SELECT id, handle::text AS handle, name, currency FROM shops WHERE id = $1",
+    )
+    .bind(s.shop_id)
+    .fetch_one(&st.pool)
+    .await
+    .db()?;
+    Ok(Json(i))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct NewApiKey {
+    pub name: String,
+    pub role: Role,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ApiKeyCreated {
+    pub id: Uuid,
+    /// Shown once; store it securely.
+    pub token: String,
+}
+
+#[utoipa::path(post, path = "/api-keys", tag = "admin", security(("bearer" = [])), request_body = NewApiKey,
+    responses((status = 201, body = ApiKeyCreated), (status = 403)))]
+async fn create_api_key(
+    State(st): State<AppState>,
+    s: Staff,
+    Body(b): Body<NewApiKey>,
+) -> Result<(StatusCode, Json<ApiKeyCreated>), Error> {
+    s.require(Role::Admin)?;
+    if s.via_api_key || b.role > s.role {
+        return Err(Error::Forbidden); // keys cannot mint keys; no privilege escalation
+    }
+    let (id, token) = token::create_api_key(&st.pool, s.shop_id, &b.name, b.role).await?;
+    Ok((StatusCode::CREATED, Json(ApiKeyCreated { id, token })))
+}
+
+// ------------------------------------------------------------------ catalog
+
+#[utoipa::path(get, path = "/products", tag = "admin", security(("bearer" = [])), params(catalog::ProductQuery),
+    responses((status = 200, body = catalog::Page<catalog::Product>)))]
+async fn list_products(
+    State(st): State<AppState>,
+    s: Staff,
+    Query(q): Query<catalog::ProductQuery>,
+) -> R<catalog::Page<catalog::Product>> {
+    let cur = currency(&st, s.shop_id).await?;
+    let mut t = tx(&st, s.shop_id).await?;
+    let p = repo::list_products(&mut t, cur, &q, false).await?;
+    commit(t).await?;
+    Ok(Json(p))
+}
+
+#[utoipa::path(post, path = "/products", tag = "admin", security(("bearer" = [])), request_body = catalog::ProductInput,
+    responses((status = 201, body = catalog::Product), (status = 409), (status = 422)))]
+async fn create_product(
+    State(st): State<AppState>,
+    s: Staff,
+    Body(b): Body<catalog::ProductInput>,
+) -> Result<(StatusCode, Json<catalog::Product>), Error> {
+    s.require(Role::Admin)?;
+    let cur = currency(&st, s.shop_id).await?;
+    let mut t = tx(&st, s.shop_id).await?;
+    let p = repo::create_product(&mut t, s.shop_id, cur, b).await?;
+    commit(t).await?;
+    Ok((StatusCode::CREATED, Json(p)))
+}
+
+#[utoipa::path(get, path = "/products/{id}", tag = "admin", security(("bearer" = [])), responses((status = 200, body = catalog::Product), (status = 404)))]
+async fn get_product(
+    State(st): State<AppState>,
+    s: Staff,
+    Path(id): Path<Uuid>,
+) -> R<catalog::Product> {
+    let cur = currency(&st, s.shop_id).await?;
+    let mut t = tx(&st, s.shop_id).await?;
+    let p = repo::get_product(&mut t, cur, id).await?;
+    commit(t).await?;
+    Ok(Json(p))
+}
+
+#[utoipa::path(patch, path = "/products/{id}", tag = "admin", security(("bearer" = [])), request_body = catalog::ProductPatch,
+    responses((status = 200, body = catalog::Product)))]
+async fn update_product(
+    State(st): State<AppState>,
+    s: Staff,
+    Path(id): Path<Uuid>,
+    Body(b): Body<catalog::ProductPatch>,
+) -> R<catalog::Product> {
+    s.require(Role::Admin)?;
+    let cur = currency(&st, s.shop_id).await?;
+    let mut t = tx(&st, s.shop_id).await?;
+    let p = repo::update_product(&mut t, cur, id, b).await?;
+    commit(t).await?;
+    Ok(Json(p))
+}
+
+#[utoipa::path(delete, path = "/products/{id}", tag = "admin", security(("bearer" = [])), responses((status = 204)))]
+async fn delete_product(
+    State(st): State<AppState>,
+    s: Staff,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, Error> {
+    s.require(Role::Admin)?;
+    let mut t = tx(&st, s.shop_id).await?;
+    repo::delete_product(&mut t, id).await?;
+    commit(t).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(post, path = "/products/{id}/variants", tag = "admin", security(("bearer" = [])), request_body = catalog::VariantInput,
+    responses((status = 201, body = catalog::Product)))]
+async fn add_variant(
+    State(st): State<AppState>,
+    s: Staff,
+    Path(id): Path<Uuid>,
+    Body(b): Body<catalog::VariantInput>,
+) -> Result<(StatusCode, Json<catalog::Product>), Error> {
+    s.require(Role::Admin)?;
+    let cur = currency(&st, s.shop_id).await?;
+    let mut t = tx(&st, s.shop_id).await?;
+    let p = repo::add_variant(&mut t, s.shop_id, cur, id, b).await?;
+    commit(t).await?;
+    Ok((StatusCode::CREATED, Json(p)))
+}
+
+#[utoipa::path(patch, path = "/variants/{id}", tag = "admin", security(("bearer" = [])), request_body = catalog::VariantPatch,
+    responses((status = 200, body = catalog::Product)))]
+async fn update_variant(
+    State(st): State<AppState>,
+    s: Staff,
+    Path(id): Path<Uuid>,
+    Body(b): Body<catalog::VariantPatch>,
+) -> R<catalog::Product> {
+    s.require(Role::Admin)?;
+    let cur = currency(&st, s.shop_id).await?;
+    let mut t = tx(&st, s.shop_id).await?;
+    let p = repo::update_variant(&mut t, cur, id, b).await?;
+    commit(t).await?;
+    Ok(Json(p))
+}
+
+#[utoipa::path(delete, path = "/variants/{id}", tag = "admin", security(("bearer" = [])), responses((status = 204)))]
+async fn delete_variant(
+    State(st): State<AppState>,
+    s: Staff,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, Error> {
+    s.require(Role::Admin)?;
+    let mut t = tx(&st, s.shop_id).await?;
+    repo::delete_variant(&mut t, id).await?;
+    commit(t).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(get, path = "/collections", tag = "admin", security(("bearer" = [])), responses((status = 200, body = Vec<catalog::Collection>)))]
+async fn list_collections(State(st): State<AppState>, s: Staff) -> R<Vec<catalog::Collection>> {
+    let mut t = tx(&st, s.shop_id).await?;
+    let c = repo::list_collections(&mut t, false).await?;
+    commit(t).await?;
+    Ok(Json(c))
+}
+
+#[utoipa::path(post, path = "/collections", tag = "admin", security(("bearer" = [])), request_body = catalog::CollectionInput,
+    responses((status = 201, body = catalog::Collection)))]
+async fn create_collection(
+    State(st): State<AppState>,
+    s: Staff,
+    Body(b): Body<catalog::CollectionInput>,
+) -> Result<(StatusCode, Json<catalog::Collection>), Error> {
+    s.require(Role::Admin)?;
+    let mut t = tx(&st, s.shop_id).await?;
+    let c = repo::create_collection(&mut t, s.shop_id, b).await?;
+    commit(t).await?;
+    Ok((StatusCode::CREATED, Json(c)))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct CollectionProducts {
+    /// Display order.
+    pub product_ids: Vec<Uuid>,
+}
+
+#[utoipa::path(put, path = "/collections/{id}/products", tag = "admin", security(("bearer" = [])), request_body = CollectionProducts,
+    responses((status = 204)))]
+async fn set_collection_products(
+    State(st): State<AppState>,
+    s: Staff,
+    Path(id): Path<Uuid>,
+    Body(b): Body<CollectionProducts>,
+) -> Result<StatusCode, Error> {
+    s.require(Role::Admin)?;
+    let mut t = tx(&st, s.shop_id).await?;
+    repo::set_collection_products(&mut t, s.shop_id, id, &b.product_ids).await?;
+    commit(t).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ------------------------------------------------------------------ inventory
+
+#[utoipa::path(get, path = "/locations", tag = "admin", security(("bearer" = [])), responses((status = 200, body = Vec<inventory::Location>)))]
+async fn list_locations(State(st): State<AppState>, s: Staff) -> R<Vec<inventory::Location>> {
+    let mut t = tx(&st, s.shop_id).await?;
+    let l = inventory::list_locations(&mut t).await?;
+    commit(t).await?;
+    Ok(Json(l))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct NewLocation {
+    pub name: String,
+}
+
+#[utoipa::path(post, path = "/locations", tag = "admin", security(("bearer" = [])), request_body = NewLocation,
+    responses((status = 201, body = inventory::Location)))]
+async fn create_location(
+    State(st): State<AppState>,
+    s: Staff,
+    Body(b): Body<NewLocation>,
+) -> Result<(StatusCode, Json<inventory::Location>), Error> {
+    s.require(Role::Admin)?;
+    let mut t = tx(&st, s.shop_id).await?;
+    let l = inventory::create_location(&mut t, s.shop_id, &b.name, false).await?;
+    commit(t).await?;
+    Ok((StatusCode::CREATED, Json(l)))
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct InventoryView {
+    pub levels: Vec<inventory::Level>,
+    /// Latest 50 ledger entries, newest first.
+    pub history: Vec<inventory::Adjustment>,
+}
+
+#[utoipa::path(get, path = "/variants/{id}/inventory", tag = "admin", security(("bearer" = [])), responses((status = 200, body = InventoryView)))]
+async fn get_inventory(
+    State(st): State<AppState>,
+    s: Staff,
+    Path(id): Path<Uuid>,
+) -> R<InventoryView> {
+    let mut t = tx(&st, s.shop_id).await?;
+    let levels = inventory::levels_for_variant(&mut t, id).await?;
+    if levels.is_empty() {
+        return Err(Error::NotFound);
+    }
+    let history = inventory::history(&mut t, id, 50).await?;
+    commit(t).await?;
+    Ok(Json(InventoryView { levels, history }))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct SetInventory {
+    /// Defaults to the shop's default location.
+    pub location_id: Option<Uuid>,
+    pub available: i32,
+}
+
+#[utoipa::path(put, path = "/variants/{id}/inventory", tag = "admin", security(("bearer" = [])), request_body = SetInventory,
+    responses((status = 200, body = inventory::Level)))]
+async fn set_inventory(
+    State(st): State<AppState>,
+    s: Staff,
+    Path(id): Path<Uuid>,
+    Body(b): Body<SetInventory>,
+) -> R<inventory::Level> {
+    s.require(Role::Staff)?;
+    let mut t = tx(&st, s.shop_id).await?;
+    let loc = match b.location_id {
+        Some(l) => l,
+        None => inventory::default_location(&mut t).await?,
+    };
+    let l = inventory::set_available(&mut t, s.shop_id, id, loc, b.available).await?;
+    commit(t).await?;
+    Ok(Json(l))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct AdjustInventory {
+    pub location_id: Option<Uuid>,
+    /// Change to `available`, e.g. +24 on receipt.
+    pub delta: i32,
+    pub reason: inventory::Reason,
+    pub reference: Option<String>,
+}
+
+#[utoipa::path(post, path = "/variants/{id}/inventory/adjustments", tag = "admin", security(("bearer" = [])), request_body = AdjustInventory,
+    responses((status = 200, body = inventory::Level), (status = 409)))]
+async fn adjust_inventory(
+    State(st): State<AppState>,
+    s: Staff,
+    Path(id): Path<Uuid>,
+    Body(b): Body<AdjustInventory>,
+) -> R<inventory::Level> {
+    s.require(Role::Staff)?;
+    if matches!(
+        b.reason,
+        inventory::Reason::OrderPlaced
+            | inventory::Reason::OrderCancelled
+            | inventory::Reason::Fulfilled
+    ) {
+        return Err(Error::invalid("order reasons are system-managed"));
+    }
+    let mut t = tx(&st, s.shop_id).await?;
+    let loc = match b.location_id {
+        Some(l) => l,
+        None => inventory::default_location(&mut t).await?,
+    };
+    let item = inventory::item_for_variant(&mut t, id).await?;
+    let l = inventory::adjust(
+        &mut t,
+        s.shop_id,
+        item,
+        loc,
+        b.delta,
+        0,
+        b.reason,
+        b.reference.as_deref(),
+    )
+    .await?;
+    commit(t).await?;
+    Ok(Json(l))
+}
+
+// ------------------------------------------------------------------ customers
+
+#[derive(Deserialize, IntoParams)]
+pub struct CustomerQuery {
+    pub limit: Option<i64>,
+    pub before: Option<Uuid>,
+    pub email: Option<String>,
+}
+
+#[utoipa::path(get, path = "/customers", tag = "admin", security(("bearer" = [])), params(CustomerQuery),
+    responses((status = 200, body = Vec<customer::CustomerProfile>)))]
+async fn list_customers(
+    State(st): State<AppState>,
+    s: Staff,
+    Query(q): Query<CustomerQuery>,
+) -> R<Vec<customer::CustomerProfile>> {
+    let mut t = tx(&st, s.shop_id).await?;
+    let c = customer::list(&mut t, q.before, q.limit.unwrap_or(50), q.email.as_deref()).await?;
+    commit(t).await?;
+    Ok(Json(c))
+}
+
+#[utoipa::path(get, path = "/customers/{id}", tag = "admin", security(("bearer" = [])), responses((status = 200, body = customer::CustomerProfile)))]
+async fn get_customer(
+    State(st): State<AppState>,
+    s: Staff,
+    Path(id): Path<Uuid>,
+) -> R<customer::CustomerProfile> {
+    let mut t = tx(&st, s.shop_id).await?;
+    let c = customer::get(&mut t, id).await?;
+    commit(t).await?;
+    Ok(Json(c))
+}
+
+// ------------------------------------------------------------------ orders
+
+#[utoipa::path(get, path = "/orders", tag = "admin", security(("bearer" = [])), params(order::OrderQuery),
+    responses((status = 200, body = Vec<order::Order>)))]
+async fn list_orders(
+    State(st): State<AppState>,
+    s: Staff,
+    Query(q): Query<order::OrderQuery>,
+) -> R<Vec<order::Order>> {
+    let mut t = tx(&st, s.shop_id).await?;
+    let o = order::list(&mut t, None, &q).await?;
+    commit(t).await?;
+    Ok(Json(o))
+}
+
+#[utoipa::path(get, path = "/orders/{id}", tag = "admin", security(("bearer" = [])), responses((status = 200, body = order::Order)))]
+async fn get_order(State(st): State<AppState>, s: Staff, Path(id): Path<Uuid>) -> R<order::Order> {
+    let mut t = tx(&st, s.shop_id).await?;
+    let o = order::get(&mut t, id).await?;
+    commit(t).await?;
+    Ok(Json(o))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct CancelOrder {
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[utoipa::path(post, path = "/orders/{id}/cancel", tag = "admin", security(("bearer" = [])), request_body = CancelOrder,
+    responses((status = 200, body = order::Order), (status = 409)))]
+async fn cancel_order(
+    State(st): State<AppState>,
+    s: Staff,
+    Path(id): Path<Uuid>,
+    Body(b): Body<CancelOrder>,
+) -> R<order::Order> {
+    s.require(Role::Admin)?;
+    let mut t = tx(&st, s.shop_id).await?;
+    let o = order::cancel(&mut t, s.shop_id, id, &b.reason).await?;
+    commit(t).await?;
+    Ok(Json(o))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct FulfillOrder {
+    pub tracking: Option<String>,
+}
+
+#[utoipa::path(post, path = "/orders/{id}/fulfill", tag = "admin", security(("bearer" = [])), request_body = FulfillOrder,
+    responses((status = 200, body = order::Order), (status = 409)))]
+async fn fulfill_order(
+    State(st): State<AppState>,
+    s: Staff,
+    Path(id): Path<Uuid>,
+    Body(b): Body<FulfillOrder>,
+) -> R<order::Order> {
+    s.require(Role::Staff)?;
+    let mut t = tx(&st, s.shop_id).await?;
+    let o = order::fulfill(&mut t, s.shop_id, id, b.tracking.as_deref()).await?;
+    commit(t).await?;
+    Ok(Json(o))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct ManualTransaction {
+    pub event: order::PaymentEvent,
+    /// e.g. "bank transfer 2026-12-09"
+    pub reference: String,
+}
+
+/// Record an offline payment (cash, bank transfer) or refund through the financial state machine.
+#[utoipa::path(post, path = "/orders/{id}/transactions", tag = "admin", security(("bearer" = [])), request_body = ManualTransaction,
+    responses((status = 200, body = order::Order), (status = 409)))]
+async fn record_transaction(
+    State(st): State<AppState>,
+    s: Staff,
+    Path(id): Path<Uuid>,
+    Body(b): Body<ManualTransaction>,
+) -> R<order::Order> {
+    s.require(Role::Admin)?;
+    let mut t = tx(&st, s.shop_id).await?;
+    let out = order::record_payment(
+        &mut t,
+        s.shop_id,
+        id,
+        b.event,
+        &format!("manual:{}", b.reference),
+    )
+    .await?;
+    if out == order::Outcome::Rejected {
+        return Err(Error::conflict(
+            "transaction not allowed in the current financial state",
+        ));
+    }
+    let o = order::get(&mut t, id).await?;
+    commit(t).await?;
+    Ok(Json(o))
+}

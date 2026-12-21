@@ -1,0 +1,68 @@
+# CommerceRack API (Rust, greenfield)
+
+Headless Shopify-alternative backend. No Perl/legacy compatibility; the Perl tree is reference only
+(plan: `port-map/00-rust-port-plan.md`).
+
+## Crates (`crates/<dir>` → package `commercerack-<dir>`)
+
+| crate | role |
+|---|---|
+| core | `Id` (uuid v7), `Money {amount_minor: i64, currency}`, `Address`, `Error`, figment `Config` (`CRK_*`) |
+| db | pool, the **single** migration set (`crates/db/migrations`, `MIGRATOR`), `tenant_tx` |
+| auth | argon2id passwords, opaque bearer tokens (sha256 at rest), staff RBAC, API keys, `Shop`/`Staff`/`Customer` extractors |
+| catalog | products, options, variants, collections |
+| inventory | locations, items, levels (available/committed/incoming), append-only ledger |
+| customer | customers (guest or registered), addresses |
+| cart | carts + lines priced server-side |
+| order | checkout → order snapshot, financial state machine, cancel, fulfill |
+| api | axum routers + utoipa OpenAPI |
+| server | `commercerack serve | migrate | bootstrap | openapi` |
+
+## Tenancy
+
+One database; every tenant table has `shop_id` and **forced RLS** (`crk_enable_tenant_rls`).
+Requests run in `tenant_tx`: `SET LOCAL ROLE crk_app` + `app.shop_id`, so RLS applies even to the table owner.
+Unset tenant → zero rows (fail closed). `tests/rls.rs` asserts every `shop_id` table has forced RLS.
+Composite FKs `(shop_id, id)` stop child rows pointing across tenants.
+
+## HTTP
+
+- `/admin/api/v1/*` — `Authorization: Bearer <staff session | API key>`; tenant from the token. Roles: staff < admin < owner (reads: staff, writes: admin).
+- `/storefront/api/v1/*` — tenant from `X-Shop-Domain`, else `Host`. Optional customer bearer; a token from another shop is rejected.
+- `/openapi.json`, `/docs` (Scalar), `/healthz`.
+- Errors: `{"error": {"code": "not_found|invalid|conflict|unauthorized|forbidden|internal", "message": "…"}}`.
+
+### Checkout flow
+
+```mermaid
+sequenceDiagram
+  participant SF as Storefront
+  participant API
+  participant DB as Postgres
+  SF->>API: POST /carts
+  SF->>API: POST /carts/{id}/lines {variant_id, quantity}
+  SF->>API: PATCH /carts/{id} {email, shipping_address}
+  SF->>API: POST /carts/{id}/checkout
+  API->>DB: lock cart, reprice, inventory available→committed, insert order (one tx)
+  API-->>SF: 201 Order (financial_status=pending)
+  SF->>API: POST /payments/intents {order_id}  (commercerack-payments, PR 5)
+  Note over API: Stripe webhook → order::record_payment → paid
+```
+
+Checkout is idempotent per cart. Oversell → 409 (row locks in variant-id order; concurrent last-unit test).
+Financial states: `pending → authorized → partially_paid → paid → partially_refunded → refunded`, `voided`
+(`crates/order/src/state.rs`, cases in `tests/fixtures/financial_transitions.json`).
+
+## Run
+
+```sh
+just test-db && export DATABASE_URL=…   # or any Postgres ≥ 15
+just rust-ci api-test
+just up && CRK_OWNER_PASSWORD=… just demo-shop   # compose: Postgres 16 + API :8080
+just openapi                            # openapi.json for frontend client generation
+```
+
+## Not yet (see plan §3/§7)
+
+Shipping rates, tax, discounts/gift cards, partial fulfillments + refunds tables, media, search, outbox/webhooks,
+email, staff user management endpoints, multi-location allocation (checkout commits at the default location).

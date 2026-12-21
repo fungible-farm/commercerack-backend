@@ -1,0 +1,206 @@
+use chrono::{DateTime, Utc};
+use commercerack_core::Money;
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+use uuid::Uuid;
+use validator::Validate;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProductStatus {
+    #[default]
+    Draft,
+    Active,
+    Archived,
+}
+
+impl ProductStatus {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Draft => "draft",
+            Self::Active => "active",
+            Self::Archived => "archived",
+        }
+    }
+    #[must_use]
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "active" => Self::Active,
+            "archived" => Self::Archived,
+            _ => Self::Draft,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ProductOption {
+    pub id: Uuid,
+    pub name: String,
+    pub position: i32,
+    pub values: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct Variant {
+    pub id: Uuid,
+    pub product_id: Uuid,
+    pub title: String,
+    pub sku: Option<String>,
+    pub barcode: Option<String>,
+    pub price: Money,
+    pub compare_at_price: Option<Money>,
+    pub weight_g: i32,
+    pub position: i32,
+    /// Option values in product option order, e.g. `["Red", "L"]`.
+    pub options: Vec<String>,
+    /// Sellable quantity; `null` = not tracked / backorderable.
+    pub available: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct Product {
+    pub id: Uuid,
+    pub handle: String,
+    pub title: String,
+    pub description: String,
+    pub status: ProductStatus,
+    pub vendor: String,
+    pub product_type: String,
+    pub tags: Vec<String>,
+    pub options: Vec<ProductOption>,
+    pub variants: Vec<Variant>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Validate, ToSchema)]
+pub struct OptionInput {
+    #[validate(length(min = 1, max = 64))]
+    pub name: String,
+    #[validate(length(min = 1, max = 100))]
+    pub values: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Validate, ToSchema)]
+pub struct VariantInput {
+    #[validate(length(max = 255))]
+    pub title: Option<String>,
+    #[validate(length(min = 1, max = 128))]
+    pub sku: Option<String>,
+    pub barcode: Option<String>,
+    #[validate(range(min = 0))]
+    pub price_minor: i64,
+    #[validate(range(min = 0))]
+    pub compare_at_minor: Option<i64>,
+    #[serde(default)]
+    #[validate(range(min = 0))]
+    pub weight_g: i32,
+    /// One value per product option, in option order.
+    #[serde(default)]
+    pub options: Vec<String>,
+    /// Initial stock at the default location.
+    #[serde(default)]
+    pub inventory_quantity: i32,
+    #[serde(default = "yes")]
+    pub track_inventory: bool,
+    #[serde(default)]
+    pub allow_backorder: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize, Validate, ToSchema)]
+pub struct ProductInput {
+    /// URL handle; derived from title when omitted.
+    #[validate(length(min = 1, max = 255))]
+    pub handle: Option<String>,
+    #[validate(length(min = 1, max = 255))]
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub status: ProductStatus,
+    #[serde(default)]
+    pub vendor: String,
+    #[serde(default)]
+    pub product_type: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    #[validate(length(max = 3), nested)]
+    pub options: Vec<OptionInput>,
+    #[validate(length(min = 1, max = 100), nested)]
+    pub variants: Vec<VariantInput>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Validate, ToSchema)]
+pub struct ProductPatch {
+    #[validate(length(min = 1, max = 255))]
+    pub handle: Option<String>,
+    #[validate(length(min = 1, max = 255))]
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub status: Option<ProductStatus>,
+    pub vendor: Option<String>,
+    pub product_type: Option<String>,
+    pub tags: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Validate, ToSchema)]
+pub struct VariantPatch {
+    pub title: Option<String>,
+    pub sku: Option<String>,
+    pub barcode: Option<String>,
+    #[validate(range(min = 0))]
+    pub price_minor: Option<i64>,
+    /// `0` clears the compare-at price.
+    #[validate(range(min = 0))]
+    pub compare_at_minor: Option<i64>,
+    #[validate(range(min = 0))]
+    pub weight_g: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow, ToSchema)]
+pub struct Collection {
+    pub id: Uuid,
+    pub handle: String,
+    pub title: String,
+    pub description: String,
+    pub published: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Deserialize, Validate, ToSchema)]
+pub struct CollectionInput {
+    #[validate(length(min = 1, max = 255))]
+    pub handle: Option<String>,
+    #[validate(length(min = 1, max = 255))]
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub published: bool,
+}
+
+/// Keyset page: `after` = last seen id (uuid v7 → creation order).
+#[derive(Debug, Clone, Default, Deserialize, utoipa::IntoParams)]
+pub struct ProductQuery {
+    pub limit: Option<i64>,
+    pub after: Option<Uuid>,
+    pub status: Option<ProductStatus>,
+    /// Case-insensitive title substring.
+    pub q: Option<String>,
+    /// Collection handle.
+    pub collection: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    /// Pass as `after` for the next page; `null` at the end.
+    pub next: Option<Uuid>,
+}
