@@ -118,6 +118,10 @@ shops with no rates ship free. Cart JSON adds `weight_g`, `shipping_rate`, `tax_
   and `DELETE /carts/{id}/gift_cards/{gift_card_id}`. Unknown or ineligible → 422 with the reason.
 - Admin: `/discount_codes` (GET, POST, `GET|PUT|DELETE /{id}`); `/gift_cards` (GET, POST → `code` shown once,
   `GET /{id}` with ledger, `PATCH /{id} {active}`, `POST /{id}/adjustments {amount_minor, note}`).
+- Product-scoped codes: `product_ids: [uuid]` (admin create/update; empty = whole cart, unknown id → 422). The code
+  then prices only those products' lines (min subtotal too); no such line → not applicable ("applies to no item in
+  the cart"). Fixed value = one unit's price ⇒ one unit free, the rest of the cart paid (App4.Dog giveaway,
+  `docs/app4dog-giveaway.md`; cases `crates/discount/tests/fixtures/eligible_cases.json`).
 - Pricing order **discount → shipping → tax**: shipping tiers / free-over and tax use `subtotal − discount`.
   Percentage = basis points, rounded down; fixed is capped at the subtotal. Cases:
   `crates/discount/tests/fixtures/amount_cases.json`, `crates/api/tests/fixtures/promo.json`.
@@ -125,7 +129,8 @@ shops with no rates ship free. Cart JSON adds `weight_g`, `shipping_rate`, `tax_
   `gift_cards: [{id, last4, balance, amount, message}]`, `totals.gift_cards`, `totals.due` (= total − gift cards).
 - Checkout (one tx): a code that no longer applies → 409; `UPDATE … usage_count + 1 WHERE usage_count < usage_limit`
   row-locks the code so concurrent checkouts never exceed the limit (loser 409); once-per-customer = unique
-  `(discount_id, customer email)`. Gift cards are debited under row lock (a card spent concurrently covers less;
+  `(discount_id, email_key(email))` (canonical: case, `+tag`, Gmail dots); `once_per_address` = unique
+  `(discount_id, address_key(shipping address))`. Gift cards are debited under row lock (a card spent concurrently covers less;
   never overspent) and recorded as one `captured` payment (`gift_card:<last4>`), so Stripe `amount_due` is the rest.
   Cancelling (or expiring) an order credits gift card debits back (ledger `refund`) and records the refund, and
   gives the discount use back (redemption deleted, `usage_count − 1`, once-per-customer slot freed).
@@ -200,6 +205,6 @@ just openapi                            # openapi.json for frontend client gener
 
 ## Not yet (see plan §3/§7)
 
-Automatic/BOGO/product-scoped discounts, stacking, gift card purchase as a product, claiming guest orders after email verification,
+Automatic/BOGO discounts, stacking, gift card purchase as a product, claiming guest orders after email verification,
 a shared (cross-replica) rate limiter, carrier-calculated rates + handling fees, tax-inclusive pricing/exemptions, partial fulfillments + refunds tables, media reorder/alt edit + orphan sweep, search ranking/facets, outgoing webhooks (outbox is in place),
 cancellation email, mail retry backoff, staff user management endpoints.
