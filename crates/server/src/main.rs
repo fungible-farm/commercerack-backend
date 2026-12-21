@@ -132,7 +132,11 @@ async fn main() -> anyhow::Result<()> {
             let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
             tracing::info!(addr = %cfg.bind, "listening");
             let payments = payments(&pool)?;
-            let state = AppState::new(pool, cfg).context("media store (CRK_MEDIA_STORE)")?;
+            let (oidc, entra) = sso(&cfg)?;
+            let state = AppState::new(pool, cfg)
+                .context("media store (CRK_MEDIA_STORE)")?
+                .with_oidc(oidc)
+                .with_entra(entra);
             // ConnectInfo: client IP for rate limits (or X-Forwarded-For with CRK_TRUSTED_PROXY_HOPS)
             axum::serve(
                 listener,
@@ -185,4 +189,26 @@ async fn shutdown() {
         _ = tokio::signal::ctrl_c() => {}
         () = term => {}
     }
+}
+
+/// Customer SSO (Zitadel, `CRK_OIDC_*`) and staff SSO (Entra ID, `CRK_ENTRA_*`); each off when its issuer is unset.
+fn sso(
+    cfg: &Config,
+) -> anyhow::Result<(
+    Option<commercerack_auth::oidc::Verifier>,
+    Option<commercerack_auth::entra::Entra>,
+)> {
+    let oidc =
+        commercerack_auth::oidc::OidcConfig::from_parts(&cfg.oidc_issuer, &cfg.oidc_audiences)
+            .context("CRK_OIDC_ISSUER / CRK_OIDC_AUDIENCES")?
+            .map(commercerack_auth::oidc::Verifier::new)
+            .transpose()
+            .context("oidc verifier")?;
+    let entra = commercerack_auth::entra::Entra::from_parts(
+        &cfg.entra_issuer,
+        &cfg.entra_audiences,
+        &cfg.entra_group_roles,
+    )
+    .context("CRK_ENTRA_ISSUER / CRK_ENTRA_AUDIENCES / CRK_ENTRA_GROUP_ROLES")?;
+    Ok((oidc, entra))
 }

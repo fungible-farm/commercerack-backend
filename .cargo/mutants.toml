@@ -11,7 +11,9 @@ exclude_globs = [
     "crates/core/src/config.rs",
 ]
 # Skip trivial serde/Display-ish fns that mutate into noise.
-exclude_re = ["impl Debug", "<impl Serialize", "<impl Deserialize"]
+# Equivalent mutant: `elapsed() < min_refresh` vs `<=` differ only when elapsed equals the window to the
+# nanosecond (wall clock; not observable in a test without a fake clock).
+exclude_re = ["impl Debug", "<impl Serialize", "<impl Deserialize", "replace < with <= in Verifier::recently_fetched"]
 timeout_multiplier = 3.0
 # workspace + DB runs (mutants-diff) exceed the auto timeout derived from a warm baseline
 minimum_test_timeout = 120
