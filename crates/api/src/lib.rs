@@ -33,6 +33,8 @@ pub struct AppState {
     pub cfg: Arc<Config>,
     pub media: commercerack_media::Store,
     pub limits: Arc<limit::Limits>,
+    /// Customer SSO token verifier (Zitadel); `None` → OIDC login off.
+    pub oidc: Option<Arc<commercerack_auth::oidc::Verifier>>,
 }
 
 impl AppState {
@@ -47,7 +49,15 @@ impl AppState {
             limits: Arc::new(limit::Limits::new(&cfg)),
             cfg: Arc::new(cfg),
             media,
+            oidc: None,
         })
+    }
+
+    /// Enable OIDC customer login (`POST /storefront/api/v1/auth/oidc`).
+    #[must_use]
+    pub fn with_oidc(mut self, v: Option<commercerack_auth::oidc::Verifier>) -> Self {
+        self.oidc = v.map(Arc::new);
+        self
     }
 }
 

@@ -1,0 +1,133 @@
+# Customer SSO with Zitadel (OIDC)
+
+One login across every App4.Dog property: `app4.dog`, `shop.app4.dog`, `sh0p.app4.dog` and the Godot game.
+Zitadel (`PromptExecution/infrastructure/terraform/app4dog-zitadel`) **authenticates**; this backend maps the
+Zitadel user to a customer per shop and issues its normal `crk_` session. Consistent with the Apple plan
+(docs/apple-advanced-commerce.md, Q25): Zitadel = authN, our services = authZ.
+
+## Before this change
+
+- Customers: email + password (argon2id) per shop, `POST /storefront/api/v1/auth/login` → opaque `crk_` bearer
+  (sha256 at rest, `sessions` table, `CRK_SESSION_TTL_HOURS`). Guests: no account, the cart id is the capability.
+- Staff: email + password per shop or admin API keys; RBAC staff < admin < owner.
+- No OIDC, JWT, JWKS or cookies anywhere. So: Zitadel was **not** supported.
+
+## Flow
+
+```mermaid
+sequenceDiagram
+    participant C as Client (web / Godot)
+    participant Z as Zitadel (auth.app4.dog)
+    participant B as commercerack API
+    C->>Z: auth code + PKCE (web) / device grant (Godot)
+    Note over Z: Zitadel session cookie on ITS domain = SSO for every app
+    Z-->>C: access_token (JWT)
+    C->>B: POST /storefront/api/v1/auth/oidc {access_token}<br/>X-Shop-Domain: shop.app4.dog
+    B->>Z: discovery + JWKS (cached), userinfo if no email claim
+    B-->>C: {token: crk_…, customer}
+    C->>B: Authorization: Bearer crk_… (all storefront calls)
+```
+
+- **No shared cookie domain is needed.** SSO lives in Zitadel's own session cookie; each property (and the game)
+  runs its own OIDC client against it and gets a silent login (`prompt=none`) once the user signed in anywhere.
+  The API stays bearer-only, so there is no `.app4.dog` cookie, no CSRF surface, and CORS stays as configured.
+- Verification (`commercerack_auth::oidc`, crate `jsonwebtoken` 12, RustCrypto backend): signature against the
+  IdP JWKS (asymmetric algs only, unknown `kid` → one refetch, throttled 30 s), `iss`, `aud`, `exp`, `nbf`.
+  Discovery is lazy: the API starts even when Zitadel is down (then `/auth/oidc` → 500).
+- Profile: email / `email_verified` / names from the token, else from userinfo (whose `sub` must match).
+
+## Account model (per shop)
+
+`customer_identities (shop_id, issuer, subject) → customer_id`, tenant RLS like every shop table.
+
+| Case | Result |
+|---|---|
+| Login already linked in this shop | that customer |
+| Not linked, IdP says email **verified** | the shop's guest record for that email becomes the account (its guest orders follow), else a new customer |
+| Not linked, email unverified or missing | 422, nothing created |
+| Request also carries a valid customer `crk_` bearer | links the SSO login to **that** (password) account; already linked elsewhere → 409 |
+| Password account with the same email | **never** auto-linked: its email was never verified, so whoever registered it could otherwise read the SSO user's orders. The owner links it explicitly (row above) |
+
+The same Zitadel user is a **separate customer in each shop** (shops are tenants). Cross-shop views (e.g. one
+order history over shop + sh0p) belong in reporting, keyed by `(issuer, subject)`.
+
+Guests are unchanged: carts stay reachable by cart id; checkout without login still works.
+
+⚠️ Once a guest record is linked, later **anonymous** checkouts with that email also land on it (they did
+before, on the guest record). The verified owner sees them; nobody else can.
+
+## Config
+
+| Env | Example |
+|---|---|
+| `CRK_OIDC_ISSUER` | `https://auth.app4.dog` (exactly the discovery `issuer`; trailing slash matters) |
+| `CRK_OIDC_AUDIENCES` | `<zitadel project id>` (comma-separated; any match passes) |
+
+## Zitadel setup (terraform, provider `zitadel/zitadel`)
+
+One project "app4dog-commerce", one app per client type. **Access token type must be JWT**: an opaque token can
+not be audience-checked locally, and userinfo alone accepts tokens minted for *any* client of the instance.
+
+```hcl
+resource "zitadel_application_oidc" "shop_web" {      # app4.dog, shop.app4.dog, sh0p.app4.dog
+  org_id                    = zitadel_org.app4dog.id
+  project_id                = zitadel_project.commerce.id
+  name                      = "shop-web"
+  app_type                  = "OIDC_APP_TYPE_USER_AGENT"
+  auth_method_type          = "OIDC_AUTH_METHOD_TYPE_NONE"        # PKCE, public client
+  response_types            = ["OIDC_RESPONSE_TYPE_CODE"]
+  grant_types               = ["OIDC_GRANT_TYPE_AUTHORIZATION_CODE", "OIDC_GRANT_TYPE_REFRESH_TOKEN"]
+  redirect_uris             = ["https://shop.app4.dog/auth/callback", "https://sh0p.app4.dog/auth/callback", "https://app4.dog/auth/callback"]
+  post_logout_redirect_uris = ["https://shop.app4.dog/", "https://sh0p.app4.dog/", "https://app4.dog/"]
+  access_token_type         = "OIDC_TOKEN_TYPE_JWT"
+  access_token_role_assertion = false
+}
+
+resource "zitadel_application_oidc" "godot" {          # in-game client
+  org_id           = zitadel_org.app4dog.id
+  project_id       = zitadel_project.commerce.id
+  name             = "godot"
+  app_type         = "OIDC_APP_TYPE_NATIVE"
+  auth_method_type = "OIDC_AUTH_METHOD_TYPE_NONE"
+  response_types   = ["OIDC_RESPONSE_TYPE_CODE"]
+  grant_types      = ["OIDC_GRANT_TYPE_DEVICE_CODE", "OIDC_GRANT_TYPE_AUTHORIZATION_CODE", "OIDC_GRANT_TYPE_REFRESH_TOKEN"]
+  redirect_uris    = ["http://127.0.0.1/callback"]                 # loopback PKCE (desktop); RFC 8252 any port
+  access_token_type = "OIDC_TOKEN_TYPE_JWT"
+}
+```
+
+Clients request scopes `openid email profile urn:zitadel:iam:org:project:id:<project id>:aud` so the project id
+is in `aud` (= `CRK_OIDC_AUDIENCES`).
+
+## Clients
+
+- **Web** (anycommerce, app4.dog): any certified OIDC SPA library (e.g. `oidc-client-ts`), PKCE, then
+  `POST /storefront/api/v1/auth/oidc`. Keep the `crk_` token as today. Refresh: re-exchange a fresh access
+  token when the `crk_` session expires (`CRK_SESSION_TTL_HOURS`).
+- **Godot**: device grant (TV/console UX, no browser in the game) or loopback PKCE (desktop). Device grant:
+
+```gdscript
+# 1. POST {issuer}/oauth/v2/device_authorization  client_id=<godot app>&scope=openid email profile urn:zitadel:iam:org:project:id:<pid>:aud
+#    → {device_code, user_code, verification_uri_complete, interval}; show user_code / QR of verification_uri_complete
+# 2. poll POST {issuer}/oauth/v2/token  grant_type=urn:ietf:params:oauth:grant-type:device_code&device_code=…&client_id=…
+#    every `interval` s until 200 (authorization_pending / slow_down → keep polling)
+# 3. POST https://shop.app4.dog/storefront/api/v1/auth/oidc {"access_token": …} → crk_ token for shop calls
+```
+
+  On iOS/Android use the system browser session (ASWebAuthenticationSession / Custom Tabs) for PKCE: it shares
+  the Zitadel cookie with Safari/Chrome, so a user signed in on app4.dog is signed in to the game too.
+- **Logout**: `POST /auth/logout` revokes the `crk_` session; global logout = Zitadel `end_session_endpoint`.
+  A Zitadel-side block/revocation stops new exchanges; existing `crk_` sessions run to their TTL (set it short
+  for SSO-heavy shops, or follow-up: Zitadel Actions → revoke webhook).
+
+## Tests
+
+`just sso-test`: `crates/auth/tests/oidc.rs` (mock IdP: claims vs userinfo, sub mismatch, revoked, wrong
+aud/iss, expired, nbf, forged signature, unknown kid, HS256, key rotation, discovery issuer mismatch, IdP down)
+and `crates/api/tests/sso.rs` (Postgres: per-shop customers, guest adoption, no password auto-link, explicit
+linking + 409, unverified 422, disabled 404). Keys in `crates/auth/tests/fixtures/test-only-*.pem` are throwaway.
+
+## Not yet
+
+Staff SSO (map Zitadel project roles → `staff_users`), accepting Zitadel JWTs directly as storefront bearer (no
+exchange), revocation webhook, per-shop issuers (today: one issuer for the deployment).

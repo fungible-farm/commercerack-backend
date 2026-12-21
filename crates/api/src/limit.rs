@@ -177,6 +177,13 @@ impl Limits {
             .insert(pair_key(&account_key(scope, email), ip), Instant::now());
     }
 
+    /// SSO token exchange from `ip`: per-IP cap only. There is no password to guess (a forged token
+    /// fails the signature check), and a per-account bucket keyed before verification would be shared
+    /// by every SSO user.
+    pub fn sso(&self, ip: &ClientIp) -> Result<(), Error> {
+        check(self.login_ip.as_ref(), ip.0.clone())
+    }
+
     /// One discount / gift card code attempt from `ip`.
     pub fn code(&self, ip: &ClientIp) -> Result<(), Error> {
         check(self.codes_ip.as_ref(), ip.0.clone())
