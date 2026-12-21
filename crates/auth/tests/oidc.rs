@@ -244,3 +244,26 @@ async fn idp_down_is_internal_not_unauthorized() {
     let r = v.verify(&sign(IDP_KEY, "k1", &c)).await;
     assert!(matches!(r, Err(Error::Internal(_))), "{r:?}");
 }
+
+#[tokio::test]
+async fn token_without_kid_only_with_a_single_key() {
+    let no_kid = |idp: &Idp| {
+        let mut c = idp.claims("u6");
+        c["email"] = json!("n@k.id");
+        encode(
+            &Header::new(Algorithm::RS256),
+            &c,
+            &EncodingKey::from_rsa_pem(IDP_KEY.as_bytes()).expect("pem"),
+        )
+        .expect("sign")
+    };
+    let one = Idp::start(JWKS).await;
+    one.verifier()
+        .verify(&no_kid(&one))
+        .await
+        .expect("single key: unambiguous");
+    // two keys: which one is meant is ambiguous → reject rather than guess
+    let two = Idp::start(JWKS_ROTATED).await;
+    let r = two.verifier().verify(&no_kid(&two)).await;
+    assert!(matches!(r, Err(Error::Unauthorized)), "{r:?}");
+}
