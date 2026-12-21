@@ -221,6 +221,50 @@ async fn key_rotation_refetches_jwks() {
     v.verify(&k2).await.expect("k2 after rotation");
 }
 
+/// Review round 4 F3: the key set expires. A key the IdP removed from its JWKS (compromise response, key
+/// roll) is no longer trusted once the cached set is older than the max age, without a restart; a fresh
+/// set is used as is, and an IdP outage past the max age fails closed (503-ish `Internal`).
+#[tokio::test]
+async fn removed_jwks_key_is_dropped_after_max_age() {
+    use std::time::Duration;
+    let idp = Idp::start(JWKS_ROTATED).await; // k1 + k2
+    let mut c = idp.claims("u6");
+    c["email"] = json!("r@o.t");
+    let (k1, k2) = (sign(IDP_KEY, "k1", &c), sign(OTHER_KEY, "k2", &c));
+    let only_k2 = {
+        let mut set: Value = serde_json::from_str(JWKS_ROTATED).expect("jwks");
+        set["keys"]
+            .as_array_mut()
+            .expect("keys")
+            .retain(|k| k["kid"] == "k2");
+        set.to_string()
+    };
+
+    // within the max age the cached set is used as is (no refetch per token)
+    let cached = idp.verifier();
+    cached.verify(&k1).await.expect("k1");
+    idp.jwks(&only_k2).await;
+    cached.verify(&k1).await.expect("k1 still cached (default max age)");
+
+    // past the max age: refetched, k1 is gone, k2 verifies
+    idp.jwks(JWKS_ROTATED).await;
+    let v = idp
+        .verifier()
+        .with_jwks_min_refresh(Duration::ZERO)
+        .with_jwks_max_age(Duration::ZERO);
+    v.verify(&k1).await.expect("k1 before removal");
+    idp.jwks(&only_k2).await;
+    assert!(
+        matches!(v.verify(&k1).await, Err(Error::Unauthorized)),
+        "removed key no longer trusted"
+    );
+    v.verify(&k2).await.expect("k2");
+
+    // IdP down past the max age: fail closed, not on the stale set
+    idp.server.reset().await;
+    assert!(matches!(v.verify(&k2).await, Err(Error::Internal(_))));
+}
+
 #[tokio::test]
 async fn discovery_issuer_mismatch_is_config_error() {
     let idp = Idp::start(JWKS).await;

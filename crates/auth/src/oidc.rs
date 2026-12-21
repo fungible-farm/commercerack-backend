@@ -23,6 +23,9 @@ use tokio::sync::{OnceCell, RwLock};
 
 /// Minimum gap between JWKS refetches triggered by an unknown `kid` (stops token-spray refetch storms).
 const JWKS_MIN_REFRESH: Duration = Duration::from_secs(30);
+/// Max age of the cached key set (review round 4 F3): after it the set is refetched and replaced, so a key
+/// the IdP removed stops verifying within this time, without a restart.
+const JWKS_MAX_AGE: Duration = Duration::from_secs(3600);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Asymmetric only: an HS* token would let anyone holding a JWK "secret" forge identities.
 const ALLOWED: [Algorithm; 7] = [
@@ -127,17 +130,32 @@ fn lenient_bool<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error
 
 struct Keys {
     set: JwkSet,
+    /// Last successful fetch.
     fetched: Option<Instant>,
+    /// Last fetch attempt (successful or not): the refetch throttle.
+    attempted: Option<Instant>,
 }
 
-/// Verifies IdP access tokens. Discovery is lazy (startup never depends on the IdP); JWKS is cached and
-/// refetched on an unknown `kid` (key rotation), at most every [`JWKS_MIN_REFRESH`].
+/// Verifies IdP access tokens. Discovery is lazy (startup never depends on the IdP). The JWKS is cached
+/// for at most [`JWKS_MAX_AGE`] (then refetched and replaced: removed keys are dropped; IdP unreachable
+/// then = `Internal`, fail closed) and refetched early on an unknown `kid` (key rotation); fetches are at
+/// most every [`JWKS_MIN_REFRESH`].
 pub struct Verifier {
     cfg: OidcConfig,
     http: reqwest::Client,
     meta: OnceCell<Discovery>,
     keys: RwLock<Keys>,
     min_refresh: Duration,
+    max_age: Duration,
+}
+
+/// The JWK for `kid`; without a `kid` only an unambiguous single-key set.
+fn pick(set: &JwkSet, kid: Option<&str>) -> Option<Jwk> {
+    match kid {
+        Some(k) => set.find(k).cloned(),
+        None if set.keys.len() == 1 => set.keys.first().cloned(),
+        None => None,
+    }
 }
 
 fn upstream(e: impl std::fmt::Display) -> Error {
@@ -163,9 +181,18 @@ impl Verifier {
             keys: RwLock::new(Keys {
                 set: JwkSet { keys: vec![] },
                 fetched: None,
+                attempted: None,
             }),
             min_refresh: JWKS_MIN_REFRESH,
+            max_age: JWKS_MAX_AGE,
         })
+    }
+
+    /// Override the key-set max age (tests; default 1h).
+    #[must_use]
+    pub fn with_jwks_max_age(mut self, d: Duration) -> Self {
+        self.max_age = d;
+        self
     }
 
     /// Override the unknown-`kid` refetch throttle (tests; default 30s).
@@ -209,37 +236,46 @@ impl Verifier {
             .await
     }
 
+    /// The cached set may be used: fetched within the max age (never shorter than the refetch throttle).
+    fn is_fresh(&self, keys: &Keys) -> bool {
+        keys.fetched
+            .is_some_and(|t| t.elapsed() < self.max_age.max(self.min_refresh))
+    }
+
     /// Refetch throttle; checked before and again under the write lock (a concurrent miss may have
     /// just refetched).
-    fn recently_fetched(&self, keys: &Keys) -> bool {
-        keys.fetched.is_some_and(|t| t.elapsed() < self.min_refresh)
+    fn recently_attempted(&self, keys: &Keys) -> bool {
+        keys.attempted
+            .is_some_and(|t| t.elapsed() < self.min_refresh)
+    }
+
+    /// Without fetching: the key, `Err` when the answer is final, `Ok(None)` when a fetch is due.
+    fn cached(&self, keys: &Keys, kid: Option<&str>) -> Result<Option<Jwk>, Error> {
+        let fresh = self.is_fresh(keys);
+        if fresh && let Some(k) = pick(&keys.set, kid) {
+            return Ok(Some(k));
+        }
+        if self.recently_attempted(keys) {
+            // fresh set without this kid: unknown key; stale set after a failed fetch: IdP down
+            return Err(if fresh {
+                Error::Unauthorized
+            } else {
+                Error::Internal("identity provider unavailable".into())
+            });
+        }
+        Ok(None)
     }
 
     async fn key(&self, kid: Option<&str>) -> Result<Jwk, Error> {
-        let pick = |set: &JwkSet| -> Option<Jwk> {
-            match kid {
-                Some(k) => set.find(k).cloned(),
-                None if set.keys.len() == 1 => set.keys.first().cloned(),
-                None => None,
-            }
-        };
-        {
-            let keys = self.keys.read().await;
-            if let Some(k) = pick(&keys.set) {
-                return Ok(k);
-            }
-            if self.recently_fetched(&keys) {
-                return Err(Error::Unauthorized);
-            }
+        if let Some(k) = self.cached(&*self.keys.read().await, kid)? {
+            return Ok(k);
         }
         let mut keys = self.keys.write().await;
         // another task may have refreshed while we waited for the lock
-        if let Some(k) = pick(&keys.set) {
+        if let Some(k) = self.cached(&keys, kid)? {
             return Ok(k);
         }
-        if self.recently_fetched(&keys) {
-            return Err(Error::Unauthorized);
-        }
+        keys.attempted = Some(Instant::now());
         let uri = &self.meta().await?.jwks_uri;
         let set: JwkSet = self
             .http
@@ -251,11 +287,10 @@ impl Verifier {
             .json()
             .await
             .map_err(upstream)?;
-        *keys = Keys {
-            set,
-            fetched: Some(Instant::now()),
-        };
-        pick(&keys.set).ok_or(Error::Unauthorized)
+        // replaced, not merged: keys absent from the latest set are no longer trusted
+        keys.set = set;
+        keys.fetched = keys.attempted;
+        pick(&keys.set, kid).ok_or(Error::Unauthorized)
     }
 
     /// Verify `token` and resolve the user's profile. Any token defect → `Unauthorized`;
