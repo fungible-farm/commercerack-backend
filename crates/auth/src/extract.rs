@@ -2,7 +2,8 @@
 //!
 //! - `Shop`: tenant from `X-Shop-Domain` header, else `Host` (port stripped), via `shop_domains`.
 //! - `Staff`: admin principal from `Authorization: Bearer` (staff session or API key).
-//! - `Customer` / `MaybeCustomer`: storefront principal; token's shop must equal the request's `Shop`.
+//! - `Customer` / `MaybeCustomer`: storefront principal; a `crk_` session token (its shop must equal the
+//!   request's `Shop`) or, with OIDC on, the IdP (Zitadel) access token itself (docs/zitadel-sso.md).
 
 use axum::extract::{FromRef, FromRequestParts};
 use axum::http::request::Parts;
@@ -10,8 +11,66 @@ use commercerack_core::{Currency, Error, Id, money::parse_currency};
 use commercerack_db::DbResultExt;
 use sqlx::PgPool;
 
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
 use crate::Role;
+use crate::oidc::{Identity, Verifier};
 use crate::token::{self, Kind};
+
+/// Links a first-seen IdP identity to this shop's customer. Implemented by the API with
+/// `commercerack_customer::sign_in_oidc` (auth cannot depend on the customer crate).
+pub trait IdentityLinker: Send + Sync {
+    fn link<'a>(
+        &'a self,
+        pool: &'a PgPool,
+        shop_id: Id,
+        id: &'a Identity,
+    ) -> Pin<Box<dyn Future<Output = Result<Id, Error>> + Send + 'a>>;
+}
+
+/// OIDC bearer support for the storefront extractors; state provides `Option<OidcBearer>` (`None` = off).
+#[derive(Clone)]
+pub struct OidcBearer {
+    pub verifier: Arc<Verifier>,
+    pub linker: Arc<dyn IdentityLinker>,
+}
+
+#[derive(serde::Deserialize)]
+struct Sub {
+    sub: String,
+}
+
+/// Customer for an IdP access token used directly as the storefront bearer. Hot path: signature +
+/// claims (cached JWKS) and one indexed lookup; the IdP (userinfo) is only asked on first sight.
+async fn customer_from_idp_token(
+    pool: &PgPool,
+    o: &OidcBearer,
+    shop_id: Id,
+    t: &str,
+) -> Result<Id, Error> {
+    let Sub { sub } = o.verifier.verify_claims(t).await?;
+    let issuer = &o.verifier.config().issuer;
+    let mut tx = commercerack_db::tenant_tx(pool, shop_id).await.db()?;
+    let linked: Option<Id> = sqlx::query_scalar(
+        "SELECT customer_id FROM customer_identities WHERE issuer = $1 AND subject = $2",
+    )
+    .bind(issuer)
+    .bind(&sub)
+    .fetch_optional(&mut *tx)
+    .await
+    .db()?;
+    tx.commit().await.db()?;
+    match linked {
+        Some(c) => Ok(c),
+        None => {
+            o.linker
+                .link(pool, shop_id, &o.verifier.verify(t).await?)
+                .await
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Shop {
@@ -175,6 +234,7 @@ impl<S> FromRequestParts<S> for MaybeCustomer
 where
     S: Send + Sync,
     PgPool: FromRef<S>,
+    Option<OidcBearer>: FromRef<S>,
 {
     type Rejection = Error;
 
@@ -187,6 +247,15 @@ where
             });
         };
         let pool = PgPool::from_ref(state);
+        if !t.starts_with("crk_") {
+            // not one of our tokens: an IdP access token, if OIDC is on
+            let o = Option::<OidcBearer>::from_ref(state).ok_or(Error::Unauthorized)?;
+            let cid = customer_from_idp_token(&pool, &o, shop.id, t).await?;
+            return Ok(MaybeCustomer {
+                shop,
+                customer_id: Some(cid),
+            });
+        }
         match token::lookup_session(&pool, t, Kind::Customer).await? {
             Some((shop_id, cid)) if shop_id == shop.id => Ok(MaybeCustomer {
                 shop,
@@ -201,6 +270,7 @@ impl<S> FromRequestParts<S> for Customer
 where
     S: Send + Sync,
     PgPool: FromRef<S>,
+    Option<OidcBearer>: FromRef<S>,
 {
     type Rejection = Error;
 

@@ -34,6 +34,7 @@ struct Inner {
     pool: PgPool,
     cfg: Config,
     stripe: Client,
+    oidc: Option<commercerack_auth::OidcBearer>,
 }
 
 /// Payments state; cheap to clone. Routers are returned with this state applied.
@@ -45,7 +46,30 @@ impl PaymentsState {
     /// Invalid Stripe client configuration.
     pub fn new(pool: PgPool, cfg: Config) -> Result<Self, stripe::StripeError> {
         let stripe = crate::stripe_client(&cfg)?;
-        Ok(Self(Arc::new(Inner { pool, cfg, stripe })))
+        Ok(Self(Arc::new(Inner {
+            pool,
+            cfg,
+            stripe,
+            oidc: None,
+        })))
+    }
+
+    /// Accept IdP (Zitadel) access tokens as the payer's bearer, like the storefront does.
+    #[must_use]
+    pub fn with_oidc(self, oidc: Option<commercerack_auth::OidcBearer>) -> Self {
+        let i = Arc::try_unwrap(self.0).unwrap_or_else(|a| Inner {
+            pool: a.pool.clone(),
+            cfg: a.cfg.clone(),
+            stripe: a.stripe.clone(),
+            oidc: a.oidc.clone(),
+        });
+        Self(Arc::new(Inner { oidc, ..i }))
+    }
+}
+
+impl FromRef<PaymentsState> for Option<commercerack_auth::OidcBearer> {
+    fn from_ref(s: &PaymentsState) -> Self {
+        s.0.oidc.clone()
     }
 }
 
