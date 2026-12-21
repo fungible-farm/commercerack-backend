@@ -29,8 +29,8 @@ Tooling: `just review-council` / `just gauntlet` (Claude Code headless, reports 
 `.github/workflows/review.yml` (dispatch-only since round 3; runs only if the `ANTHROPIC_API_KEY`
 secret exists): `41af79b`. Not run locally.
 
-Residual (from the reviews, not changed here): `crk_app` has DML on the non-RLS global tables (`sessions`,
-`api_keys`, `shops`, `stripe_events`); media decode allows 512 MiB per upload with no concurrency cap;
+Residual (from the reviews, not changed here): ~~`crk_app` has DML on the non-RLS global tables (`sessions`,
+`api_keys`, `shops`, `stripe_events`)~~ (fixed 2026-12-21, migration `20261221000000_harden_tenancy.sql`); media decode allows 512 MiB per upload with no concurrency cap;
 once-per-customer discounts are keyed on the typed email; rate limits are per process.
 
 ## 2026-12-14: round 2 (reviewed head `7e9291c`)

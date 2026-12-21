@@ -30,6 +30,8 @@ struct T {
     pool: PgPool,
     shop: Uuid,
     order: Uuid,
+    /// guest cart the order was placed from: the guest's capability to pay it
+    cart: Uuid,
 }
 
 fn cfg() -> Config {
@@ -78,14 +80,32 @@ async fn setup_with(pool: PgPool, cfg: Config) -> T {
         .execute(&pool)
         .await
         .expect("domain");
+    let (guest, cart) = (new_id(), Uuid::new_v4());
     exec(
         &pool,
-        "INSERT INTO orders (id, shop_id, number, email, currency, subtotal_minor, total_minor) \
-         VALUES ($1, $2, 1001, 'ada@x.test', 'USD', 1999, 1999)",
-        order,
+        "INSERT INTO customers (id, shop_id, email) VALUES ($1, $2, 'ada@x.test')",
+        guest,
         shop,
     )
     .await;
+    exec(
+        &pool,
+        "INSERT INTO carts (id, shop_id, email, currency, status) VALUES ($1, $2, 'ada@x.test', 'USD', 'completed')",
+        cart,
+        shop,
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO orders (id, shop_id, number, cart_id, customer_id, email, currency, subtotal_minor, total_minor) \
+         VALUES ($1, $2, 1001, $3, $4, 'ada@x.test', 'USD', 1999, 1999)",
+    )
+    .bind(order)
+    .bind(shop)
+    .bind(cart)
+    .bind(guest)
+    .execute(&pool)
+    .await
+    .expect("order");
     let intent = NewIntent {
         id: new_id(),
         shop_id: shop,
@@ -106,6 +126,7 @@ async fn setup_with(pool: PgPool, cfg: Config) -> T {
         pool,
         shop,
         order,
+        cart,
     }
 }
 
@@ -180,12 +201,20 @@ async fn send(app: &Router, req: Request<Body>) -> (StatusCode, Value) {
     (code, serde_json::from_slice(&body).unwrap_or(Value::Null))
 }
 
-fn intent_req(order: Uuid) -> Request<Body> {
-    Request::post("/storefront/api/v1/payments/intents")
+/// `POST /intents` with `body`, optionally signed in (`Authorization: Bearer`).
+fn intent_req_as(body: Value, bearer: Option<&str>) -> Request<Body> {
+    let mut r = Request::post("/storefront/api/v1/payments/intents")
         .header("content-type", "application/json")
-        .header("x-shop-domain", DOMAIN)
-        .body(Body::from(json!({ "order_id": order }).to_string()))
-        .expect("req")
+        .header("x-shop-domain", DOMAIN);
+    if let Some(b) = bearer {
+        r = r.header("authorization", format!("Bearer {b}"));
+    }
+    r.body(Body::from(body.to_string())).expect("req")
+}
+
+/// Guest pays `order` presenting the setup's cart id.
+fn intent_req(t: &T, order: Uuid) -> Request<Body> {
+    intent_req_as(json!({ "order_id": order, "cart_id": t.cart }), None)
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
@@ -292,6 +321,69 @@ async fn cumulative_refunds_become_order_increments(pool: PgPool) {
     assert_eq!(refunds, 1, "one ledger row per charge, upserted");
 }
 
+/// A correctly signed event the SDK cannot parse (API-version drift) must not 400-loop for 3 days.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn signed_but_unparseable_event_is_acked(pool: PgPool) {
+    let t = setup(pool).await;
+    let (s, _) = t
+        .hook(
+            &event(
+                "evt_drift",
+                "payment_intent.succeeded",
+                json!({ "id": 5, "object": "payment_intent" }),
+            ),
+            WHSEC,
+        )
+        .await;
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "authentic payload, unknown shape: ack + log"
+    );
+    let (s, _) = t
+        .hook(
+            &event("evt_x", "payment_intent.succeeded", pi(&t, "succeeded")),
+            "whsec_wrong",
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "bad signature still rejected");
+}
+
+/// Stripe may deliver refund totals out of order; an older (smaller) running total must not roll the ledger back.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn out_of_order_cumulative_refund_does_not_regress(pool: PgPool) {
+    let t = setup(pool).await;
+    t.hook(
+        &event("evt_1", "payment_intent.succeeded", pi(&t, "succeeded")),
+        WHSEC,
+    )
+    .await;
+    let mut c = object("charge");
+    c["payment_intent"] = json!(PI);
+    c["metadata"] = json!({ "shop_id": t.shop });
+    c["amount_refunded"] = json!(1500);
+    t.hook(&event("evt_b", "charge.refunded", c.clone()), WHSEC)
+        .await;
+    c["amount_refunded"] = json!(500); // older event, delivered late
+    t.hook(&event("evt_a", "charge.refunded", c.clone()), WHSEC)
+        .await;
+    assert_eq!(
+        t.order_fin().await,
+        ("partially_refunded".into(), 1999, 1500)
+    );
+    c["amount_refunded"] = json!(1999);
+    t.hook(&event("evt_c", "charge.refunded", c), WHSEC).await;
+    assert_eq!(t.order_fin().await, ("refunded".into(), 1999, 1999));
+    let amount: i64 =
+        sqlx::query_scalar("SELECT amount_minor FROM payment_transactions WHERE kind = 'refund'")
+            .fetch_one(&t.pool)
+            .await
+            .expect("amount");
+    assert_eq!(amount, 1999);
+}
+
 #[sqlx::test(migrator = "MIGRATOR")]
 #[ignore = "needs DATABASE_URL"]
 async fn lost_dispute_refunds_order(pool: PgPool) {
@@ -394,7 +486,7 @@ async fn config_exposes_only_publishable_key(pool: PgPool) {
 #[ignore = "needs DATABASE_URL"]
 async fn intent_is_tenant_scoped(pool: PgPool) {
     let t = setup(pool).await;
-    let (code, _) = send(&t.app, intent_req(new_id())).await;
+    let (code, _) = send(&t.app, intent_req(&t, new_id())).await;
     assert_eq!(code, StatusCode::NOT_FOUND, "unknown order");
     // another shop's order is invisible through RLS
     let other = new_id();
@@ -408,7 +500,7 @@ async fn intent_is_tenant_scoped(pool: PgPool) {
         other,
     )
     .await;
-    let (code, _) = send(&t.app, intent_req(theirs)).await;
+    let (code, _) = send(&t.app, intent_req(&t, theirs)).await;
     assert_eq!(code, StatusCode::NOT_FOUND);
     let _ = t.shop;
 }
@@ -440,7 +532,7 @@ async fn stripe_stub() -> wiremock::MockServer {
 async fn create_intent_charges_amount_due(pool: PgPool) {
     let stripe = stripe_stub().await;
     let t = setup_with(pool, cfg_at(&stripe.uri())).await;
-    let (code, body) = send(&t.app, intent_req(t.order)).await;
+    let (code, body) = send(&t.app, intent_req(&t, t.order)).await;
     assert_eq!(code, StatusCode::OK, "{body}");
     assert!(
         body["client_secret"]
@@ -462,7 +554,7 @@ async fn create_intent_charges_amount_due(pool: PgPool) {
         WHSEC,
     )
     .await;
-    let (code, _) = send(&t.app, intent_req(t.order)).await;
+    let (code, _) = send(&t.app, intent_req(&t, t.order)).await;
     assert_eq!(code, StatusCode::CONFLICT);
     assert_eq!(
         stripe.received_requests().await.expect("rec").len(),
@@ -485,7 +577,7 @@ async fn authorized_intent_blocks_a_second_intent(pool: PgPool) {
     .await
     .expect("status");
     assert_eq!(t.order_fin().await.0, "pending");
-    let (code, body) = send(&t.app, intent_req(t.order)).await;
+    let (code, body) = send(&t.app, intent_req(&t, t.order)).await;
     assert_eq!(code, StatusCode::CONFLICT, "{body}");
 }
 
@@ -904,4 +996,293 @@ async fn lost_dispute_only_reverses_what_the_order_took(pool: PgPool) {
         );
     }
     assert_eq!(anomalies(&t).await, vec![1999, 500]);
+}
+
+// ------------------------------------------------------------------ payments gaps before live money
+
+/// Re-price the setup order (and its intent `PI`) in `code`, total `minor` ISO minor units.
+async fn set_order_money(t: &T, code: &str, minor: i64) {
+    sqlx::query(
+        "UPDATE orders SET currency = $2, subtotal_minor = $3, total_minor = $3 WHERE id = $1",
+    )
+    .bind(t.order)
+    .bind(code)
+    .bind(minor)
+    .execute(&t.pool)
+    .await
+    .expect("order money");
+    sqlx::query(
+        "UPDATE payment_intents SET currency = $2, amount_minor = $3 WHERE stripe_intent_id = $1",
+    )
+    .bind(PI)
+    .bind(code)
+    .bind(minor)
+    .execute(&t.pool)
+    .await
+    .expect("intent money");
+}
+
+/// Gap 1: ISK/UGX are ISO zero-decimal but Stripe takes them ×100; sending ISO units charged 1/100.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn isk_is_charged_in_stripe_units(pool: PgPool) {
+    let stripe = stripe_stub().await;
+    let t = setup_with(pool, cfg_at(&stripe.uri())).await;
+    set_order_money(&t, "ISK", 5000).await; // 5 000 kr
+    let (code, body) = send(&t.app, intent_req(&t, t.order)).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["amount_minor"], 5000, "API reports order units");
+    let reqs = stripe.received_requests().await.expect("recorded");
+    let sent = &sent_forms(&reqs, "/v1/payment_intents")[0];
+    assert_eq!(sent["currency"], "isk");
+    assert_eq!(
+        sent["amount"], "500000",
+        "Stripe ISK is two-decimal: 5 000 kr → 500000"
+    );
+}
+
+/// Gap 1 (inbound): webhook amounts in Stripe ISK units map back to the order's ISO units.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn isk_webhook_amounts_map_to_order_units(pool: PgPool) {
+    let t = setup(pool).await;
+    set_order_money(&t, "ISK", 5000).await;
+    let mut o = pi(&t, "succeeded");
+    o["currency"] = json!("isk");
+    o["amount"] = json!(500_000);
+    o["amount_received"] = json!(500_000);
+    let (_, body) = t
+        .hook(&event("evt_1", "payment_intent.succeeded", o), WHSEC)
+        .await;
+    assert_eq!(
+        body["result"]["order_outcome"]["applied"]["paid_minor"], 5000,
+        "{body}"
+    );
+    assert_eq!(t.order_fin().await, ("paid".into(), 5000, 0));
+    let mut c = object("charge");
+    c["payment_intent"] = json!(PI);
+    c["metadata"] = json!({ "shop_id": t.shop });
+    c["currency"] = json!("isk");
+    c["amount_refunded"] = json!(100_000); // 1 000 kr
+    t.hook(&event("evt_2", "charge.refunded", c), WHSEC).await;
+    assert_eq!(
+        t.order_fin().await,
+        ("partially_refunded".into(), 5000, 1000)
+    );
+}
+
+/// Gap 1: three-decimal currencies (KWD, BHD, JOD, OMR, TND) were refused as "not supported by Stripe"
+/// (async-stripe-types has no variant for them). Exact multiples of 10 fils are charged as-is; anything
+/// Stripe cannot charge exactly is refused before any Stripe call, never rounded.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn kwd_is_charged_in_three_decimal_units(pool: PgPool) {
+    let stripe = stripe_stub().await;
+    let t = setup_with(pool, cfg_at(&stripe.uri())).await;
+    set_order_money(&t, "KWD", 5125).await;
+    let (code, body) = send(&t.app, intent_req(&t, t.order)).await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(
+        stripe.received_requests().await.expect("rec").is_empty(),
+        "refused before Stripe"
+    );
+    set_order_money(&t, "KWD", 5120).await; // 5.120 KWD
+    let (code, body) = send(&t.app, intent_req(&t, t.order)).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["currency"], "KWD");
+    let reqs = stripe.received_requests().await.expect("recorded");
+    let sent = &sent_forms(&reqs, "/v1/payment_intents")[0];
+    assert_eq!(sent["currency"], "kwd");
+    assert_eq!(sent["amount"], "5120");
+}
+
+fn refunded_charge(t: &T, total: i64) -> Value {
+    let mut c = object("charge");
+    c["payment_intent"] = json!(PI);
+    c["metadata"] = json!({ "shop_id": t.shop });
+    c["amount_refunded"] = json!(total);
+    c
+}
+
+/// Gap 2: `charge.refunded` delivered before `payment_intent.succeeded` (Stripe does not order webhooks).
+/// It used to hit a still-pending order, get rejected, and be consumed for good: the order later read
+/// `paid` with the refund lost. Now it is kept on the ledger as deferred and replayed after the capture.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn refund_before_capture_is_replayed_after_capture(pool: PgPool) {
+    let t = setup(pool).await;
+    let (code, body) = t
+        .hook(
+            &event("evt_r1", "charge.refunded", refunded_charge(&t, 500)),
+            WHSEC,
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["result"]["applied"], "deferred", "{body}");
+    assert_eq!(body["result"]["order_event"], Value::Null, "{body}");
+    assert_eq!(t.order_fin().await, ("pending".into(), 0, 0));
+    // a larger running total while still uncaptured: still deferred, baseline kept
+    let (_, body) = t
+        .hook(
+            &event("evt_r2", "charge.refunded", refunded_charge(&t, 700)),
+            WHSEC,
+        )
+        .await;
+    assert_eq!(body["result"]["applied"], "deferred", "{body}");
+    let (_, body) = t
+        .hook(
+            &event("evt_c", "payment_intent.succeeded", pi(&t, "succeeded")),
+            WHSEC,
+        )
+        .await;
+    assert_eq!(body["result"]["order_event"]["type"], "captured", "{body}");
+    assert_eq!(
+        body["result"]["replayed"][0]["event"],
+        json!({ "type": "refunded", "amount_minor": 700 }),
+        "{body}"
+    );
+    assert_eq!(
+        t.order_fin().await,
+        ("partially_refunded".into(), 1999, 700)
+    );
+    // redelivery of the same total after the replay: no double refund
+    let (_, body) = t
+        .hook(
+            &event("evt_r3", "charge.refunded", refunded_charge(&t, 700)),
+            WHSEC,
+        )
+        .await;
+    assert_eq!(body["result"]["order_event"], Value::Null, "{body}");
+    // and the next increment applies normally
+    t.hook(
+        &event("evt_r4", "charge.refunded", refunded_charge(&t, 1999)),
+        WHSEC,
+    )
+    .await;
+    assert_eq!(t.order_fin().await, ("refunded".into(), 1999, 1999));
+    let deferred: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM payment_transactions WHERE deferred_from_minor IS NOT NULL",
+    )
+    .fetch_one(&t.pool)
+    .await
+    .expect("n");
+    assert_eq!(deferred, 0);
+}
+
+/// Gap 2, manual capture: authorization → refund (early) → capture.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn refund_before_manual_capture_is_replayed(pool: PgPool) {
+    let t = setup(pool).await;
+    let mut auth = pi(&t, "requires_capture");
+    auth["capture_method"] = json!("manual");
+    auth["amount_capturable"] = json!(1999);
+    t.hook(
+        &event("evt_a", "payment_intent.amount_capturable_updated", auth),
+        WHSEC,
+    )
+    .await;
+    assert_eq!(t.order_fin().await.0, "authorized");
+    let (_, body) = t
+        .hook(
+            &event("evt_r", "charge.refunded", refunded_charge(&t, 1999)),
+            WHSEC,
+        )
+        .await;
+    assert_eq!(body["result"]["applied"], "deferred", "{body}");
+    assert_eq!(t.order_fin().await.0, "authorized");
+    let mut cap = pi(&t, "succeeded");
+    cap["capture_method"] = json!("manual");
+    t.hook(&event("evt_c", "payment_intent.succeeded", cap), WHSEC)
+        .await;
+    assert_eq!(t.order_fin().await, ("refunded".into(), 1999, 1999));
+}
+
+/// Gap 3: create_intent took any order id in the shop. Now: the signed-in customer who owns the
+/// order, or (guests) whoever holds the order's cart id, the same capability as `GET /carts/{id}/order`.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn create_intent_requires_the_order_owner(pool: PgPool) {
+    let stripe = stripe_stub().await;
+    let t = setup_with(pool, cfg_at(&stripe.uri())).await;
+    let ok = |c: StatusCode| assert_eq!(c, StatusCode::OK);
+    // guest order: id alone, wrong cart, or another order's cart → 404 (existence not revealed)
+    let (c, _) = send(&t.app, intent_req_as(json!({ "order_id": t.order }), None)).await;
+    assert_eq!(c, StatusCode::NOT_FOUND, "order id alone");
+    let (c, _) = send(
+        &t.app,
+        intent_req_as(
+            json!({ "order_id": t.order, "cart_id": Uuid::new_v4() }),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(c, StatusCode::NOT_FOUND, "wrong cart");
+    // registered customer with their own cart + order
+    let (alice, mallory) = (new_id(), new_id());
+    for (id, email) in [(alice, "alice@x.test"), (mallory, "mallory@x.test")] {
+        sqlx::query(
+            "INSERT INTO customers (id, shop_id, email, password_hash) VALUES ($1, $2, $3, 'x')",
+        )
+        .bind(id)
+        .bind(t.shop)
+        .bind(email)
+        .execute(&t.pool)
+        .await
+        .expect("customer");
+    }
+    let (a_cart, a_order) = (Uuid::new_v4(), new_id());
+    sqlx::query("INSERT INTO carts (id, shop_id, customer_id, currency, status) VALUES ($1, $2, $3, 'USD', 'completed')")
+        .bind(a_cart)
+        .bind(t.shop)
+        .bind(alice)
+        .execute(&t.pool)
+        .await
+        .expect("cart");
+    sqlx::query(
+        "INSERT INTO orders (id, shop_id, number, cart_id, customer_id, email, currency, subtotal_minor, total_minor) \
+         VALUES ($1, $2, 1002, $3, $4, 'alice@x.test', 'USD', 700, 700)",
+    )
+    .bind(a_order)
+    .bind(t.shop)
+    .bind(a_cart)
+    .bind(alice)
+    .execute(&t.pool)
+    .await
+    .expect("order");
+    let tok = |who| {
+        commercerack_auth::token::create_session(
+            &t.pool,
+            t.shop,
+            commercerack_auth::token::Kind::Customer,
+            who,
+            1,
+        )
+    };
+    let (a_tok, m_tok) = (tok(alice).await.expect("a"), tok(mallory).await.expect("m"));
+    let body = json!({ "order_id": a_order });
+    let (c, _) = send(&t.app, intent_req_as(body.clone(), None)).await;
+    assert_eq!(c, StatusCode::NOT_FOUND, "anonymous");
+    let (c, _) = send(&t.app, intent_req_as(body.clone(), Some(&m_tok))).await;
+    assert_eq!(c, StatusCode::NOT_FOUND, "another customer");
+    let with_cart = json!({ "order_id": a_order, "cart_id": a_cart });
+    let (c, _) = send(&t.app, intent_req_as(with_cart.clone(), Some(&m_tok))).await;
+    assert_eq!(
+        c,
+        StatusCode::NOT_FOUND,
+        "a customer-bound cart id is no capability for others"
+    );
+    let (c, _) = send(&t.app, intent_req_as(with_cart, None)).await;
+    assert_eq!(c, StatusCode::NOT_FOUND, "nor for anonymous callers");
+    assert!(
+        stripe.received_requests().await.expect("rec").is_empty(),
+        "no Stripe call yet"
+    );
+    let (c, body) = send(&t.app, intent_req_as(body, Some(&a_tok))).await;
+    ok(c);
+    assert_eq!(body["amount_minor"], 700, "{body}");
+    // guest with the cart capability
+    let (c, body) = send(&t.app, intent_req(&t, t.order)).await;
+    ok(c);
+    assert_eq!(body["amount_minor"], 1999, "{body}");
 }
