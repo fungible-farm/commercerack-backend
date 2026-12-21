@@ -1,0 +1,8 @@
+[
+  {"why": "unscoped code: whole cart", "products": [], "lines": [["a", 4900], ["b", 2500]], "want": 7400},
+  {"why": "scoped: only the toy's lines", "products": ["a"], "lines": [["a", 4900], ["b", 2500]], "want": 4900},
+  {"why": "scoped: several lines of the toy add up", "products": ["a"], "lines": [["a", 4900], ["a", 9800], ["b", 1]], "want": 14700},
+  {"why": "scoped: two entitled products", "products": ["a", "b"], "lines": [["a", 4900], ["b", 2500], ["c", 7]], "want": 7400},
+  {"why": "scoped: no matching line", "products": ["a"], "lines": [["b", 2500]], "want": 0},
+  {"why": "empty cart", "products": ["a"], "lines": [], "want": 0}
+]
