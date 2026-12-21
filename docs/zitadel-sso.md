@@ -38,6 +38,16 @@ sequenceDiagram
   Discovery is lazy: the API starts even when Zitadel is down (then `/auth/oidc` → 500).
 - Profile: email / `email_verified` / names from the token, else from userinfo (whose `sub` must match).
 
+## Zitadel token as the storefront bearer (no exchange)
+
+Every storefront and payments endpoint also accepts the Zitadel access token itself:
+`Authorization: Bearer <zitadel JWT>`. A bearer starting with `crk_` is a session; anything else is verified as
+an IdP token (when `CRK_OIDC_ISSUER` is set). The first request in a shop links the customer exactly like
+`/auth/oidc` (same rules below, incl. 422 for an unverified email); later requests cost a signature check
+(cached JWKS) and one indexed lookup, and never call Zitadel. Clients that already hold a fresh Zitadel token
+(Godot, app4.dog) can skip the exchange; `/auth/oidc` stays for clients that prefer a long-lived `crk_`
+session. ⚠️ A direct token is valid until its `exp` even after logout at Zitadel (revocation webhook: next PR).
+
 ## Account model (per shop)
 
 `customer_identities (shop_id, issuer, subject) → customer_id`, tenant RLS like every shop table.
@@ -131,5 +141,4 @@ linking + 409, unverified 422, disabled 404). Keys in `crates/auth/tests/fixture
 
 ## Not yet
 
-Accepting Zitadel JWTs directly as storefront bearer (no
-exchange), revocation webhook, per-shop issuers (today: one issuer for the deployment).
+Revocation webhook, per-shop issuers (today: one issuer for the deployment).
