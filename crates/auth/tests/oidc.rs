@@ -158,6 +158,63 @@ async fn revoked_at_idp_rejected() {
     assert!(matches!(r, Err(Error::Unauthorized)), "{r:?}");
 }
 
+/// Review round 4 F5: a validly signed token whose user cannot be linked (unverified email) used as the
+/// storefront bearer re-ran userinfo on every request. Userinfo answers are cached briefly: per subject
+/// (any token of that user) and, for a 401, per token.
+#[tokio::test]
+async fn userinfo_answers_are_cached_briefly() {
+    let idp = Idp::start(JWKS).await;
+    let tok = |sub: &str, n: i64| {
+        let mut c = idp.claims(sub);
+        c["jti"] = json!(n);
+        sign(IDP_KEY, "k1", &c)
+    };
+    let refused = tok("u8", 0);
+    Mock::given(method("GET"))
+        .and(path("/oidc/v1/userinfo"))
+        .and(header(
+            "authorization",
+            format!("Bearer {refused}").as_str(),
+        ))
+        .respond_with(ResponseTemplate::new(401))
+        .with_priority(1)
+        .mount(&idp.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/oidc/v1/userinfo"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"sub": "u7", "email": "u@n.v", "email_verified": false})),
+        )
+        .mount(&idp.server)
+        .await;
+    let calls = async || {
+        idp.server
+            .received_requests()
+            .await
+            .expect("recorded")
+            .iter()
+            .filter(|r| r.url.path() == "/oidc/v1/userinfo")
+            .count()
+    };
+    let v = idp.verifier();
+    for n in 0..3 {
+        let id = v.verify(&tok("u7", n)).await.expect("verify");
+        assert!(!id.email_verified);
+    }
+    assert_eq!(calls().await, 1, "one userinfo call per subject per TTL");
+    for _ in 0..3 {
+        assert!(matches!(v.verify(&refused).await, Err(Error::Unauthorized)));
+    }
+    assert_eq!(calls().await, 2, "a refused token is not re-asked");
+
+    // TTL zero: every verify asks again
+    let uncached = idp.verifier().with_userinfo_ttl(std::time::Duration::ZERO);
+    uncached.verify(&tok("u7", 10)).await.expect("verify");
+    uncached.verify(&tok("u7", 11)).await.expect("verify");
+    assert_eq!(calls().await, 4);
+}
+
 #[tokio::test]
 async fn bad_tokens_rejected() {
     let idp = Idp::start(JWKS).await;
@@ -244,7 +301,10 @@ async fn removed_jwks_key_is_dropped_after_max_age() {
     let cached = idp.verifier();
     cached.verify(&k1).await.expect("k1");
     idp.jwks(&only_k2).await;
-    cached.verify(&k1).await.expect("k1 still cached (default max age)");
+    cached
+        .verify(&k1)
+        .await
+        .expect("k1 still cached (default max age)");
 
     // past the max age: refetched, k1 is gone, k2 verifies
     idp.jwks(JWKS_ROTATED).await;
