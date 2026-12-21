@@ -132,7 +132,17 @@ async fn main() -> anyhow::Result<()> {
             let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
             tracing::info!(addr = %cfg.bind, "listening");
             let payments = payments(&pool)?;
-            let state = AppState::new(pool, cfg).context("media store (CRK_MEDIA_STORE)")?;
+            let oidc = commercerack_auth::oidc::OidcConfig::from_parts(
+                &cfg.oidc_issuer,
+                &cfg.oidc_audiences,
+            )
+            .context("CRK_OIDC_ISSUER / CRK_OIDC_AUDIENCES")?
+            .map(commercerack_auth::oidc::Verifier::new)
+            .transpose()
+            .context("oidc verifier")?;
+            let state = AppState::new(pool, cfg)
+                .context("media store (CRK_MEDIA_STORE)")?
+                .with_oidc(oidc);
             // ConnectInfo: client IP for rate limits (or X-Forwarded-For with CRK_TRUSTED_PROXY_HOPS)
             axum::serve(
                 listener,

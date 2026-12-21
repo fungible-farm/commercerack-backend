@@ -41,6 +41,11 @@ pub struct Config {
     /// Reverse proxies in front of the API that append to `X-Forwarded-For`. The rate-limit client IP
     /// is the N-th entry from the right (what the outermost trusted proxy saw); `0` = the TCP peer.
     pub trusted_proxy_hops: usize,
+    /// OIDC issuer for customer SSO (Zitadel), e.g. `https://auth.app4.dog`; empty → `POST
+    /// /storefront/api/v1/auth/oidc` is off (404). Must equal the IdP's advertised `issuer` exactly.
+    pub oidc_issuer: String,
+    /// Comma-separated accepted `aud` values (Zitadel project id / client ids); required with an issuer.
+    pub oidc_audiences: String,
 }
 
 impl Default for Config {
@@ -63,6 +68,8 @@ impl Default for Config {
             rate_login_account_global_per_min: 100,
             rate_codes_per_min: 20,
             trusted_proxy_hops: 0,
+            oidc_issuer: String::new(),
+            oidc_audiences: String::new(),
         }
     }
 }
