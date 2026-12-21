@@ -1,0 +1,545 @@
+//! commercerack-order: checkout (cart → order snapshot + inventory commit), order queries,
+//! cancellation, fulfillment and payment recording via the financial state machine.
+
+pub mod state;
+
+use chrono::{DateTime, Utc};
+use commercerack_cart as cart;
+use commercerack_core::{Address, Currency, Error, Money, money::parse_currency, new_id};
+use commercerack_customer as customer;
+use commercerack_db::{DbResultExt, Tx};
+use commercerack_inventory as inventory;
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+pub use state::{FinancialStatus, Outcome, PaymentEvent};
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct OrderLine {
+    pub id: Uuid,
+    pub variant_id: Option<Uuid>,
+    pub product_id: Option<Uuid>,
+    pub sku: Option<String>,
+    pub title: String,
+    pub variant_title: String,
+    pub unit_price: Money,
+    pub quantity: i32,
+    pub total: Money,
+    pub fulfilled_quantity: i32,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct OrderEvent {
+    pub kind: String,
+    pub data: serde_json::Value,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct Order {
+    pub id: Uuid,
+    /// Human order number, per shop, starting at 1001.
+    pub number: i64,
+    pub customer_id: Option<Uuid>,
+    pub email: String,
+    pub currency: String,
+    pub subtotal: Money,
+    pub shipping: Money,
+    pub tax: Money,
+    pub discount: Money,
+    pub total: Money,
+    pub paid: Money,
+    pub refunded: Money,
+    /// open | closed | cancelled
+    pub status: String,
+    pub financial_status: FinancialStatus,
+    /// unfulfilled | partially_fulfilled | fulfilled
+    pub fulfillment_status: String,
+    pub shipping_address: Option<Address>,
+    pub lines: Vec<OrderLine>,
+    pub events: Vec<OrderEvent>,
+    pub cancelled_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, utoipa::IntoParams)]
+pub struct OrderQuery {
+    pub limit: Option<i64>,
+    /// Keyset cursor: last seen order id (newest first).
+    pub before: Option<Uuid>,
+    pub financial_status: Option<FinancialStatus>,
+    pub status: Option<String>,
+}
+
+#[derive(sqlx::FromRow)]
+struct OrderRow {
+    id: Uuid,
+    number: i64,
+    customer_id: Option<Uuid>,
+    email: String,
+    currency: String,
+    subtotal_minor: i64,
+    shipping_minor: i64,
+    tax_minor: i64,
+    discount_minor: i64,
+    total_minor: i64,
+    paid_minor: i64,
+    refunded_minor: i64,
+    status: String,
+    financial_status: String,
+    fulfillment_status: String,
+    cancelled_at: Option<DateTime<Utc>>,
+    created_at: DateTime<Utc>,
+}
+
+const ORDER_COLS: &str = "id, number, customer_id, email::text AS email, currency, subtotal_minor, shipping_minor, tax_minor, \
+    discount_minor, total_minor, paid_minor, refunded_minor, status, financial_status, fulfillment_status, cancelled_at, created_at";
+
+/// Place an order from a cart. Idempotent per cart: a completed cart returns its existing order.
+/// One tx: lock cart → reprice from catalog → commit inventory → insert order snapshot → complete cart.
+pub async fn checkout(
+    tx: &mut Tx,
+    shop_id: Uuid,
+    cart_id: Uuid,
+    who: Option<Uuid>,
+) -> Result<Order, Error> {
+    let c = cart::get_for_checkout(tx, cart_id, who).await?;
+    if c.status != "open" {
+        let id: Option<Uuid> = sqlx::query_scalar("SELECT id FROM orders WHERE cart_id = $1")
+            .bind(cart_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .db()?;
+        return get(
+            tx,
+            id.ok_or_else(|| Error::conflict("cart closed without order"))?,
+        )
+        .await;
+    }
+    if c.lines.is_empty() {
+        return Err(Error::invalid("cart is empty"));
+    }
+    let email = c
+        .email
+        .clone()
+        .ok_or_else(|| Error::invalid("email is required"))?;
+    let ship = c
+        .shipping_address
+        .clone()
+        .ok_or_else(|| Error::invalid("shipping_address is required"))?;
+    let inactive: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM cart_lines l JOIN variants v ON v.id = l.variant_id JOIN products p ON p.id = v.product_id \
+         WHERE l.cart_id = $1 AND p.status <> 'active'",
+    )
+    .bind(cart_id)
+    .fetch_one(&mut **tx)
+    .await
+    .db()?;
+    if inactive > 0 {
+        return Err(Error::invalid("cart contains unavailable products"));
+    }
+    let customer_id = match c.customer_id.or(who) {
+        Some(id) => Some(id),
+        None => customer::ensure_guest(tx, shop_id, &email).await?,
+    };
+    let id = new_id();
+    let number: i64 = sqlx::query_scalar(
+        "UPDATE shops SET order_seq = order_seq + 1 WHERE id = $1 RETURNING order_seq",
+    )
+    .bind(shop_id)
+    .fetch_one(&mut **tx)
+    .await
+    .db()?;
+    let reference = format!("order:{id}");
+    let qty: Vec<(Uuid, i32)> = c.lines.iter().map(|l| (l.variant_id, l.quantity)).collect();
+    inventory::commit(tx, shop_id, &qty, &reference).await?;
+    let t = &c.totals;
+    sqlx::query(
+        "INSERT INTO orders (id, shop_id, number, cart_id, customer_id, email, currency, subtotal_minor, shipping_minor, tax_minor, discount_minor, total_minor) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+    )
+    .bind(id)
+    .bind(shop_id)
+    .bind(number)
+    .bind(cart_id)
+    .bind(customer_id)
+    .bind(&email)
+    .bind(&c.currency)
+    .bind(t.subtotal.amount_minor)
+    .bind(t.shipping.amount_minor)
+    .bind(t.tax.amount_minor)
+    .bind(t.discount.amount_minor)
+    .bind(t.total.amount_minor)
+    .execute(&mut **tx)
+    .await
+    .db()?;
+    insert_lines(tx, shop_id, id, &c.lines).await?;
+    insert_address(tx, shop_id, id, "shipping", &ship).await?;
+    event(
+        tx,
+        shop_id,
+        id,
+        "placed",
+        serde_json::json!({ "cart_id": cart_id }),
+    )
+    .await?;
+    cart::mark_completed(tx, cart_id).await?;
+    get(tx, id).await
+}
+
+async fn insert_lines(
+    tx: &mut Tx,
+    shop_id: Uuid,
+    id: Uuid,
+    lines: &[cart::CartLine],
+) -> Result<(), Error> {
+    for l in lines {
+        sqlx::query(
+            "INSERT INTO order_lines (id, shop_id, order_id, variant_id, product_id, sku, title, variant_title, unit_price_minor, quantity, total_minor) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+        )
+        .bind(new_id())
+        .bind(shop_id)
+        .bind(id)
+        .bind(l.variant_id)
+        .bind(l.product_id)
+        .bind(&l.sku)
+        .bind(&l.product_title)
+        .bind(&l.variant_title)
+        .bind(l.unit_price.amount_minor)
+        .bind(l.quantity)
+        .bind(l.line_total.amount_minor)
+        .execute(&mut **tx)
+        .await
+        .db()?;
+    }
+    Ok(())
+}
+
+async fn insert_address(
+    tx: &mut Tx,
+    shop_id: Uuid,
+    id: Uuid,
+    kind: &str,
+    ship: &Address,
+) -> Result<(), Error> {
+    sqlx::query(
+        "INSERT INTO order_addresses (shop_id, order_id, kind, first_name, last_name, company, line1, line2, city, region, postal_code, country, phone) \
+         VALUES ($1, $2, $13, $3, $4, $5, $6, $7, $8, $9, $10, upper($11), $12)",
+    )
+    .bind(shop_id)
+    .bind(id)
+    .bind(&ship.first_name)
+    .bind(&ship.last_name)
+    .bind(&ship.company)
+    .bind(&ship.line1)
+    .bind(&ship.line2)
+    .bind(&ship.city)
+    .bind(&ship.region)
+    .bind(&ship.postal_code)
+    .bind(&ship.country)
+    .bind(&ship.phone)
+    .bind(kind)
+    .execute(&mut **tx)
+    .await
+    .db()?;
+    Ok(())
+}
+
+async fn event(
+    tx: &mut Tx,
+    shop_id: Uuid,
+    order_id: Uuid,
+    kind: &str,
+    data: serde_json::Value,
+) -> Result<(), Error> {
+    sqlx::query(
+        "INSERT INTO order_events (id, shop_id, order_id, kind, data) VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(new_id())
+    .bind(shop_id)
+    .bind(order_id)
+    .bind(kind)
+    .bind(data)
+    .execute(&mut **tx)
+    .await
+    .db()?;
+    Ok(())
+}
+
+pub async fn get(tx: &mut Tx, id: Uuid) -> Result<Order, Error> {
+    let r: OrderRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {ORDER_COLS} FROM orders WHERE id = $1"
+    )))
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await
+    .db()?
+    .ok_or(Error::NotFound)?;
+    hydrate(tx, r).await
+}
+
+pub async fn list(
+    tx: &mut Tx,
+    customer_id: Option<Uuid>,
+    q: &OrderQuery,
+) -> Result<Vec<Order>, Error> {
+    let rows: Vec<OrderRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {ORDER_COLS} FROM orders WHERE ($1::uuid IS NULL OR customer_id = $1) AND ($2::uuid IS NULL OR id < $2) \
+         AND ($3::text IS NULL OR financial_status = $3) AND ($4::text IS NULL OR status = $4) ORDER BY id DESC LIMIT $5"
+    )))
+    .bind(customer_id)
+    .bind(q.before)
+    .bind(q.financial_status.map(FinancialStatus::as_str))
+    .bind(q.status.as_deref())
+    .bind(q.limit.unwrap_or(50).clamp(1, 250))
+    .fetch_all(&mut **tx)
+    .await
+    .db()?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        out.push(hydrate(tx, r).await?);
+    }
+    Ok(out)
+}
+
+async fn hydrate(tx: &mut Tx, r: OrderRow) -> Result<Order, Error> {
+    let cur: Currency = parse_currency(&r.currency)?;
+    let m = |a| Money::new(a, cur);
+    #[allow(clippy::type_complexity)]
+    let lines: Vec<(Uuid, Option<Uuid>, Option<Uuid>, Option<String>, String, String, i64, i32, i64, i32)> = sqlx::query_as(
+        "SELECT id, variant_id, product_id, sku, title, variant_title, unit_price_minor, quantity, total_minor, fulfilled_qty \
+         FROM order_lines WHERE order_id = $1 ORDER BY id",
+    )
+    .bind(r.id)
+    .fetch_all(&mut **tx)
+    .await
+    .db()?;
+    let addr: Option<sqlx::types::Json<Address>> = sqlx::query_scalar(
+        "SELECT to_jsonb(a) - 'shop_id' - 'order_id' - 'kind' - 'created_at' - 'updated_at' FROM order_addresses a \
+         WHERE order_id = $1 AND kind = 'shipping'",
+    )
+    .bind(r.id)
+    .fetch_optional(&mut **tx)
+    .await
+    .db()?;
+    let events: Vec<(String, serde_json::Value, DateTime<Utc>)> =
+        sqlx::query_as("SELECT kind, data, created_at FROM order_events WHERE order_id = $1 ORDER BY created_at, id")
+            .bind(r.id)
+            .fetch_all(&mut **tx)
+            .await
+            .db()?;
+    Ok(Order {
+        id: r.id,
+        number: r.number,
+        customer_id: r.customer_id,
+        email: r.email,
+        subtotal: m(r.subtotal_minor),
+        shipping: m(r.shipping_minor),
+        tax: m(r.tax_minor),
+        discount: m(r.discount_minor),
+        total: m(r.total_minor),
+        paid: m(r.paid_minor),
+        refunded: m(r.refunded_minor),
+        currency: r.currency,
+        status: r.status,
+        financial_status: FinancialStatus::parse(&r.financial_status)
+            .ok_or_else(|| Error::Internal("bad financial_status".into()))?,
+        fulfillment_status: r.fulfillment_status,
+        shipping_address: addr.map(|a| a.0),
+        lines: lines
+            .into_iter()
+            .map(
+                |(
+                    id,
+                    variant_id,
+                    product_id,
+                    sku,
+                    title,
+                    variant_title,
+                    unit,
+                    quantity,
+                    total,
+                    fulfilled,
+                )| OrderLine {
+                    id,
+                    variant_id,
+                    product_id,
+                    sku,
+                    title,
+                    variant_title,
+                    unit_price: m(unit),
+                    quantity,
+                    total: m(total),
+                    fulfilled_quantity: fulfilled,
+                },
+            )
+            .collect(),
+        events: events
+            .into_iter()
+            .map(|(kind, data, created_at)| OrderEvent {
+                kind,
+                data,
+                created_at,
+            })
+            .collect(),
+        cancelled_at: r.cancelled_at,
+        created_at: r.created_at,
+    })
+}
+
+async fn lock(tx: &mut Tx, id: Uuid) -> Result<(String, String, state::Fin), Error> {
+    let r: (String, String, String, i64, i64, i64) = sqlx::query_as(
+        "SELECT status, fulfillment_status, financial_status, total_minor, paid_minor, refunded_minor FROM orders WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await
+    .db()?
+    .ok_or(Error::NotFound)?;
+    let status = FinancialStatus::parse(&r.2)
+        .ok_or_else(|| Error::Internal("bad financial_status".into()))?;
+    Ok((
+        r.0,
+        r.1,
+        state::Fin {
+            status,
+            total_minor: r.3,
+            paid_minor: r.4,
+            refunded_minor: r.5,
+        },
+    ))
+}
+
+/// Unfulfilled quantities per variant.
+async fn open_qty(tx: &mut Tx, id: Uuid) -> Result<Vec<(Uuid, i32)>, Error> {
+    sqlx::query_as("SELECT variant_id, quantity - fulfilled_qty FROM order_lines WHERE order_id = $1 AND variant_id IS NOT NULL AND quantity > fulfilled_qty")
+        .bind(id)
+        .fetch_all(&mut **tx)
+        .await
+        .db()
+}
+
+/// Cancel an open order: release committed stock; void the payment if no money moved.
+/// Paid orders stay paid (refund separately) — the `cancelled` event tells the payment provider to act.
+pub async fn cancel(tx: &mut Tx, shop_id: Uuid, id: Uuid, reason: &str) -> Result<Order, Error> {
+    let (status, fstatus, fin) = lock(tx, id).await?;
+    if status == "cancelled" {
+        return get(tx, id).await;
+    }
+    if status != "open" {
+        return Err(Error::conflict("only open orders can be cancelled"));
+    }
+    // shipped stock can't be un-shipped by a status flip (would also skip the restock): refund/return flow instead
+    if fstatus != "unfulfilled" {
+        return Err(Error::conflict("fulfilled orders cannot be cancelled"));
+    }
+    let qty = open_qty(tx, id).await?;
+    inventory::release(tx, shop_id, &qty, &format!("order:{id}")).await?;
+    let fin_status = match state::apply(fin, PaymentEvent::Voided) {
+        Outcome::Applied(f) => f.status,
+        _ => fin.status,
+    };
+    sqlx::query("UPDATE orders SET status = 'cancelled', cancelled_at = now(), financial_status = $2 WHERE id = $1")
+        .bind(id)
+        .bind(fin_status.as_str())
+        .execute(&mut **tx)
+        .await
+        .db()?;
+    event(
+        tx,
+        shop_id,
+        id,
+        "cancelled",
+        serde_json::json!({ "reason": reason }),
+    )
+    .await?;
+    get(tx, id).await
+}
+
+/// Fulfill every remaining line (single shipment). Partial fulfillments come with the fulfillments table.
+pub async fn fulfill(
+    tx: &mut Tx,
+    shop_id: Uuid,
+    id: Uuid,
+    tracking: Option<&str>,
+) -> Result<Order, Error> {
+    let (status, fstatus, _) = lock(tx, id).await?;
+    if status != "open" {
+        return Err(Error::conflict("only open orders can be fulfilled"));
+    }
+    if fstatus == "fulfilled" {
+        return get(tx, id).await;
+    }
+    let qty = open_qty(tx, id).await?;
+    inventory::fulfill(tx, shop_id, &qty, &format!("order:{id}")).await?;
+    sqlx::query("UPDATE order_lines SET fulfilled_qty = quantity WHERE order_id = $1")
+        .bind(id)
+        .execute(&mut **tx)
+        .await
+        .db()?;
+    sqlx::query("UPDATE orders SET fulfillment_status = 'fulfilled' WHERE id = $1")
+        .bind(id)
+        .execute(&mut **tx)
+        .await
+        .db()?;
+    event(
+        tx,
+        shop_id,
+        id,
+        "fulfilled",
+        serde_json::json!({ "tracking": tracking }),
+    )
+    .await?;
+    get(tx, id).await
+}
+
+/// Amount still to collect, for payment providers (`OrderAmounts` in commercerack-payments).
+/// `None` when the order cannot take payment (cancelled / voided / already paid).
+pub async fn amount_due(tx: &mut Tx, id: Uuid) -> Result<Option<Money>, Error> {
+    let r: Option<(String, String, String, i64, i64)> =
+        sqlx::query_as("SELECT status, financial_status, currency, total_minor, paid_minor FROM orders WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&mut **tx)
+            .await
+            .db()?;
+    let (status, fin, cur, total, paid) = r.ok_or(Error::NotFound)?;
+    let payable =
+        status == "open" && matches!(fin.as_str(), "pending" | "authorized" | "partially_paid");
+    Ok(payable
+        .then(|| Money::new(total - paid, parse_currency(&cur).unwrap_or(Currency::USD)))
+        .filter(|m| m.amount_minor > 0))
+}
+
+/// Apply a provider-reported payment event. `reference` = provider id (e.g. Stripe `pi_…`), kept in the timeline.
+/// Returns the outcome; `Rejected` is also recorded so operators can see anomalies.
+pub async fn record_payment(
+    tx: &mut Tx,
+    shop_id: Uuid,
+    id: Uuid,
+    ev: PaymentEvent,
+    reference: &str,
+) -> Result<Outcome, Error> {
+    let (_, _, fin) = lock(tx, id).await?;
+    let out = state::apply(fin, ev);
+    if let Outcome::Applied(f) = out {
+        sqlx::query("UPDATE orders SET financial_status = $2, paid_minor = $3, refunded_minor = $4 WHERE id = $1")
+            .bind(id)
+            .bind(f.status.as_str())
+            .bind(f.paid_minor)
+            .bind(f.refunded_minor)
+            .execute(&mut **tx)
+            .await
+            .db()?;
+    }
+    event(
+        tx,
+        shop_id,
+        id,
+        "payment",
+        serde_json::json!({ "event": ev, "reference": reference, "outcome": out }),
+    )
+    .await?;
+    Ok(out)
+}
