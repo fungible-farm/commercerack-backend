@@ -68,6 +68,8 @@ Composite FKs `(shop_id, id)` stop child rows pointing across tenants; `tenant_f
 | `CRK_RATE_CODES_PER_MIN` | 20 | discount + gift card code attempts per client IP |
 | `CRK_OIDC_ISSUER` | (off) | customer SSO issuer, exactly as the IdP advertises it (e.g. `https://auth.app4.dog`); unset → `/auth/oidc` is 404. See zitadel-sso.md |
 | `CRK_OIDC_AUDIENCES` | | comma-separated accepted `aud` (Zitadel project id); required with an issuer |
+| `CRK_OIDC_ISSUERS` | | further issuers a shop owner may select (`PUT /admin/api/v1/identity-provider`) |
+| `CRK_OIDC_WEBHOOK_KEYS` | | `<issuer>\|<key>,…` webhook signing keys of those issuers |
 | `CRK_OIDC_WEBHOOK_SIGNING_KEY` | (off) | Zitadel Actions v2 target signing key for `POST /webhooks/zitadel` (revocation) |
 | `CRK_OIDC_WEBHOOK_TOLERANCE_SECS` | 300 | replay window for that signature; 0 = off |
 | `CRK_OIDC_REVOKE_EVENTS` | user.deactivated,… | Zitadel event types that end a user's sessions (zitadel-sso.md) |

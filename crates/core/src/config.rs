@@ -49,6 +49,12 @@ pub struct Config {
     pub oidc_issuer: String,
     /// Comma-separated accepted `aud` values (Zitadel project id / client ids); required with an issuer.
     pub oidc_audiences: String,
+    /// Further OIDC issuers a shop may select as its own provider (comma-separated; the default issuer is
+    /// always allowed). Operator-controlled on purpose: issuers are fetched server-side.
+    pub oidc_issuers: String,
+    /// Webhook signing keys of those issuers: `<issuer>|<key>,…` (the default issuer uses
+    /// `CRK_OIDC_WEBHOOK_SIGNING_KEY`).
+    pub oidc_webhook_keys: String,
     /// Zitadel Actions v2 target signing key for `POST /webhooks/zitadel` (revocation events); empty → 404.
     pub oidc_webhook_signing_key: String,
     /// Replay window for that webhook's `ZITADEL-Signature` timestamp, seconds; 0 = off.
@@ -88,6 +94,8 @@ impl Default for Config {
             trusted_proxy_hops: 0,
             oidc_issuer: String::new(),
             oidc_audiences: String::new(),
+            oidc_issuers: String::new(),
+            oidc_webhook_keys: String::new(),
             oidc_webhook_signing_key: String::new(),
             oidc_webhook_tolerance_secs: 300,
             oidc_revoke_events: DEFAULT_OIDC_REVOKE_EVENTS.into(),
