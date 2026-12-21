@@ -257,6 +257,9 @@ mod tests {
         assert_eq!(p.decide(&c), Err(Denied::NoRole));
         let c = claims(json!({"oid": "o", "tid": "t", "_claim_names": {"groups": "src1"}}));
         assert_eq!(p.decide(&c), Err(Denied::GroupsOverage));
+        // audit `reason` values (docs/entra-admin.md; log queries depend on them)
+        assert_eq!(Denied::GroupsOverage.as_str(), "groups_overage");
+        assert_eq!(Denied::NoRole.as_str(), "no_role");
         // overage does not block an app role
         let c = claims(
             json!({"oid": "o", "tid": "t", "roles": ["Commerce.Staff"], "_claim_names": {"groups": "src1"}}),
