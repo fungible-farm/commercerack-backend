@@ -22,6 +22,30 @@ workflow-policy:
 api-test:
     cargo test --workspace -- --ignored
 
+# SSO: customers via Zitadel, staff via Entra ID. Verifier + policy against a mock IdP (no DB), then
+# token-exchange e2e for both (needs DATABASE_URL)
+sso-test:
+    cargo test -p commercerack-auth --test oidc
+    cargo test -p commercerack-auth --lib entra
+    cargo test -p commercerack-api --test sso --test sso_issuers --test entra -- --ignored
+
+# Godot device-grant client vs stub Zitadel (GODOT=/path/to/godot4 binary)
+godot-sso-test port="18765":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd examples/godot-shop
+    python3 -I tests/stub_idp.py {{port}} & stub=$!
+    trap 'kill $stub' EXIT
+    sleep 0.5
+    "${GODOT:-godot}" --headless --path . --import >/dev/null 2>&1 || true
+    STUB_PORT={{port}} "${GODOT:-godot}" --headless --path . --script res://tests/device_grant_test.gd
+
+# same tests as a NON-superuser login role (RLS/SET ROLE/grant paths a superuser would mask). needs createrole+createdb
+api-test-nonsuper:
+    psql "${ADMIN_DATABASE_URL:-$DATABASE_URL}" -v ON_ERROR_STOP=1 -c "DO \$\$ BEGIN CREATE ROLE crk_login LOGIN CREATEDB CREATEROLE; EXCEPTION WHEN duplicate_object THEN NULL; END \$\$"
+    psql "${ADMIN_DATABASE_URL:-$DATABASE_URL}" -v ON_ERROR_STOP=1 -c "GRANT CONNECT, CREATE ON DATABASE postgres TO crk_login"
+    DATABASE_URL="$(echo "$DATABASE_URL" | sed -E 's#//[^@]*@#//crk_login@#')" cargo test --workspace -- --ignored
+
 # throwaway Postgres for api-test on :55432 (docker), prints DATABASE_URL to export
 test-db:
     docker run -d --rm --name crk-test-pg -p 127.0.0.1:55432:5432 -e POSTGRES_HOST_AUTH_METHOD=trust postgres:16
@@ -141,3 +165,12 @@ gauntlet $base="origin/master":
     report=$(find .code-gauntlet -name '*.md' -type f -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -1 | cut -d' ' -f2-)
     if [ -z "$report" ]; then echo "no gauntlet report under .code-gauntlet/" >&2; exit 1; fi
     cp "$report" reviews/code-gauntlet.md && echo "report: reviews/code-gauntlet.md (from $report)"
+
+# App4.Dog giveaway: toy + "Shipping & handling" rate + product-scoped FREETOY code (docs/app4dog-giveaway.md)
+giveaway-seed shop="demo" email="owner@example.com":
+    SHOP={{shop}} OWNER_EMAIL={{email}} scripts/giveaway-seed.sh
+
+# headless Godot 4 client run against the API (examples/godot-shop; GODOT = path to a Godot 4.3+ binary)
+godot-shop code="FREETOY" email="player@example.com" api="http://localhost:8080" shop="localhost":
+    ${GODOT:-godot} --headless --path examples/godot-shop --import
+    ${GODOT:-godot} --headless --path examples/godot-shop --quit-after 600 -- --code={{code}} --email={{email}} --api={{api}} --shop={{shop}}

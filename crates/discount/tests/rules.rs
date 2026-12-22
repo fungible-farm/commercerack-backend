@@ -1,7 +1,7 @@
 //! Discount amount rules: fixture cases + properties.
 
 use chrono::{DateTime, Duration, Utc};
-use commercerack_discount::{Ineligible, Kind, Rule, amount, normalize};
+use commercerack_discount::{Ineligible, Kind, Rule, amount, eligible_subtotal, normalize};
 use proptest::prelude::*;
 use serde_json::Value;
 
@@ -19,6 +19,7 @@ fn rule(kind: Kind, value: i64) -> Rule {
         starts_at: None,
         ends_at: None,
         active: true,
+        product_scoped: false,
     }
 }
 
@@ -33,6 +34,7 @@ fn cases() {
         );
         r.min_subtotal_minor = c["min"].as_i64().unwrap_or(0);
         r.active = c["active"].as_bool().unwrap_or(true);
+        r.product_scoped = c["scoped"].as_bool().unwrap_or(false);
         r.usage_limit = c["limit"].as_i64().map(|l| i32::try_from(l).expect("i32"));
         r.usage_count = c["used"]
             .as_i64()
@@ -58,6 +60,37 @@ fn cases() {
     }
 }
 
+/// Product-scoped codes price only the entitled products' lines (fixture ids are stable per letter).
+#[test]
+fn eligible_cases() {
+    let id = |v: &Value| {
+        let c = v.as_str().expect("letter").as_bytes()[0];
+        uuid::Uuid::from_bytes([c; 16])
+    };
+    let cases: Vec<Value> =
+        serde_json::from_str(include_str!("fixtures/eligible_cases.json")).expect("cases");
+    for c in cases {
+        let products: Vec<_> = c["products"]
+            .as_array()
+            .expect("p")
+            .iter()
+            .map(id)
+            .collect();
+        let lines: Vec<_> = c["lines"]
+            .as_array()
+            .expect("l")
+            .iter()
+            .map(|l| (id(&l[0]), l[1].as_i64().expect("minor")))
+            .collect();
+        assert_eq!(
+            eligible_subtotal(&products, &lines),
+            c["want"].as_i64().expect("want"),
+            "{}",
+            c["why"]
+        );
+    }
+}
+
 #[test]
 fn messages_and_codes() {
     assert_eq!(
@@ -76,8 +109,16 @@ fn messages_and_codes() {
             "discount code usage limit reached",
         ),
         (
+            Ineligible::NoEligibleItems,
+            "discount code applies to no item in the cart",
+        ),
+        (
             Ineligible::AlreadyUsed,
             "discount code already used by this customer",
+        ),
+        (
+            Ineligible::AddressAlreadyUsed,
+            "discount code already used for this shipping address",
         ),
     ] {
         assert_eq!(i.to_string(), m);
@@ -113,4 +154,85 @@ proptest! {
         r.usage_count = used;
         prop_assert_eq!(amount(&r, 1000, now()).is_ok(), used < limit);
     }
+}
+
+/// Once-per-customer / once-per-address keys: aliases of one inbox or one street address collide.
+#[test]
+fn once_keys() {
+    let f: Value = serde_json::from_str(include_str!("fixtures/once_keys.json")).expect("fixture");
+    for c in f["emails"].as_array().expect("emails") {
+        assert_eq!(
+            commercerack_discount::email_key(c["in"].as_str().expect("in")),
+            c["want"].as_str().expect("want"),
+            "{}",
+            c["why"]
+        );
+    }
+    for c in f["addresses"].as_array().expect("addresses") {
+        let a: commercerack_core::Address =
+            serde_json::from_value(c["in"].clone()).expect("address");
+        assert_eq!(
+            commercerack_discount::address_key(&a).as_deref(),
+            c["want"].as_str(),
+            "{}",
+            c["why"]
+        );
+    }
+}
+
+fn addr(line1: &str, postal_code: &str, country: &str) -> commercerack_core::Address {
+    serde_json::from_value(serde_json::json!({
+        "line1": line1, "city": "c", "postal_code": postal_code, "country": country
+    }))
+    .expect("address")
+}
+
+/// Review round 4 F4: non-ASCII streets keep their letters (one key per building, not one per
+/// postcode), and look-alike / full-width spellings of one street collide.
+#[test]
+fn address_key_is_unicode_aware() {
+    use commercerack_discount::address_key as key;
+    let tokyo_a = key(&addr("東京都港区芝公園4-2-8", "105-0011", "JP"));
+    let tokyo_b = key(&addr("東京都港区芝公園3-1-1", "105-0011", "JP"));
+    assert!(
+        tokyo_a.as_deref().is_some_and(|k| k.contains('芝')),
+        "{tokyo_a:?}"
+    );
+    assert_ne!(tokyo_a, tokyo_b, "different buildings, same postcode");
+    let lenina_5 = key(&addr("ул. Ленина, 5", "620000", "RU"));
+    let lenina_7 = key(&addr("ул. Ленина, 7", "620000", "RU"));
+    let pushkina_5 = key(&addr("ул. Пушкина, 5", "620000", "RU"));
+    assert!(lenina_5.is_some());
+    assert_ne!(lenina_5, lenina_7);
+    assert_ne!(lenina_5, pushkina_5);
+    assert_eq!(
+        lenina_5,
+        key(&addr("УЛ ЛЕНИНА 5", "620 000", "ru")),
+        "case + punctuation + spacing"
+    );
+    // Cyrillic а (U+0430) / о (U+043E) in an English street name, full-width digits and letters
+    let latin = key(&addr("1 Main Street", "78701", "US"));
+    assert_eq!(latin.as_deref(), Some("US|78701|1mainst"));
+    assert_eq!(
+        key(&addr("1 M\u{430}in Street", "78701", "US")),
+        latin,
+        "homoglyph"
+    );
+    assert_eq!(
+        key(&addr("１ Ｍａｉｎ Ｓｔｒｅｅｔ", "７８７０１", "ＵＳ")),
+        latin,
+        "full-width (NFKC)"
+    );
+    assert_eq!(
+        key(&addr("1 Main Str\u{435}\u{435}t", "78701", "US")),
+        latin,
+        "homoglyph suffix"
+    );
+    assert_eq!(
+        key(&addr("Müller Straße 1", "10115", "DE")),
+        key(&addr("MÜLLER STRASSE 1", "10115", "DE")),
+        "case fold ß"
+    );
+    // nothing left of line1 → no key (the code refuses instead of lumping the postcode together)
+    assert_eq!(key(&addr(" -- . ", "78701", "US")), None);
 }

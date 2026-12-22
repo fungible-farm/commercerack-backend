@@ -15,6 +15,7 @@ pub mod bootstrap;
 pub mod extract;
 pub mod limit;
 pub mod storefront;
+pub mod zitadel_hook;
 
 use std::sync::Arc;
 
@@ -33,6 +34,10 @@ pub struct AppState {
     pub cfg: Arc<Config>,
     pub media: commercerack_media::Store,
     pub limits: Arc<limit::Limits>,
+    /// Customer SSO token verifier (Zitadel); `None` → OIDC login off.
+    pub oidc: Arc<commercerack_auth::oidc::Registry>,
+    /// Staff SSO (Microsoft Entra ID); `None` → Entra login off.
+    pub entra: Option<Arc<commercerack_auth::entra::Entra>>,
 }
 
 impl AppState {
@@ -47,6 +52,57 @@ impl AppState {
             limits: Arc::new(limit::Limits::new(&cfg)),
             cfg: Arc::new(cfg),
             media,
+            oidc: Arc::new(commercerack_auth::oidc::Registry::new(None, "")),
+            entra: None,
+        })
+    }
+
+    /// Enable Entra staff login (`POST /admin/api/v1/auth/entra`).
+    #[must_use]
+    pub fn with_entra(mut self, e: Option<commercerack_auth::entra::Entra>) -> Self {
+        self.entra = e.map(Arc::new);
+        self
+    }
+
+    /// Enable OIDC customer login (`POST /storefront/api/v1/auth/oidc`).
+    #[must_use]
+    pub fn with_oidc(mut self, v: Option<commercerack_auth::oidc::Verifier>) -> Self {
+        self.oidc = Arc::new(commercerack_auth::oidc::Registry::new(
+            v,
+            &self.cfg.oidc_issuers,
+        ));
+        self
+    }
+}
+
+/// Storefront extractors accept the IdP access token directly; first sight links it like `/auth/oidc`.
+struct CustomerLinker;
+
+impl commercerack_auth::IdentityLinker for CustomerLinker {
+    fn link<'a>(
+        &'a self,
+        pool: &'a PgPool,
+        shop_id: uuid::Uuid,
+        id: &'a commercerack_auth::oidc::Identity,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Result<uuid::Uuid, commercerack_core::Error>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let mut t = commercerack_db::tenant_tx(pool, shop_id)
+                .await
+                .map_err(commercerack_db::map_err)?;
+            let c = commercerack_customer::sign_in_oidc(&mut t, shop_id, id, None).await?;
+            extract::commit(t).await?;
+            Ok(c)
+        })
+    }
+}
+
+impl FromRef<AppState> for Option<commercerack_auth::OidcBearer> {
+    fn from_ref(s: &AppState) -> Self {
+        Some(commercerack_auth::OidcBearer {
+            registry: s.oidc.clone(),
+            linker: Arc::new(CustomerLinker),
         })
     }
 }
@@ -116,6 +172,7 @@ pub fn app(state: AppState) -> Router {
 pub fn app_with(state: AppState, payments: Option<commercerack_payments::PaymentsState>) -> Router {
     let (mut router, spec) = api();
     if let Some(p) = payments {
+        let p = p.with_oidc(Option::<commercerack_auth::OidcBearer>::from_ref(&state));
         let (pay, _) = commercerack_payments::storefront_routes(p.clone()).split_for_parts();
         router = router
             .nest(PAYMENTS_PREFIX, pay)
@@ -128,6 +185,10 @@ pub fn app_with(state: AppState, payments: Option<commercerack_payments::Payment
     let spec_json = spec.clone();
     router
         .route("/healthz", get(|| async { "ok" }))
+        .route(
+            "/webhooks/zitadel",
+            axum::routing::post(zitadel_hook::zitadel),
+        )
         .route(
             "/openapi.json",
             get(move || async move { axum::Json(spec_json) }),

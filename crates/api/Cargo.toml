@@ -41,6 +41,9 @@ hashlink.workspace = true
 [dev-dependencies]
 commercerack-jobs.workspace = true
 wiremock.workspace = true
+jsonwebtoken.workspace = true
+ring.workspace = true
+hex.workspace = true
 image.workspace = true
 http-body-util.workspace = true
 tower.workspace = true

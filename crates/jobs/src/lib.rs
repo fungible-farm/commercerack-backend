@@ -203,13 +203,15 @@ pub async fn run(
 /// Shortest period between payments sweeps (each sweep reads every shop).
 const PAYMENTS_SWEEP_MIN: Duration = Duration::from_secs(5);
 
-/// Cancel Stripe intents of cancelled orders and refund captures the order did not take, forever.
+/// Reconcile stale open intents with Stripe, cancel intents of cancelled orders and refund captures the
+/// order did not take, forever.
 async fn payments_loop(s: Sweeper, every: Duration) {
     loop {
         match payments_tick(&s).await {
             Ok(Some(r)) => tracing::info!(
                 cancelled = r.cancelled,
                 refunded = r.refunded,
+                reconciled = r.reconciled,
                 "payments sweep"
             ),
             Ok(None) => {}

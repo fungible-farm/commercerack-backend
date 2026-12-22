@@ -4,6 +4,9 @@ use std::net::SocketAddr;
 
 use serde::{Deserialize, Serialize};
 
+/// Zitadel event types that end a user's shop sessions by default (`CRK_OIDC_REVOKE_EVENTS`).
+pub const DEFAULT_OIDC_REVOKE_EVENTS: &str = "user.deactivated,user.locked,user.removed,user.token.removed,user.refresh.token.removed,user.human.signed.out";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub database_url: String,
@@ -41,6 +44,32 @@ pub struct Config {
     /// Reverse proxies in front of the API that append to `X-Forwarded-For`. The rate-limit client IP
     /// is the N-th entry from the right (what the outermost trusted proxy saw); `0` = the TCP peer.
     pub trusted_proxy_hops: usize,
+    /// OIDC issuer for customer SSO (Zitadel), e.g. `https://auth.app4.dog`; empty → `POST
+    /// /storefront/api/v1/auth/oidc` is off (404). Must equal the IdP's advertised `issuer` exactly.
+    pub oidc_issuer: String,
+    /// Comma-separated accepted `aud` values (Zitadel project id / client ids); required with an issuer.
+    pub oidc_audiences: String,
+    /// Further OIDC issuers a shop may select as its own provider (comma-separated; the default issuer is
+    /// always allowed). Operator-controlled on purpose: issuers are fetched server-side.
+    pub oidc_issuers: String,
+    /// Webhook signing keys of those issuers: `<issuer>|<key>,…` (the default issuer uses
+    /// `CRK_OIDC_WEBHOOK_SIGNING_KEY`).
+    pub oidc_webhook_keys: String,
+    /// Zitadel Actions v2 target signing key for `POST /webhooks/zitadel` (revocation events); empty → 404.
+    pub oidc_webhook_signing_key: String,
+    /// Replay window for that webhook's `ZITADEL-Signature` timestamp, seconds; 0 = off.
+    pub oidc_webhook_tolerance_secs: i64,
+    /// Comma-separated Zitadel event types that end a user's shop sessions.
+    pub oidc_revoke_events: String,
+    /// Staff SSO issuer (Microsoft Entra ID v2): `https://login.microsoftonline.com/<tenant id>/v2.0`;
+    /// empty → `POST /admin/api/v1/auth/entra` is off (404). Customers never use it.
+    pub entra_issuer: String,
+    /// Comma-separated accepted `aud` (the API app registration's client id).
+    pub entra_audiences: String,
+    /// Optional `<group object id>=<owner|admin|staff>,…`; app roles `Commerce.*` take precedence.
+    pub entra_group_roles: String,
+    /// Lifetime of Entra staff sessions, hours (short: Entra group removal applies at next sign-in).
+    pub entra_session_ttl_hours: i64,
 }
 
 impl Default for Config {
@@ -63,6 +92,17 @@ impl Default for Config {
             rate_login_account_global_per_min: 100,
             rate_codes_per_min: 20,
             trusted_proxy_hops: 0,
+            oidc_issuer: String::new(),
+            oidc_audiences: String::new(),
+            oidc_issuers: String::new(),
+            oidc_webhook_keys: String::new(),
+            oidc_webhook_signing_key: String::new(),
+            oidc_webhook_tolerance_secs: 300,
+            oidc_revoke_events: DEFAULT_OIDC_REVOKE_EVENTS.into(),
+            entra_issuer: String::new(),
+            entra_audiences: String::new(),
+            entra_group_roles: String::new(),
+            entra_session_ttl_hours: 8,
         }
     }
 }

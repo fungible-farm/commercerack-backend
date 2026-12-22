@@ -23,8 +23,15 @@ type R<T> = Result<Json<T>, Error>;
 pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(login))
+        .routes(routes!(entra_login))
+        .routes(routes!(entra_link))
         .routes(routes!(logout))
         .routes(routes!(shop))
+        .routes(routes!(
+            get_identity_provider,
+            put_identity_provider,
+            delete_identity_provider
+        ))
         .routes(routes!(create_api_key))
         .routes(routes!(list_products, create_product))
         .routes(routes!(get_product, update_product, delete_product))
@@ -51,6 +58,92 @@ async fn currency(st: &AppState, shop_id: Uuid) -> Result<Currency, Error> {
         .await
         .db()?;
     parse_currency(&c)
+}
+
+// ------------------------------------------------------------------ customer SSO provider
+
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct IdentityProvider {
+    /// OIDC issuer; must be the default (`CRK_OIDC_ISSUER`) or listed in `CRK_OIDC_ISSUERS`.
+    pub issuer: String,
+    /// Accepted `aud` values (Zitadel project id).
+    pub audiences: Vec<String>,
+}
+
+/// This shop's customer SSO issuer; 404 = the deployment default applies.
+#[utoipa::path(get, path = "/identity-provider", tag = "admin", security(("bearer" = [])),
+    responses((status = 200, body = IdentityProvider), (status = 404)))]
+async fn get_identity_provider(State(st): State<AppState>, s: Staff) -> R<IdentityProvider> {
+    s.require(Role::Admin)?;
+    let mut t = tx(&st, s.shop_id).await?;
+    let row: Option<(String, Vec<String>)> =
+        sqlx::query_as("SELECT issuer, audiences FROM shop_identity_providers")
+            .fetch_optional(&mut *t)
+            .await
+            .db()?;
+    commit(t).await?;
+    let (issuer, audiences) = row.ok_or(Error::NotFound)?;
+    Ok(Json(IdentityProvider { issuer, audiences }))
+}
+
+/// Set this shop's customer SSO issuer (owner). Existing SSO customers of another issuer keep their
+/// accounts but must sign in through the new issuer (identities are per issuer).
+#[utoipa::path(put, path = "/identity-provider", tag = "admin", security(("bearer" = [])), request_body = IdentityProvider,
+    responses((status = 200, body = IdentityProvider), (status = 403), (status = 422)))]
+async fn put_identity_provider(
+    State(st): State<AppState>,
+    s: Staff,
+    Body(b): Body<IdentityProvider>,
+) -> R<IdentityProvider> {
+    s.require(Role::Owner)?;
+    let audiences: Vec<String> = b
+        .audiences
+        .iter()
+        .map(|a| a.trim().to_owned())
+        .filter(|a| !a.is_empty())
+        .collect();
+    // allowlist + audiences check (and warms the verifier)
+    st.oidc.get(commercerack_auth::oidc::OidcConfig {
+        issuer: b.issuer.clone(),
+        audiences: audiences.clone(),
+    })?;
+    let mut t = tx(&st, s.shop_id).await?;
+    sqlx::query(
+        "INSERT INTO shop_identity_providers (shop_id, issuer, audiences) VALUES ($1, $2, $3) \
+         ON CONFLICT (shop_id) DO UPDATE SET issuer = excluded.issuer, audiences = excluded.audiences",
+    )
+    .bind(s.shop_id)
+    .bind(&b.issuer)
+    .bind(&audiences)
+    .execute(&mut *t)
+    .await
+    .db()?;
+    commit(t).await?;
+    tracing::info!(target: "audit", event = "admin.identity_provider.set", shop_id = %s.shop_id,
+        staff_id = %s.actor_id, issuer = %b.issuer);
+    Ok(Json(IdentityProvider {
+        issuer: b.issuer,
+        audiences,
+    }))
+}
+
+/// Back to the deployment default issuer (owner).
+#[utoipa::path(delete, path = "/identity-provider", tag = "admin", security(("bearer" = [])),
+    responses((status = 204), (status = 403)))]
+async fn delete_identity_provider(
+    State(st): State<AppState>,
+    s: Staff,
+) -> Result<StatusCode, Error> {
+    s.require(Role::Owner)?;
+    let mut t = tx(&st, s.shop_id).await?;
+    sqlx::query("DELETE FROM shop_identity_providers")
+        .execute(&mut *t)
+        .await
+        .db()?;
+    commit(t).await?;
+    tracing::info!(target: "audit", event = "admin.identity_provider.cleared", shop_id = %s.shop_id,
+        staff_id = %s.actor_id);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ------------------------------------------------------------------ auth
@@ -89,26 +182,166 @@ async fn login(
     };
     let mut t = tx(&st, shop_id).await?;
     let row: Option<(Uuid, String)> =
-        sqlx::query_as("SELECT id, password_hash FROM staff_users WHERE email = $1::citext")
+        sqlx::query_as("SELECT id, password_hash FROM staff_users WHERE email = $1::citext AND password_hash IS NOT NULL")
             .bind(commercerack_core::normalize_email(&b.email))
             .fetch_optional(&mut *t)
             .await
             .db()?;
     commit(t).await?;
-    match staff_password_check(row, &b.password, commercerack_auth::password::verify_async).await {
-        Some(uid) => {
-            let token = token::create_session(
-                &st.pool,
-                shop_id,
-                token::Kind::Staff,
-                uid,
-                st.cfg.session_ttl_hours,
-            )
-            .await?;
-            st.limits.login_succeeded(&ip, &scope, &b.email);
-            Ok(Json(TokenResponse { token }))
+    let Some(uid) =
+        staff_password_check(row, &b.password, commercerack_auth::password::verify_async).await
+    else {
+        tracing::info!(target: "audit", event = "admin.login", method = "password", outcome = "failure",
+            shop_id = %shop_id, ip = %ip.0);
+        return Err(Error::Unauthorized);
+    };
+    let token = token::create_session(
+        &st.pool,
+        shop_id,
+        token::Kind::Staff,
+        uid,
+        st.cfg.session_ttl_hours,
+    )
+    .await?;
+    st.limits.login_succeeded(&ip, &scope, &b.email);
+    tracing::info!(target: "audit", event = "admin.login", method = "password", outcome = "success",
+        shop_id = %shop_id, staff_id = %uid, ip = %ip.0);
+    Ok(Json(TokenResponse { token }))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct EntraLogin {
+    /// Shop handle.
+    pub shop: String,
+    /// Microsoft Entra ID v2 access token for this API (user via auth code + PKCE, or an agent /
+    /// daemon via client credentials).
+    pub access_token: String,
+}
+
+/// Staff sign-in with Microsoft Entra ID. The role comes only from Entra: app roles `Commerce.Owner|Admin|Staff`
+/// (assign them to the managed security group), else `CRK_ENTRA_GROUP_ROLES`. No role → 403. The session
+/// lasts `CRK_ENTRA_SESSION_TTL_HOURS`. 404 when `CRK_ENTRA_ISSUER` is unset. Every outcome is audited.
+#[utoipa::path(post, path = "/auth/entra", tag = "admin", request_body = EntraLogin,
+    responses((status = 200, body = TokenResponse), (status = 401), (status = 403), (status = 404), (status = 429)))]
+async fn entra_login(
+    State(st): State<AppState>,
+    ip: crate::limit::ClientIp,
+    Body(b): Body<EntraLogin>,
+) -> R<TokenResponse> {
+    use commercerack_auth::entra::EntraClaims;
+    let entra = st.entra.as_ref().ok_or(Error::NotFound)?;
+    st.limits.sso(&ip)?;
+    let c: EntraClaims = match entra.verifier.verify_claims(&b.access_token).await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::info!(target: "audit", event = "admin.login", method = "entra", outcome = "failure",
+                reason = "invalid_token", shop = %b.shop, ip = %ip.0);
+            return Err(e);
         }
-        None => Err(Error::Unauthorized),
+    };
+    let audit_denied = |reason: &str| {
+        tracing::warn!(target: "audit", event = "admin.login", method = "entra", outcome = "denied", reason,
+            shop = %b.shop, entra_oid = %c.oid, entra_tid = %c.tid, azp = c.azp.as_deref().unwrap_or(""),
+            app_only = c.is_app(), ip = %ip.0);
+    };
+    let shop_id: Uuid = sqlx::query_scalar("SELECT id FROM shops WHERE handle = $1::citext")
+        .bind(&b.shop)
+        .fetch_optional(&st.pool)
+        .await
+        .db()?
+        .ok_or_else(|| {
+            audit_denied("unknown_shop");
+            Error::Forbidden
+        })?;
+    let issuer = &entra.verifier.config().issuer;
+    let mut db = tx(&st, shop_id).await?;
+    let role = match entra.policy.decide(&c) {
+        Ok(r) => r,
+        Err(d) => {
+            // review round 4 F1: role loss in Entra demotes a linked row and ends its sessions now
+            let demoted = commercerack_auth::entra::on_denied(&mut db, issuer, &c.oid).await?;
+            commit(db).await?;
+            if let Some(uid) = demoted {
+                let n = token::revoke_staff_sessions(&st.pool, shop_id, uid).await?;
+                tracing::warn!(target: "audit", event = "admin.entra.demoted", shop_id = %shop_id,
+                    staff_id = %uid, entra_oid = %c.oid, sessions_revoked = n);
+            }
+            audit_denied(d.as_str());
+            return Err(Error::Forbidden);
+        }
+    };
+    let Some(uid) =
+        commercerack_auth::entra::sign_in_staff(&mut db, shop_id, issuer, &c, role).await?
+    else {
+        audit_denied("link_required");
+        return Err(Error::Forbidden);
+    };
+    commit(db).await?;
+    let token = token::create_session(
+        &st.pool,
+        shop_id,
+        token::Kind::Staff,
+        uid,
+        st.cfg.entra_session_ttl_hours,
+    )
+    .await?;
+    tracing::info!(target: "audit", event = "admin.login", method = "entra", outcome = "success",
+        shop_id = %shop_id, staff_id = %uid, role = role.as_str(), entra_oid = %c.oid, entra_tid = %c.tid,
+        azp = c.azp.as_deref().unwrap_or(""), app_only = c.is_app(), ip = %ip.0);
+    Ok(Json(TokenResponse { token }))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct EntraLink {
+    /// Microsoft Entra ID v2 access token for this API, of the person signed in with this session.
+    pub access_token: String,
+}
+
+/// Link the signed-in staff user (password session) to their Entra principal (`oid`). Entra sign-in
+/// never adopts an existing staff row by name (review round 4 F1); this explicit link is the only way.
+/// After it, the row is found by `oid`, its password is cleared and its role comes from Entra, except
+/// for the shop owner's row, which keeps its password and owner role. 403 when Entra grants no role
+/// (non-owner), 409 when the principal or the row is already linked, 404 when Entra is off.
+#[utoipa::path(post, path = "/auth/entra/link", tag = "admin", request_body = EntraLink, security(("bearer" = [])),
+    responses((status = 204), (status = 401), (status = 403), (status = 404), (status = 409), (status = 429)))]
+async fn entra_link(
+    State(st): State<AppState>,
+    ip: crate::limit::ClientIp,
+    s: Staff,
+    Body(b): Body<EntraLink>,
+) -> Result<StatusCode, Error> {
+    use commercerack_auth::entra::{EntraClaims, LinkError};
+    let entra = st.entra.as_ref().ok_or(Error::NotFound)?;
+    if s.via_api_key {
+        return Err(Error::Forbidden);
+    }
+    st.limits.sso(&ip)?;
+    let c: EntraClaims = entra.verifier.verify_claims(&b.access_token).await?;
+    let issuer = &entra.verifier.config().issuer;
+    let mut db = tx(&st, s.shop_id).await?;
+    let linked = commercerack_auth::entra::link_staff(
+        &mut db,
+        s.shop_id,
+        s.actor_id,
+        issuer,
+        &c.oid,
+        entra.policy.decide(&c).ok(),
+    )
+    .await?;
+    let outcome = match linked {
+        Ok(()) => "success",
+        Err(LinkError::AlreadyLinked) => "already_linked",
+        Err(LinkError::NoRole) => "no_role",
+    };
+    tracing::info!(target: "audit", event = "admin.entra.link", outcome, shop_id = %s.shop_id,
+        staff_id = %s.actor_id, entra_oid = %c.oid, entra_tid = %c.tid, ip = %ip.0);
+    match linked {
+        Ok(()) => {
+            commit(db).await?;
+            Ok(StatusCode::NO_CONTENT)
+        }
+        Err(LinkError::AlreadyLinked) => Err(Error::conflict("already linked to Entra")),
+        Err(LinkError::NoRole) => Err(Error::Forbidden),
     }
 }
 

@@ -31,6 +31,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(register))
         .routes(routes!(login))
         .routes(routes!(logout))
+        .routes(routes!(oidc_login))
         .routes(routes!(me, update_me))
         .routes(routes!(my_addresses, add_address))
         .routes(routes!(delete_address))
@@ -198,6 +199,59 @@ async fn login(
     )
     .await?;
     Ok(Json(Session { token, customer: c }))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct OidcLogin {
+    /// Access token (JWT) from the shop's OIDC provider (Zitadel), obtained by the client with
+    /// authorization code + PKCE (web) or the device grant (Godot). Never an ID token.
+    pub access_token: String,
+}
+
+/// Exchange an SSO (Zitadel) access token for a storefront session. One IdP login maps to one customer
+/// per shop. Sent with a valid customer `Authorization: Bearer crk_…`, it links the SSO login to that
+/// logged-in (password) account instead. Without one, the IdP must vouch for the email: the shop's guest
+/// record for it becomes the account. 404 when the server has no `CRK_OIDC_ISSUER`.
+#[utoipa::path(post, path = "/auth/oidc", tag = "storefront", request_body = OidcLogin,
+    responses((status = 200, body = Session), (status = 401), (status = 404), (status = 409), (status = 422), (status = 429)))]
+async fn oidc_login(
+    State(st): State<AppState>,
+    caller: MaybeCustomer,
+    ip: ClientIp,
+    Body(body): Body<OidcLogin>,
+) -> R<Session> {
+    let shop = caller.shop;
+    let verifier = st
+        .oidc
+        .for_shop(&st.pool, shop.id)
+        .await?
+        .ok_or(Error::NotFound)?;
+    st.limits.sso(&ip)?;
+    let identity = verifier.verify(&body.access_token).await?;
+    commercerack_auth::revoke::ensure_not_revoked(
+        &st.pool,
+        &identity.issuer,
+        &identity.subject,
+        identity.issued_at,
+    )
+    .await?;
+    let mut t = tx(&st, shop.id).await?;
+    let cid = customer::sign_in_oidc(&mut t, shop.id, &identity, caller.customer_id).await?;
+    let profile = customer::get(&mut t, cid).await?;
+    commit(t).await?;
+    let token = token::create_idp_session(
+        &st.pool,
+        shop.id,
+        token::Kind::Customer,
+        cid,
+        st.cfg.session_ttl_hours,
+        (&identity.issuer, &identity.subject),
+    )
+    .await?;
+    Ok(Json(Session {
+        token,
+        customer: profile,
+    }))
 }
 
 #[utoipa::path(post, path = "/auth/logout", tag = "storefront", security(("bearer" = [])), responses((status = 204)))]

@@ -2896,6 +2896,294 @@ async fn third_party_cannot_lock_out_account_and_ipv6_keyed_by_64(pool: PgPool) 
     );
 }
 
+fn totals4(c: &Value) -> [i64; 4] {
+    ["subtotal", "discount", "shipping", "total"]
+        .map(|k| c["totals"][k]["amount_minor"].as_i64().expect("minor"))
+}
+
+fn want4(v: &Value) -> [i64; 4] {
+    ["subtotal", "discount", "shipping", "total"].map(|k| v[k].as_i64().expect("want"))
+}
+
+/// App4.Dog giveaway (docs/app4dog-giveaway.md): a product-scoped fixed code equal to the toy's price
+/// makes one toy free while shipping & handling is still charged; it does nothing for other products,
+/// and once-per-customer stops a second free toy for the same email.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn giveaway_toy_free_shipping_charged(pool: PgPool) {
+    let t = T::new(pool).await;
+    let tok = t.admin("shop-a").await;
+    let f: Value = serde_json::from_str(include_str!("fixtures/giveaway.json")).expect("fx");
+    let (s, toy) = t
+        .call(
+            "POST",
+            "/admin/api/v1/products",
+            None,
+            Some(&tok),
+            Some(f["toy"].clone()),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{toy}");
+    let toy_v = toy["variants"][0]["id"].as_str().expect("v").to_owned();
+    let tee_v = t.product(&tok).await["variants"][0]["id"]
+        .as_str()
+        .expect("v")
+        .to_owned();
+    let (s, z) = t
+        .call(
+            "POST",
+            "/admin/api/v1/shipping_zones",
+            None,
+            Some(&tok),
+            Some(f["zone"].clone()),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{z}");
+    let mut rate = f["rate"].clone();
+    rate["zone_id"] = z["id"].clone();
+    let (s, r) = t
+        .call(
+            "POST",
+            "/admin/api/v1/shipping_rates",
+            None,
+            Some(&tok),
+            Some(rate),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{r}");
+    // unknown (or another shop's) product → 422; duplicates collapse
+    let mut bad = f["discount"].clone();
+    bad["product_ids"] = json!([toy["id"], "01a27000-0000-7000-8000-000000000000"]);
+    let (s, v) = t
+        .call(
+            "POST",
+            "/admin/api/v1/discount_codes",
+            None,
+            Some(&tok),
+            Some(bad),
+        )
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    let mut code = f["discount"].clone();
+    code["product_ids"] = json!([toy["id"], toy["id"]]);
+    let (s, d) = t
+        .call(
+            "POST",
+            "/admin/api/v1/discount_codes",
+            None,
+            Some(&tok),
+            Some(code),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{d}");
+    assert_eq!(d["product_ids"], json!([toy["id"]]), "{d}");
+
+    let apply = |cart: String| {
+        let t = &t;
+        let r = r["id"].clone();
+        async move {
+            let (s, c) = t
+                .call(
+                    "PATCH",
+                    &format!("/storefront/api/v1/carts/{cart}"),
+                    Some("a.test"),
+                    None,
+                    Some(json!({"shipping_rate_id": r})),
+                )
+                .await;
+            assert_eq!(s, StatusCode::OK, "{c}");
+            t.call(
+                "POST",
+                &format!("/storefront/api/v1/carts/{cart}/discount_codes"),
+                Some("a.test"),
+                None,
+                Some(json!({"code": "freetoy"})),
+            )
+            .await
+        }
+    };
+
+    // other product only: code refused
+    let tee_cart = t.cart("a.test", None, &tee_v, 1).await;
+    let (s, v) = apply(tee_cart.clone()).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains(f["tee_only_error"].as_str().expect("e"))),
+        "{v}"
+    );
+
+    // toy + tee: only the toy is free
+    let mixed = t.cart("a.test", None, &toy_v, 1).await;
+    let (s, v) = t
+        .call(
+            "POST",
+            &format!("/storefront/api/v1/carts/{mixed}/lines"),
+            Some("a.test"),
+            None,
+            Some(json!({"variant_id": tee_v, "quantity": 1})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, c) = apply(mixed).await;
+    assert_eq!(s, StatusCode::OK, "{c}");
+    assert_eq!(totals4(&c), want4(&f["toy_and_tee"]), "{c}");
+
+    // toy only: pay shipping & handling; order pending for that amount (Stripe PI amount = total − paid)
+    let cart = t.cart("a.test", None, &toy_v, 1).await;
+    let (s, c) = apply(cart.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{c}");
+    assert_eq!(totals4(&c), want4(&f["toy_only"]), "{c}");
+    let (s, o) = t
+        .call(
+            "POST",
+            &format!("/storefront/api/v1/carts/{cart}/checkout"),
+            Some("a.test"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{o}");
+    assert_eq!(o["financial_status"], "pending", "{o}");
+    assert_eq!(o["total"]["amount_minor"], f["toy_only"]["total"], "{o}");
+
+    // same email again: once per customer
+    let again = t.cart("a.test", None, &toy_v, 1).await;
+    let (s, v) = apply(again).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+
+    // re-address a fresh toy cart: (email, shipping_address) patch → apply code status
+    let attempt = |email: Value, addr: Option<Value>| {
+        let t = &t;
+        let toy_v = toy_v.clone();
+        let apply = &apply;
+        async move {
+            let cart = t.cart("a.test", None, &toy_v, 1).await;
+            let mut patch = json!({"email": email});
+            if let Some(a) = addr {
+                patch["shipping_address"] = a;
+            }
+            let (s, v) = t
+                .call(
+                    "PATCH",
+                    &format!("/storefront/api/v1/carts/{cart}"),
+                    Some("a.test"),
+                    None,
+                    Some(patch),
+                )
+                .await;
+            assert_eq!(s, StatusCode::OK, "{v}");
+            let (s, v) = apply(cart.clone()).await;
+            (s, v, cart)
+        }
+    };
+    // aliases of the same inbox (+tag, case, spaces) are the same customer
+    for e in f["alias_emails"].as_array().expect("aliases") {
+        let (s, v, _) = attempt(e.clone(), None).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{e}: {v}");
+        assert!(v.to_string().contains("already used"), "{v}");
+    }
+    // a new email at the same shipping address: once per address
+    let (s, v, _) = attempt(f["same_address_other_email"].clone(), None).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert!(v.to_string().contains("shipping address"), "{v}");
+    // a genuinely new household gets its toy
+    let h = &f["second_household"];
+    let (s, c, cart) = attempt(h["email"].clone(), Some(h["shipping_address"].clone())).await;
+    assert_eq!(s, StatusCode::OK, "{c}");
+    assert_eq!(totals4(&c), want4(&f["toy_only"]), "{c}");
+    let (s, o) = t
+        .call(
+            "POST",
+            &format!("/storefront/api/v1/carts/{cart}/checkout"),
+            Some("a.test"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{o}");
+
+    // race: two emails, one address, concurrent checkouts both pass preflight → the address unique
+    // index lets one order through; the other is 409 "… for this shipping address"
+    let r = &f["race_household"];
+    let mut carts = vec![];
+    for e in r["emails"].as_array().expect("emails") {
+        let (s, c, cart) = attempt(e.clone(), Some(r["shipping_address"].clone())).await;
+        assert_eq!(s, StatusCode::OK, "{c}");
+        carts.push(cart);
+    }
+    let (u0, u1) = (
+        format!("/storefront/api/v1/carts/{}/checkout", carts[0]),
+        format!("/storefront/api/v1/carts/{}/checkout", carts[1]),
+    );
+    let (a, b) = tokio::join!(
+        t.call("POST", &u0, Some("a.test"), None, None),
+        t.call("POST", &u1, Some("a.test"), None, None)
+    );
+    let mut got = [(a.0, a.1.to_string()), (b.0, b.1.to_string())];
+    got.sort_by_key(|g| g.0.as_u16()); // 201 before 409
+    assert_eq!(got[0].0, StatusCode::CREATED, "{}", got[0].1);
+    assert_eq!(got[1].0, StatusCode::CONFLICT, "{}", got[1].1);
+    assert!(got[1].1.contains("shipping address"), "{}", got[1].1);
+
+    // the unique index itself (what a checkout racing past preflight hits): redeeming for another order
+    // at a used address → 409 naming the address, not the email
+    let (s, tee_order) = t
+        .call(
+            "POST",
+            &format!("/storefront/api/v1/carts/{tee_cart}/checkout"),
+            Some("a.test"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{tee_order}");
+    let shop: uuid::Uuid = sqlx::query_scalar("SELECT id FROM shops WHERE handle = 'shop-a'")
+        .fetch_one(&t.pool)
+        .await
+        .expect("shop");
+    let id = |v: &Value| v.as_str().expect("id").parse::<uuid::Uuid>().expect("uuid");
+    let addr: commercerack_core::Address =
+        serde_json::from_value(r["shipping_address"].clone()).expect("addr");
+    let mut tx = commercerack_db::tenant_tx(&t.pool, shop).await.expect("tx");
+    let err = commercerack_discount::repo::redeem(
+        &mut tx,
+        shop,
+        id(&d["id"]),
+        id(&tee_order["id"]),
+        "zed@q.test",
+        &addr,
+        0,
+    )
+    .await
+    .expect_err("address already redeemed");
+    assert!(err.to_string().contains("shipping address"), "{err}");
+    drop(tx);
+
+    // review round 4 F4: a street line with nothing left after normalisation has no address key: the code
+    // is refused (not lumped together with every such address in the postcode), at apply and at redeem
+    let blank =
+        json!({"line1": " -- . ", "city": "London", "postal_code": "SW1A 1AA", "country": "GB"});
+    let (s, v, _) = attempt(json!("dash@q.test"), Some(blank.clone())).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert!(v.to_string().contains("street line"), "{v}");
+    let blank: commercerack_core::Address = serde_json::from_value(blank).expect("addr");
+    let mut tx = commercerack_db::tenant_tx(&t.pool, shop).await.expect("tx");
+    let err = commercerack_discount::repo::redeem(
+        &mut tx,
+        shop,
+        id(&d["id"]),
+        id(&tee_order["id"]),
+        "dash2@q.test",
+        &blank,
+        0,
+    )
+    .await
+    .expect_err("no address key");
+    assert!(err.to_string().contains("street line"), "{err}");
+}
+
 #[sqlx::test(migrator = "MIGRATOR")]
 #[ignore = "needs DATABASE_URL"]
 async fn fulfilled_order_cannot_be_cancelled(pool: PgPool) {

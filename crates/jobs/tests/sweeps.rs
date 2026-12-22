@@ -231,7 +231,8 @@ async fn worker_sweeps_payments(pool: PgPool) {
         payments_tick(&sweeper).await.expect("tick"),
         Some(SweepReport {
             cancelled: 1,
-            refunded: 0
+            refunded: 0,
+            reconciled: 0
         })
     );
     assert_eq!(payments_tick(&sweeper).await.expect("tick"), None);
