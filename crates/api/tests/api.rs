@@ -1908,6 +1908,176 @@ async fn non_superuser_login_role_serves_admin_and_checkout(pool: PgPool) {
     let _ = su;
 }
 
+/// Payments under the production role split (crk_app + crk_relay + crk_platform, non-superuser): a guest
+/// (cart id) and a signed-in customer (bearer) each create a PaymentIntent, a stranger with only the order
+/// id gets 404, and the capture webhook path (stripe_events dedup, ledger, order) pays the order.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn non_superuser_login_role_takes_payment(pool: PgPool) {
+    sqlx::query(
+        "DO $$ BEGIN CREATE ROLE crk_test_login LOGIN PASSWORD 'crk-test-login'; \
+         EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$",
+    )
+    .execute(&pool)
+    .await
+    .expect("role");
+    sqlx::query("GRANT crk_app, crk_relay, crk_platform TO crk_test_login")
+        .execute(&pool)
+        .await
+        .expect("grant");
+    let su = T::new(pool.clone()).await;
+    let opts = pool
+        .connect_options()
+        .as_ref()
+        .clone()
+        .username("crk_test_login")
+        .password("crk-test-login");
+    let restricted = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(opts)
+        .await
+        .expect("connect as crk_test_login");
+    let stripe = wiremock::MockServer::start().await;
+    let n = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    wiremock::Mock::given(wiremock::matchers::path("/v1/payment_intents"))
+        .respond_with(move |_: &wiremock::Request| {
+            let id = format!(
+                "pi_ns{}",
+                n.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            );
+            wiremock::ResponseTemplate::new(200).set_body_json(json!({
+                "id": id, "object": "payment_intent", "amount": 1, "currency": "usd",
+                "client_secret": format!("{id}_secret_x"), "livemode": false,
+                "status": "requires_payment_method", "capture_method": "automatic",
+                "confirmation_method": "automatic", "created": 1, "metadata": {},
+                "payment_method_types": ["card"], "amount_capturable": 0, "amount_received": 0
+            }))
+        })
+        .mount(&stripe)
+        .await;
+    let pay = commercerack_payments::PaymentsState::new(
+        restricted.clone(),
+        commercerack_payments::Config {
+            stripe_secret_key: "sk_test_x".into(),
+            stripe_publishable_key: "pk_test_x".into(),
+            stripe_webhook_secret: "whsec_x".into(),
+            stripe_api_base: Some(stripe.uri()),
+            payments_capture: None,
+        },
+    )
+    .expect("payments");
+    let t = T {
+        app: commercerack_api::app_with(
+            AppState::new(restricted.clone(), mem_cfg()).expect("state"),
+            Some(pay),
+        ),
+        pool: restricted.clone(),
+    };
+    let tok = t.admin("shop-a").await;
+    let p = t.product(&tok).await;
+    let small = p["variants"][0]["id"].as_str().expect("v").to_owned();
+    let checkout = |cart: String, bearer: Option<String>| {
+        let t = &t;
+        async move {
+            let (s, o) = t
+                .call(
+                    "POST",
+                    &format!("/storefront/api/v1/carts/{cart}/checkout"),
+                    Some("a.test"),
+                    bearer.as_deref(),
+                    None,
+                )
+                .await;
+            assert_eq!(s, StatusCode::CREATED, "{o}");
+            o["id"].as_str().expect("order id").to_owned()
+        }
+    };
+    let pay_req = |body: Value, bearer: Option<&str>| {
+        let mut r = Request::post("/storefront/api/v1/payments/intents")
+            .header("x-shop-domain", "a.test")
+            .header("content-type", "application/json");
+        if let Some(b) = bearer {
+            r = r.header("authorization", format!("Bearer {b}"));
+        }
+        r.body(Body::from(body.to_string())).expect("req")
+    };
+    let send = |req: Request<Body>| {
+        let app = t.app.clone();
+        async move {
+            let res = app.oneshot(req).await.expect("resp");
+            let st = res.status();
+            let b = res.into_body().collect().await.expect("b").to_bytes();
+            (
+                st,
+                serde_json::from_slice::<Value>(&b).unwrap_or(Value::Null),
+            )
+        }
+    };
+    // guest: order id alone → 404, with its cart id → intent
+    let guest_cart = t.cart("a.test", None, &small, 1).await;
+    let guest_order = checkout(guest_cart.clone(), None).await;
+    let (s, _) = send(pay_req(json!({ "order_id": guest_order }), None)).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, v) = send(pay_req(
+        json!({ "order_id": guest_order, "cart_id": guest_cart }),
+        None,
+    ))
+    .await;
+    assert_eq!(s, StatusCode::OK, "guest intent as non-superuser: {v}");
+    // signed-in customer: bearer lookup (crk_platform) + ownership check (crk_app, RLS)
+    let (s, reg) = t
+        .call(
+            "POST",
+            "/storefront/api/v1/customers",
+            Some("a.test"),
+            None,
+            Some(json!({"email": "bob@x.test", "password": "bob-password-1"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{reg}");
+    let bob = reg["token"].as_str().expect("token").to_owned();
+    let bob_cart = t.cart("a.test", Some(&bob), &small, 1).await;
+    let bob_order = checkout(bob_cart, Some(bob.clone())).await;
+    let (s, v) = send(pay_req(json!({ "order_id": bob_order }), Some(&bob))).await;
+    assert_eq!(s, StatusCode::OK, "customer intent as non-superuser: {v}");
+    let due = v["amount_minor"].as_i64().expect("amount");
+    // capture webhook path under crk_app (stripe_events is insert-only now)
+    let shop: uuid::Uuid = sqlx::query_scalar("SELECT id FROM shops WHERE handle = 'shop-a'")
+        .fetch_one(&su.pool)
+        .await
+        .expect("shop");
+    let capture = commercerack_payments::status::Transition {
+        stripe_intent_id: v["stripe_intent_id"].as_str().expect("pi").to_owned(),
+        shop_id: Some(shop),
+        status: Some(commercerack_payments::status::IntentStatus::Succeeded),
+        txn: Some(commercerack_payments::status::Txn {
+            kind: commercerack_payments::status::TxnKind::Sale,
+            status: commercerack_payments::status::TxnStatus::Success,
+            amount_minor: due,
+            currency: "USD".into(),
+            stripe_object_id: v["stripe_intent_id"].as_str().expect("pi").to_owned(),
+            failure_code: None,
+        }),
+    };
+    for _ in 0..2 {
+        commercerack_payments::ledger::apply_event(
+            &restricted,
+            shop,
+            "evt_ns",
+            "payment_intent.succeeded",
+            &capture,
+        )
+        .await
+        .expect("apply as non-superuser");
+    }
+    let fin: String = sqlx::query_scalar("SELECT financial_status FROM orders WHERE id = $1::uuid")
+        .bind(&bob_order)
+        .fetch_one(&su.pool)
+        .await
+        .expect("order");
+    assert_eq!(fin, "paid");
+}
+
 /// Review: a 100 % discount (or gift cards covering everything) leaves nothing to collect; the order is
 /// paid at checkout and `order.paid` fires (it used to stay `pending` forever).
 #[sqlx::test(migrator = "MIGRATOR")]
