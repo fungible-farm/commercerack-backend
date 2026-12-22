@@ -1,11 +1,14 @@
 //! commercerack-auth: argon2id passwords, opaque bearer tokens (sha256 at rest), staff RBAC,
-//! and axum extractors that resolve the tenant (`Shop`) and principal (`Staff`, `Customer`).
+//! OIDC access-token verification (Zitadel customers, Entra staff), and axum extractors that resolve the tenant (`Shop`) and principal (`Staff`, `Customer`).
 
+pub mod entra;
 pub mod extract;
+pub mod oidc;
 pub mod password;
+pub mod revoke;
 pub mod token;
 
-pub use extract::{Customer, MaybeCustomer, Shop, Staff};
+pub use extract::{Customer, IdentityLinker, MaybeCustomer, OidcBearer, Shop, Staff};
 
 use serde::{Deserialize, Serialize};
 

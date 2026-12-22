@@ -11,7 +11,18 @@ exclude_globs = [
     "crates/core/src/config.rs",
 ]
 # Skip trivial serde/Display-ish fns that mutate into noise.
-exclude_re = ["impl Debug", "<impl Serialize", "<impl Deserialize"]
+# Equivalent mutants: `elapsed() < window` vs `<=` differ only when elapsed equals the window to the
+# nanosecond (wall clock; not observable in a test without a fake clock): JWKS throttle / max age,
+# userinfo cache TTL (review round 4 F3/F5).
+exclude_re = [
+    "impl Debug",
+    "<impl Serialize",
+    "<impl Deserialize",
+    "replace < with <= in Verifier::recently_attempted",
+    "replace < with <= in Verifier::is_fresh",
+    "replace < with <= in Verifier::cache_get",
+    "replace < with <= in Verifier::cache_put",
+]
 timeout_multiplier = 3.0
-# workspace + DB runs (mutants-diff) exceed the auto timeout derived from a warm baseline
-minimum_test_timeout = 120
+# workspace + DB runs (mutants-diff) exceed the auto timeout; worker tests wait out their 10–15 s bounds per mutant (e.g. relay_once → Ok(0)), so allow 300 s
+minimum_test_timeout = 300

@@ -77,3 +77,36 @@ their own checkout). The `rust` CI job still runs the PR's code without secrets.
 Verification at the last fix commit: `just rust-ci` 92 passed; `just api-test` 42 passed (PG); `just workflow-policy`
 clean (policy + 8 script tests); actionlint 1.7 clean on `review.yml`/`rust.yml`; `just mutants` 294 mutants, 244
 caught, 50 unviable, 0 missed.
+
+## 2026-12-21: round 4, post-signoff (reviewed head `c823dd6`)
+
+Report: `/mnt/project-files/reviews/round-4-post-signoff.md` (single-context review with lanes, one critic round;
+no independent subagents). Verdict there: MERGE-WITH-FIXES. Every finding was re-verified from the code
+before the fix. A regression test was written first and run against the unfixed code. "Did not compile" means
+the test needed an API the fix adds.
+
+| # | finding (severity) | verified how | regression test (failed first with) | fix commit |
+|---|---|---|---|---|
+| F1 | Entra SSO adopts a password staff row by `preferred_username` and writes its role. Role removal 403s before any reset, so the password login keeps Owner. A Staff-only principal with the owner's name demotes the owner (Medium) | **Confirmed** by code (`ON CONFLICT (shop_id, email) DO UPDATE`, `decide` before `sign_in_staff`) and by test | `api::entra password_rows_are_not_adopted_by_sign_in_name` (Entra login 200, want 403), `explicit_link_then_role_loss_demotes` and `owner_link_is_never_demoted_by_sso` (link route 404) | `7b8ad3a` fix(auth)!: rows found only by `oid`. A first sign-in provisions a new passwordless row; a name already taken → 403 `link_required`. `POST /admin/api/v1/auth/entra/link` (own password session + Entra token) makes the row Entra-only (password cleared, role from Entra). Entra denial of a linked row → demoted to staff, password cleared, sessions deleted (`admin.entra.demoted`). The shop owner's password row is never demoted or cleared by SSO |
+| F2 | An authentic but unparseable Stripe webhook was acked and dropped, and there was no reconciler: customer charged, order expires (Medium) | **Confirmed** by code (`BadParse` → 200; `sweep.rs` had no intent re-fetch) | `payments::signed_but_unparseable_event_is_kept_and_retried` (was 200), `sweep_reconciles_open_intent_with_stripe`, `sweep_rechecks_open_intents_sparingly` (did not compile: no `SweepReport::reconciled` / table) | `5d4b27c` fix(payments): raw event kept in `stripe_unparsed_events` (platform table). Ledger types → 500 so Stripe retries; others acked. The sweep fetches open intents 10 min–7 days old (≤ every 15 min, ≤ 100/shop/pass) and applies changes via `ledger::apply_event` (`reconcile:<pi>:<Status>`). The late real webhook is a no-op. `4980422` adds the `is_ledger_event` unit test (mutant) |
+| F3 | JWKS keys cached for the process lifetime: a key the IdP removed stays trusted until restart (Low/Medium) | **Confirmed** by code (refetch only on an unknown `kid`) | `auth::oidc removed_jwks_key_is_dropped_after_max_age` (did not compile: no `with_jwks_max_age`) | `472d857` fix(auth): 1 h max age, after which the set is refetched and replaced (not merged). A failed refetch of a stale set fails closed (throttled). Discovery stays cached (it holds only the issuer and URLs, which are pinned) |
+| F4 | `address_key` dropped non-ASCII: non-Latin streets in one postcode shared a key; homoglyphs changed the key (Low) | **Confirmed**: `東京都港区芝公園4-2-8` → `JP\|1050011\|` | `discount::rules address_key_is_unicode_aware` (did not compile: `String` key, and the old key merged both Tokyo houses); `api::giveaway_toy_free_shipping_charged` extended | `64968e1` fix(discount): NFKC + full case fold (`caseless`) + UTS 39 skeleton for non-ASCII (`unicode-security`), Unicode alphanumerics kept. ASCII keys are unchanged (fixture). No line1 left → `None`, and apply/redeem refuse with `AddressRequired` |
+| F5 | The direct IdP bearer path had no limiter and called userinfo on every request for unlinkable tokens (Low) | **Confirmed** by code (`customer_from_idp_token` → `v.verify(t)` each time) | `auth::oidc userinfo_answers_are_cached_briefly` (did not compile: no `with_userinfo_ttl`), lib `userinfo_cache_expires_and_is_bounded` | `bfc8425` fix(auth): userinfo answers cached 60 s (profile per subject, a 401 per token; errors not cached; ≤ 10k entries). This bounds IdP calls to one per user per minute. **Not done:** a per-IP limiter on the extractor. The cache removes the amplification, and the remaining cost is a local signature check |
+| F6 | Once-per-customer keys changed format with no backfill: legacy raw-email rows let an alias redeem again (Low) | **Confirmed** by test (before the backfill `used_by("ab@gmail.com")` is false against `A.B+promo@gmail.com`) | `discount::backfill legacy_once_keys_are_canonicalised` (did not compile: no `backfill_once_keys`) | `b9be345` fix(discount): `repo::backfill_once_keys` rewrites `once_key` to `email_key` per shop under an advisory lock and skips collisions. It runs once (`data_migrations`, migration `20261221060000`) after the schema migrations in every `commercerack` command. `once_per_address` keys are not backfilled: they arrived in this unmerged PR, so no deployment holds them |
+| F7 | Godot CI downloads the engine without a checksum (Low) | **Confirmed** (`godot.yml`) | `scripts/test_workflow_downloads.py` (in `just workflow-policy`) failed on `godot.yml` | `90a0d8e` ci(godot): SHA-512 `fd52bb4b…c2a45a` from the release `SHA512-SUMS.txt`, also checked against a downloaded copy, verified with `sha512sum -c` |
+| nit | `check_products` bound a second parameter that the query does not use | Confirmed | none (behaviour unchanged; covered by the giveaway e2e) | `2552035` |
+
+Refuted: none of the seven. Disputed items D1–D3 (an Entra role applies to every shop; IdP access tokens are not
+shop-bound; `email_verified` trust is per issuer) are design decisions waiting for owner confirmation. They are
+unchanged here.
+
+Verification at the last commit of this round: `just rust-ci` (fmt, clippy pedantic `-D warnings`, 138 tests) ok; `just api-test`
+83 DB tests ok (PG 16, superuser); `just sso-test` 32 ok; `just workflow-policy` ok (10 script tests);
+`commercerack migrate` smoke on an empty DB records the backfill marker. Narrow `cargo mutants --in-diff` of
+the round-4 diff (DB-bound files with `--include-ignored`): 69 mutants, 58 caught, 11 unviable, **0 missed**.
+That count is after `4980422` killed the single survivor. Non-superuser (`crk_login`, member of
+`crk_app`/`crk_platform`/`crk_relay`): `api::entra` 6/6 (helpers now use the tenant tx), `sso_issuers` 2/2 and
+`db`/`jobs` pass. Some older suites fail in their own setup when run as a non-superuser: the payments setup and
+`sso::verified_email_adopts_guest_never_password_account` insert through the raw pool under forced RLS, and 5
+`api` tests read tenant tables directly or `GRANT` a role. That is unrelated to round 4. Not run:
+`godot-sso-test` (no Godot binary here).

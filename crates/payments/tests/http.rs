@@ -321,26 +321,45 @@ async fn cumulative_refunds_become_order_increments(pool: PgPool) {
     assert_eq!(refunds, 1, "one ledger row per charge, upserted");
 }
 
-/// A correctly signed event the SDK cannot parse (API-version drift) must not 400-loop for 3 days.
+/// Review round 4 F2: a correctly signed event the SDK cannot parse (API-version drift) is kept verbatim
+/// for reconciliation. Types the ledger consumes get a 5xx, so Stripe retries (and the sweep reconciles);
+/// other types are acked (no 3-day retry loop for events we would ignore anyway).
 #[sqlx::test(migrator = "MIGRATOR")]
 #[ignore = "needs DATABASE_URL"]
-async fn signed_but_unparseable_event_is_acked(pool: PgPool) {
+async fn signed_but_unparseable_event_is_kept_and_retried(pool: PgPool) {
     let t = setup(pool).await;
-    let (s, _) = t
-        .hook(
-            &event(
-                "evt_drift",
-                "payment_intent.succeeded",
-                json!({ "id": 5, "object": "payment_intent" }),
-            ),
-            WHSEC,
-        )
-        .await;
-    assert_eq!(
-        s,
-        StatusCode::OK,
-        "authentic payload, unknown shape: ack + log"
+    let drift = event(
+        "evt_drift",
+        "payment_intent.succeeded",
+        json!({ "id": 5, "object": "payment_intent" }),
     );
+    let (s, _) = t.hook(&drift, WHSEC).await;
+    assert!(
+        s.is_server_error(),
+        "ledger event: Stripe must retry, got {s}"
+    );
+    let (s, _) = t.hook(&drift, WHSEC).await;
+    assert!(s.is_server_error());
+    let kept: Vec<(String, String, i32, Value)> = sqlx::query_as(
+        "SELECT id, event_type, attempts, payload FROM stripe_unparsed_events ORDER BY id",
+    )
+    .fetch_all(&t.pool)
+    .await
+    .expect("kept");
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        (kept[0].0.as_str(), kept[0].1.as_str(), kept[0].2),
+        ("evt_drift", "payment_intent.succeeded", 2)
+    );
+    assert_eq!(kept[0].3["data"]["object"]["id"], 5, "raw payload kept");
+
+    let other = event(
+        "evt_other",
+        "customer.created",
+        json!({ "id": 5, "object": "customer" }),
+    );
+    let (s, _) = t.hook(&other, WHSEC).await;
+    assert_eq!(s, StatusCode::OK, "not a ledger event: ack");
     let (s, _) = t
         .hook(
             &event("evt_x", "payment_intent.succeeded", pi(&t, "succeeded")),
@@ -348,6 +367,119 @@ async fn signed_but_unparseable_event_is_acked(pool: PgPool) {
         )
         .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "bad signature still rejected");
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM stripe_unparsed_events")
+        .fetch_one(&t.pool)
+        .await
+        .expect("n");
+    assert_eq!(n, 2, "forged events are never stored");
+}
+
+/// Review round 4 F2: a capture whose webhook never got applied (dropped, unparseable past Stripe's
+/// retries) is found by the sweep: open intents older than 10 minutes are fetched from Stripe and the
+/// status applied like a webhook, so the order is paid instead of expiring with the customer charged.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn sweep_reconciles_open_intent_with_stripe(pool: PgPool) {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let stripe = MockServer::start().await;
+    let cfg = cfg_at(&stripe.uri());
+    let t = setup_with(pool, cfg.clone()).await;
+    Mock::given(method("GET"))
+        .and(path(format!("/v1/payment_intents/{PI}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(pi(&t, "succeeded")))
+        .mount(&stripe)
+        .await;
+    let gets = async || {
+        stripe
+            .received_requests()
+            .await
+            .expect("recorded")
+            .iter()
+            .filter(|r| r.method.as_str() == "GET")
+            .count()
+    };
+    let sweeper =
+        commercerack_payments::sweep::Sweeper::new(t.pool.clone(), &cfg).expect("sweeper");
+    assert_eq!(sweeper.run_once().await.expect("sweep").reconciled, 0);
+    assert_eq!(gets().await, 0, "fresh intent: its webhook may still come");
+
+    sqlx::query("UPDATE payment_intents SET created_at = now() - interval '11 minutes'")
+        .execute(&t.pool)
+        .await
+        .expect("age");
+    let r = sweeper.run_once().await.expect("sweep");
+    assert_eq!(r.reconciled, 1);
+    assert_eq!(t.intent_status().await, "succeeded");
+    assert_eq!(t.order_fin().await, ("paid".into(), 1999, 0));
+    assert_eq!(
+        sweeper.run_once().await.expect("sweep").reconciled,
+        0,
+        "terminal: not fetched again"
+    );
+    assert_eq!(gets().await, 1);
+
+    // the real webhook arriving later does not pay twice
+    let (code, body) = t
+        .hook(
+            &event("evt_late", "payment_intent.succeeded", pi(&t, "succeeded")),
+            WHSEC,
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(t.order_fin().await, ("paid".into(), 1999, 0));
+}
+
+/// Review round 4 F2: an intent still open at Stripe is only re-checked every 15 minutes, and Stripe
+/// errors are retried on a later sweep.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn sweep_rechecks_open_intents_sparingly(pool: PgPool) {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let stripe = MockServer::start().await;
+    let cfg = cfg_at(&stripe.uri());
+    let t = setup_with(pool, cfg.clone()).await;
+    sqlx::query("UPDATE payment_intents SET created_at = now() - interval '1 hour'")
+        .execute(&t.pool)
+        .await
+        .expect("age");
+    let sweeper =
+        commercerack_payments::sweep::Sweeper::new(t.pool.clone(), &cfg).expect("sweeper");
+    // Stripe down: nothing applied, retried next sweep
+    assert_eq!(sweeper.run_once().await.expect("sweep").reconciled, 0);
+    Mock::given(method("GET"))
+        .and(path(format!("/v1/payment_intents/{PI}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(pi(&t, "requires_payment_method")))
+        .mount(&stripe)
+        .await;
+    assert_eq!(
+        sweeper.run_once().await.expect("sweep").reconciled,
+        1,
+        "checked"
+    );
+    assert_eq!(t.intent_status().await, "requires_payment_method");
+    assert_eq!(
+        sweeper.run_once().await.expect("sweep").reconciled,
+        0,
+        "not again within 15 min"
+    );
+    sqlx::query("UPDATE payment_intents SET reconciled_at = now() - interval '16 minutes'")
+        .execute(&t.pool)
+        .await
+        .expect("age");
+    assert_eq!(sweeper.run_once().await.expect("sweep").reconciled, 1);
+    sqlx::query(
+        "UPDATE payment_intents SET created_at = now() - interval '8 days', reconciled_at = NULL",
+    )
+    .execute(&t.pool)
+    .await
+    .expect("age");
+    assert_eq!(
+        sweeper.run_once().await.expect("sweep").reconciled,
+        0,
+        "abandoned > 7 days: left alone"
+    );
 }
 
 /// Stripe may deliver refund totals out of order; an older (smaller) running total must not roll the ledger back.
