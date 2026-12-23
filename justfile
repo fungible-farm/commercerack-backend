@@ -61,7 +61,7 @@ mutants *args:
 # `shard` = k/n (k from 0), round-robin so each shard gets a mix of files; CI runs one job per shard.
 # `just mutants-diff origin/x` (all), `just mutants-diff origin/x 2/6 -j 2` or `base=origin/x shard=2/6`
 # mutation testing of lines changed vs base (PR gate): whole workspace incl. DB tests (needs DATABASE_URL)
-mutants-diff base="origin/master" shard="0/1" *args:
+mutants-diff base="origin/main" shard="0/1" *args:
     git diff {{trim_start_match(base, "base=")}}...HEAD > mutants.diff
     cargo mutants --no-shuffle --in-diff mutants.diff --test-workspace=true --shard {{trim_start_match(shard, "shard=")}} --sharding round-robin {{args}} -- -- --include-ignored
 
@@ -133,7 +133,7 @@ gauntlet_sha := "87ac0e388f0a5a5a8eb7a6e061acf9e2664fefdd"
 review_tools := "Read,Grep,Glob,Task,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git status:*),Bash(git rev-parse:*),Bash(git merge-base:*),Bash(cargo test:*),Bash(cargo clippy:*),Bash(just rust-ci),Bash(just api-test)"
 
 # review-council skill (github.com/ianpcook/review-council-skill) → reviews/review-council.md
-review-council $base="origin/master":
+review-council $base="origin/main":
     #!/usr/bin/env bash
     set -euo pipefail
     base="${base#base=}"
@@ -145,7 +145,7 @@ review-council $base="origin/master":
       --output-format text | tee reviews/review-council.log
 
 # code-gauntlet plugin (github.com/liatrio-labs/claude-code-gauntlet), local branch mode → reviews/code-gauntlet.md
-gauntlet $base="origin/master":
+gauntlet $base="origin/main":
     #!/usr/bin/env bash
     set -euo pipefail
     base="${base#base=}"
