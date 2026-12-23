@@ -2,7 +2,7 @@
 name: godot
 on:
   push:
-    branches: [master]
+    branches: [main]
     paths: ["examples/godot-shop/**", ".github/workflows/godot.yml"]
   pull_request:
     paths: ["examples/godot-shop/**", ".github/workflows/godot.yml"]

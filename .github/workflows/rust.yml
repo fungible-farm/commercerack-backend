@@ -2,7 +2,7 @@
 name: rust
 on:
   push:
-    branches: [master]
+    branches: [main]
   pull_request:
 permissions:
   contents: read
@@ -38,7 +38,7 @@ jobs:
       - run: docker build -t commercerack:ci .
       - run: docker run --rm commercerack:ci openapi > /dev/null
   # Mutation testing (cargo-mutants) of lines this PR changes, incl. the DB tests; full pure-crate run:
-  # `just mutants`. 16 round-robin shards (2 of 10 shards hit the 90 min timeout with the master base + 300 s test timeout). Each shard
+  # `just mutants`. 16 round-robin shards (2 of 10 shards hit the 90 min timeout with the main base + 300 s test timeout). Each shard
   # restores its own rust-cache, pre-builds the workspace tests and hands that target/ to the mutant
   # build dirs (--copy-target=true), so mutants build incrementally instead of from cold. Each shard
   # fails on any MISSED or TIMEOUT mutant: same gate as one unsharded run.
