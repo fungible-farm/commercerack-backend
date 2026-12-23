@@ -2,7 +2,7 @@
 
 ## Is this a Shopify-like integration framework?
 
-Yes, headless. A greenfield Rust commerce API (no Perl, no legacy compatibility) with two REST surfaces and a
+Yes, headless. A Rust commerce API with two REST surfaces and a
 published OpenAPI 3 spec:
 
 | Surface | Auth | Use from a game |

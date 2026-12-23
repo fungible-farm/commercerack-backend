@@ -1,4 +1,4 @@
-# 🤓 Greenfield commerce platform workspace (port-map/00-rust-port-plan.md §4). Perl tree is reference only.
+# 🤓 Greenfield commerce platform workspace.
 [workspace]
 resolver = "3"
 members = ["crates/*"]

@@ -1,6 +1,6 @@
 //! commercerack-shipping: zones (countries, optional provinces) + rates, and the pure `quote` function.
 //!
-//! Rules (legacy ZSHIP ideas, not a port):
+//! Rules:
 //! - A zone matches when the destination country is in `countries` and either `provinces` is empty
 //!   or contains the destination province. Province-specific zones win: if any matches, country-wide
 //!   zones are ignored (e.g. "Hawaii + Alaska" overrides "US").

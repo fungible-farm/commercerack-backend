@@ -25,10 +25,10 @@ use tokio::sync::{OnceCell, RwLock};
 const JWKS_MIN_REFRESH: Duration = Duration::from_secs(30);
 /// Max age of the cached key set (review round 4 F3): after it the set is refetched and replaced, so a key
 /// the IdP removed stops verifying within this time, without a restart.
-const JWKS_MAX_AGE: Duration = Duration::from_secs(3600);
+const JWKS_MAX_AGE: Duration = Duration::from_hours(1);
 /// How long a userinfo answer is reused (review round 4 F5): a profile per subject, a 401 per token. Bounds
 /// IdP calls from a signed-but-unlinkable token used as the storefront bearer to one per user per TTL.
-const USERINFO_TTL: Duration = Duration::from_secs(60);
+const USERINFO_TTL: Duration = Duration::from_mins(1);
 /// Entries kept at most; when full, expired ones are dropped, then everything.
 const USERINFO_CACHE_MAX: usize = 10_000;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);

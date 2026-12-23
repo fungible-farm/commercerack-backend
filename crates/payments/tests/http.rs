@@ -1154,78 +1154,39 @@ async fn set_order_money(t: &T, code: &str, minor: i64) {
     .expect("intent money");
 }
 
-/// Gap 1: ISK/UGX are ISO zero-decimal but Stripe takes them ×100; sending ISO units charged 1/100.
+/// Currencies whose Stripe unit differs from the ISO minor unit are refused before any Stripe call.
 #[sqlx::test(migrator = "MIGRATOR")]
 #[ignore = "needs DATABASE_URL"]
-async fn isk_is_charged_in_stripe_units(pool: PgPool) {
+async fn unit_mismatch_currencies_are_refused_before_stripe(pool: PgPool) {
     let stripe = stripe_stub().await;
     let t = setup_with(pool, cfg_at(&stripe.uri())).await;
-    set_order_money(&t, "ISK", 5000).await; // 5 000 kr
-    let (code, body) = send(&t.app, intent_req(&t, t.order)).await;
-    assert_eq!(code, StatusCode::OK, "{body}");
-    assert_eq!(body["amount_minor"], 5000, "API reports order units");
-    let reqs = stripe.received_requests().await.expect("recorded");
-    let sent = &sent_forms(&reqs, "/v1/payment_intents")[0];
-    assert_eq!(sent["currency"], "isk");
-    assert_eq!(
-        sent["amount"], "500000",
-        "Stripe ISK is two-decimal: 5 000 kr → 500000"
-    );
-}
-
-/// Gap 1 (inbound): webhook amounts in Stripe ISK units map back to the order's ISO units.
-#[sqlx::test(migrator = "MIGRATOR")]
-#[ignore = "needs DATABASE_URL"]
-async fn isk_webhook_amounts_map_to_order_units(pool: PgPool) {
-    let t = setup(pool).await;
-    set_order_money(&t, "ISK", 5000).await;
-    let mut o = pi(&t, "succeeded");
-    o["currency"] = json!("isk");
-    o["amount"] = json!(500_000);
-    o["amount_received"] = json!(500_000);
-    let (_, body) = t
-        .hook(&event("evt_1", "payment_intent.succeeded", o), WHSEC)
-        .await;
-    assert_eq!(
-        body["result"]["order_outcome"]["applied"]["paid_minor"], 5000,
-        "{body}"
-    );
-    assert_eq!(t.order_fin().await, ("paid".into(), 5000, 0));
-    let mut c = object("charge");
-    c["payment_intent"] = json!(PI);
-    c["metadata"] = json!({ "shop_id": t.shop });
-    c["currency"] = json!("isk");
-    c["amount_refunded"] = json!(100_000); // 1 000 kr
-    t.hook(&event("evt_2", "charge.refunded", c), WHSEC).await;
-    assert_eq!(
-        t.order_fin().await,
-        ("partially_refunded".into(), 5000, 1000)
-    );
-}
-
-/// Gap 1: three-decimal currencies (KWD, BHD, JOD, OMR, TND) were refused as "not supported by Stripe"
-/// (async-stripe-types has no variant for them). Exact multiples of 10 fils are charged as-is; anything
-/// Stripe cannot charge exactly is refused before any Stripe call, never rounded.
-#[sqlx::test(migrator = "MIGRATOR")]
-#[ignore = "needs DATABASE_URL"]
-async fn kwd_is_charged_in_three_decimal_units(pool: PgPool) {
-    let stripe = stripe_stub().await;
-    let t = setup_with(pool, cfg_at(&stripe.uri())).await;
-    set_order_money(&t, "KWD", 5125).await;
-    let (code, body) = send(&t.app, intent_req(&t, t.order)).await;
-    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    for cur in ["ISK", "KWD"] {
+        set_order_money(&t, cur, 5000).await;
+        let (code, body) = send(&t.app, intent_req(&t, t.order)).await;
+        assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{cur} {body}");
+    }
     assert!(
         stripe.received_requests().await.expect("rec").is_empty(),
         "refused before Stripe"
     );
-    set_order_money(&t, "KWD", 5120).await; // 5.120 KWD
-    let (code, body) = send(&t.app, intent_req(&t, t.order)).await;
+}
+
+/// A Connect event (`account` set) must never touch this platform's ledger, even with our metadata on it.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn connect_account_events_are_ignored(pool: PgPool) {
+    let t = setup(pool).await;
+    let mut ev: Value = serde_json::from_str(&event(
+        "evt_acct",
+        "payment_intent.succeeded",
+        pi(&t, "succeeded"),
+    ))
+    .expect("json");
+    ev["account"] = json!("acct_other");
+    let (code, body) = t.hook(&ev.to_string(), WHSEC).await;
     assert_eq!(code, StatusCode::OK, "{body}");
-    assert_eq!(body["currency"], "KWD");
-    let reqs = stripe.received_requests().await.expect("recorded");
-    let sent = &sent_forms(&reqs, "/v1/payment_intents")[0];
-    assert_eq!(sent["currency"], "kwd");
-    assert_eq!(sent["amount"], "5120");
+    assert_eq!(body["result"]["applied"], "ignored_account", "{body}");
+    assert_eq!(t.order_fin().await, ("pending".into(), 0, 0));
 }
 
 fn refunded_charge(t: &T, total: i64) -> Value {
