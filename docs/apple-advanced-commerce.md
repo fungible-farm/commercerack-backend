@@ -71,7 +71,7 @@ Facts checked 2026-12-20:
 | Concern | Amazon IAP | Plan impact |
 |---|---|---|
 | Client | Appstore SDK (Amazon IAP) in the Fire OS build. Godot needs an Android plugin for it; the Capacitor build uses an IAP plugin | Separate `amazon` flavor of the Android build. Play Billing isn't on Fire |
-| Pricing | **Fixed SKUs** set in the Developer Console (list price, converted per marketplace). **No per-request server price**, unlike ACA | Our price layer (§4.1) can't drive Amazon. Options: one SKU per critter (bulk-uploaded from the catalog), or price-tier SKUs (`critter.tier.499`) with the critter chosen server-side (Q21) |
+| Pricing | **Fixed SKUs** set in the Developer Console (list price, converted per marketplace). **No per-request server price**, unlike ACA | Our price layer (§4.1) can't drive Amazon. **One SKU per critter**, bulk-uploaded from the catalog with prices from the translation layer (Q21 resolved) |
 | Purchase verification | **RVS** (Receipt Verification Service) REST call per receipt with a **shared secret**. A cloud sandbox exists ([RVS](https://developer.amazon.com/docs/in-app-purchasing/rvs-overview.html)) | 🚩 The secret travels in the URL path, so URL logging must be redacted. Store it in SSM Parameter Store (SecureString) per app |
 | Server notifications | **RTN**: an SNS-format HTTPS POST to our endpoint, confirmed via a token flow. Types include `CONSUMABLE_PURCHASED/CANCELLED`, `ENTITLEMENT_PURCHASED/CANCELLED` and `SUBSCRIPTION_*`. Ignore unknown types. `betaProductTransaction=true` marks Live App Testing traffic ([RTN](https://developer.amazon.com/docs/in-app-purchasing/real-time-notifications)) | `POST /webhooks/amazon/{shop_id}`: verify the SNS signature (cert host `sns.*.amazonaws.com`), then **re-verify the receipt with RVS** before writing anything. De-dup on the SNS `MessageId` |
 | NFTs | No Amazon NFT policy found (UNVERIFIED) | Default to the iOS-like rule (no NFT unlocks) until confirmed (Q22) |
@@ -282,7 +282,7 @@ Limits we validate before signing:
 
 `quote(variant, storefront, apple_currency, customer) -> Quote{price_milli, fx_rate, fx_as_of, discount_minor}` works in this order:
 1. **Base price.** Use the catalog `price_minor` in the shop currency, after scoped discounts and loyalty redemptions (§4b). This is the existing `cart::pricing` and `discount` logic, not a new price source.
-2. **FX.** If the storefront currency differs, convert with the latest `fx_rates` row (global reference data with no `shop_id`, like `stripe_events`). Rates are refreshed daily by `crk-worker` from the **ECB euro foreign exchange reference rates** (Q12 resolved). The ECB publishes them once per working day around 16:00 CET for about 30 currencies, all quoted against EUR, so cross rates are computed through EUR. The fetch is a `reqwest` GET of the daily XML plus a `quick-xml` parse, about 40 lines. Currencies Apple supports but the ECB does not (e.g. NGN, PKR, VND, KZT, TZS) need a fallback (Q18) or are disabled for that storefront. Math uses `rust_decimal`; no floats.
+2. **FX.** If the storefront currency differs, convert with the latest `fx_rates` row (global reference data with no `shop_id`, like `stripe_events`). Rates are refreshed daily by `crk-worker` from the **ECB euro foreign exchange reference rates** (Q12 resolved). The ECB publishes them once per working day around 16:00 CET for about 30 currencies, all quoted against EUR, so cross rates are computed through EUR. The fetch is a `reqwest` GET of the daily XML plus a `quick-xml` parse, about 40 lines. Currencies Apple supports but the ECB does not (e.g. NGN, PKR, VND, KZT, TZS) are **disabled** for that storefront (Q18 resolved). Math uses `rust_decimal`; no floats.
 3. **Round.** Round to Apple's decimals for that currency (the override table: JPY, KRW, HUF, TWD … have 0), using the rounding policy set per shop (`ceil` / `nearest` / `charm .99`). Then convert to milli.
 4. **Freeze.** The quote is written to `appstore_requests.payload` with the FX rate and `as_of`. The order records both the Apple-currency amount and the shop-currency equivalent, so reporting is exact and Apple's later price-point drift doesn't matter.
 5. A quote is valid for 15 min. After that, `/appstore/requests` re-quotes.
@@ -370,7 +370,7 @@ The owner says notes exist in their Claude project notes ("app4.dog" or "crypt0"
 **Shape** (YAGNI until the notes are in):
 - A trait `ChainAnchor { anchor(digest) -> TxRef; verify(digest, TxRef) }` in `commercerack-core`. The default impl is `NoopAnchor`.
 - A future Substrate impl uses **`subxt`** (Parity's Rust client), the library route rather than hand-written RPC.
-- Use: **mint critter NFTs** (metadata = OCI digest + attestation hash), and transfer them on resale. Candidates: Polkadot Asset Hub `nfts` pallet, or a Kusama/Polkadot NFT parachain. Chain choice is Q19. On iOS, nothing is unlocked by chain state (§0.2).
+- Use: **mint critter NFTs** (metadata = OCI digest + attestation hash), and transfer them on resale. Chain: **Polkadot Asset Hub `nfts` pallet** (Q19 resolved). On iOS, nothing is unlocked by chain state (§0.2).
 
 **Apple constraints** (App Review Guidelines 3.1.1 / 3.1.5):
 
@@ -382,7 +382,7 @@ The owner says notes exist in their Claude project notes ("app4.dog" or "crypt0"
 | FURT as an on-chain token earned for in-app actions | **Banned** on iOS (3.1.5: crypto apps may not give currency for completing tasks). FURT stays off-chain on iOS |
 | Wallet features | Only if the app is published by an organization (3.1.5) |
 
-Q17: confirm the chain's purpose once the notes are found.
+Q17/Q19 resolved: Polkadot Asset Hub `nfts` (owner 2026-12-23).
 
 ## 5. Notification handling
 
@@ -727,7 +727,7 @@ secret-put env name file:      # put a secret value out-of-band (never in tfstat
 
 | M | Deliverable | Exit criteria |
 |---|---|---|
-| M0 | Owner decisions Q5, Q10, Q15–Q18. Two ACA requests (App4.Dog app, PromptExecution test app). ACA form + Addendum filed. Generic product IDs created (`{bundle}.aca.generic.consumable`, `.aca.generic.subscription`). Crate spike for TLS/crypto feature compatibility | Spike notes in `docs/review-log.md` |
+| M0 | Owner decisions done (Q5, Q10, Q12, Q18 resolved 2026-12-23). Two ACA requests (App4.Dog app on the App4.Dog team, PromptExecution test app on the PromptExecution team). ACA form + Addendum filed **per team**. Generic product IDs created (`{bundle}.aca.generic.consumable`, `.aca.generic.subscription`). Crate spike for TLS/crypto feature compatibility | Spike notes in `docs/review-log.md` |
 | M1 | Crate skeleton, `config`, `money`, `request`, `sign` | T-milli, T-price, T-sign and T-config green; mutants 0 missed |
 | M2 | Migration, `verify`, `notify`, `entitle`, `ledger`, webhook route | T-verify, T-notify, T-fsm, T-dedup and T-db green; RLS guard green |
 | M3 | `/appstore/requests` one-time charge, order integration, entitlement read | T-http green; sandbox one-time charge E2E |
@@ -776,14 +776,14 @@ The review bar for every PR is the same: draft PR, then review-council, gauntlet
 - ~~**Q2.**~~ **Resolved 2026-12-20:** multi-store from the start. One shared PromptExecution backend; stores `shop.app4.dog`, `sh0p.app4.dog` and test store `sh0p.aws.promptexecution.com`; shared reporting and analytics; AWS Lambda via Terraform; SPIRE identity (§7a).
 - ~~**Q3.**~~ **Resolved:** our catalog is the only price source; Apple currency is handled by a translation layer (§4.1). No Apple price-point storage.
 - ~~**Q4.**~~ **Resolved:** regular orders.
-- **Q5.** Should consumption info be sent on `CONSUMPTION_REQUEST`? It needs a policy on what "consumed" means for training content.
+- ~~**Q5.**~~ **Resolved (owner 2026-12-23):** yes, send consumption info. A critter counts as consumed once its OCI blob has been downloaded (the Worker's signed-URL/JWT fetch is the evidence); `crk-worker` answers each `CONSUMPTION_REQUEST` from that record.
 
 - ~~**Q7.**~~ **Resolved:** the test store gets a non-public test app (TestFlight-only, sandbox) with its own ACA request (§7a.0).
 - ~~**Q9.**~~ **Resolved:** S3 + Athena, usage-only, under $1/month (§7a.5).
-- **Q10.** Do all endeavors share one Apple developer team, or does each have its own? Each team means its own Addendum and IAP key.
+- ~~**Q10.**~~ **Resolved (owner 2026-12-23): one Apple developer team per endeavor.** Each team files its own ACA request + Addendum and has its own IAP key; `appstore_apps.key_ref` is already per app (team key), so no schema change. App4.Dog app → App4.Dog team; the PromptExecution test app → PromptExecution team.
 - ~~**Q8.**~~ **Resolved:** SPIRE runs on our servers (§7a.3 plugin table). ~~**Q6.**~~ follows from that: option B.
 - ~~**Q11.**~~ **Resolved:** creator-designed critters, on Android and web only. Creator payouts will need Stripe Connect (KYC/tax) when monetized; YAGNI until then.
-- ~~**Q12.**~~ **Resolved:** ECB daily reference rates. The default rounding policy per shop is still open (recommend `nearest`).
+- ~~**Q12.**~~ **Resolved:** ECB daily reference rates; default rounding policy per shop = `nearest` (owner 2026-12-23).
 - ~~**Q13.**~~ **Revised (owner 2026-12-20, workspace#462):** GAR stays the source of truth, R2 is the add-only backup, and the Worker enforces paid access with middleware-minted JWTs. zot is deferred (§4a).
 - ~~**Q15.**~~ **Resolved:** SSM Parameter Store standard tier, $0 (§7a.5).
 - ~~**Q16.**~~ **Resolved:** found in `PromptExecution/infrastructure` #294/#296/#361–#364/#372 and `app4dog/workspace` #387/#388/#413/**#462** (GAR → R2 mirror, the Cloudflare/R2 work); assessed in §4a.
@@ -797,12 +797,11 @@ The review bar for every PR is the same: draft PR, then review-council, gauntlet
   - commercerack stays the source of purchase truth.
 - ~~**Q26.**~~ **Resolved (owner 2026-12-20): multiple SPIRE servers, no SPOF.** Design in §7a.3.1. rock-5c confirmed as the 3rd host; vultr1-1 retired after cutover (§7a.3.2).
 - ~~**Q14.**~~ **Resolved:** FURT is an internal points ledger with an adapter trait. Earn and conversion rates are set per shop.
-- **Q17.** Partly resolved: critters are NFTs. Still wanted: the "app4.dog" or "crypt0" notes.
-- **Q19.** Which chain/pallet: Polkadot Asset Hub `nfts`, or a specific Kusama parachain (from the notes)?
-- **Q20.** JLCPCB custom GLB → kit service: get API docs, auth, quote/status model, webhook support, minimum order volume and IP/NDA terms from the owner's contact. `manual` stays until then.
-- **Q18.** Storefront currencies the ECB doesn't publish: disable them, or add a secondary feed?
-- **Q21.** Amazon pricing: one SKU per critter (bulk upload), or price-tier SKUs with the critter chosen server-side?
-- **Q22.** Amazon's NFT/tokenized-asset policy: confirm with Amazon before enabling NFT unlocks on Fire.
+- ~~**Q17/Q19.**~~ **Resolved (owner 2026-12-23): Polkadot.** Critter NFTs are minted on Polkadot Asset Hub with the `nfts` pallet (common-good chain, no parachain slot).
+- **Q20.** Deferred (owner 2026-12-23: too early in the process). `TwinFabricator` stays `manual`; revisit when the simulator and kit pipeline exist.
+- ~~**Q18.**~~ **Resolved (owner 2026-12-23):** disable those storefront currencies; no secondary feed.
+- ~~**Q21.**~~ **Resolved (owner 2026-12-23): one SKU per critter**, bulk-uploaded from the catalog. The §4.1 translation layer computes each SKU's list price at upload time; a catalog price change means a re-upload.
+- **Q22.** Deferred to M15 (owner 2026-12-23). NFT unlocks stay off on Fire until Amazon confirms.
 - ~~**Q23.**~~ **Resolved (owner 2026-12-20):** Google Play is #1 after Apple (M12).
 - **Q24.** Vega (new Fire TV Sticks): approve a 1-day spike of path A (wasm storefront in Vega WebView + IAP bridge)? A Vega Fire TV Stick 4K Select is needed for testing.
 - ~~**Q27.**~~ **Resolved (owner 2026-12-20):** Amazon Appstore is last (M15).
