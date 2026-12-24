@@ -51,7 +51,8 @@ Config = defaults ← `CRK_*` env (figment). Stripe vars are **unprefixed** (`CR
 
 | Var | Default | Used by | Notes |
 |---|---|---|---|
-| `CRK_DATABASE_URL` | `postgres://postgres@localhost/commercerack` | all | 🚩 secret. Pool max 20 per process |
+| `CRK_DATABASE_URL` | `postgres://postgres@localhost/commercerack` | all | 🚩 secret |
+| `CRK_DB_MAX_CONNECTIONS` | 20 | all | pool limit per process, ≥ 1. On Lambda every concurrent instance has its own pool: use 1–2 |
 | `CRK_BIND` | `0.0.0.0:8080` (image) | serve | |
 | `CRK_CORS_ORIGINS` | empty (no CORS) | serve | comma list of exact origins. Add Capacitor origins here (see `docs/godot-client.md`) |
 | `CRK_TRUSTED_PROXY_HOPS` | `0` | serve | = number of proxies appending to `X-Forwarded-For` (storefront nginx overwrites XFF → `1`). Never expose the API port directly when > 0. Server **refuses to start** if legacy `CRK_TRUST_FORWARDED_FOR` is set |
@@ -87,7 +88,30 @@ Config = defaults ← `CRK_*` env (figment). Stripe vars are **unprefixed** (`CR
   GRANT crk_app, crk_relay TO commercerack;
   ```
 - The worker creates schema `apalis` itself (its own migrations).
-- Managed PG (RDS/Cloud SQL/Neon): fine; connections = 20 × (api replicas + workers) + headroom.
+- Managed PG (RDS/Cloud SQL/Neon): fine; connections = `CRK_DB_MAX_CONNECTIONS` × (api replicas + workers) + headroom.
+
+### AWS Lambda / scale to zero
+
+One binary, one function. `commercerack lambda` (the default command when `AWS_LAMBDA_RUNTIME_API` is set, so the
+binary can be the bundle's `bootstrap`) answers two kinds of invocation:
+
+| Invocation | Does |
+|---|---|
+| API Gateway **HTTP API** (payload format 2.0, `$default` stage) | the same router as `serve` |
+| payload exactly `{"task":"worker"}` (EventBridge schedule, async invoke) | one worker pass, as `worker --once`; a failed step fails the invocation |
+
+- It does **not** migrate on start: run `commercerack migrate` in the deploy, before the new code goes live.
+- A pass does one round of: Stripe sweep, unpaid-order expiry, outbox relay, up to 50 emails (one attempt each),
+  session purge. Unpaid orders are therefore released at `CRK_ORDER_PENDING_TTL` **plus** up to one schedule period.
+- A timer that fires every minute keeps a scale-to-zero Postgres awake all month. Schedule passes hourly and invoke
+  one after a checkout or webhook.
+- Set `CRK_DB_MAX_CONNECTIONS` to 1–2 and `CRK_MEDIA_STORE` to `s3://…` (the file system is not kept).
+- `CRK_TRUSTED_PROXY_HOPS`: API Gateway appends the caller to `X-Forwarded-For`, so count it (≥ 1; 0 puts every
+  client in one rate-limit bucket).
+- 🚩 The function serves **every** route, `/admin/api/*` included. Publish only the routes you need in API Gateway.
+- 🚩 Rate limits are in-process, so per instance: cap the function's concurrency.
+- Without a mail server set `CRK_SMTP_URL=stub:` (accepts and discards); the default host fails each email up to
+  10 passes.
 
 ## 4. Release procedure
 

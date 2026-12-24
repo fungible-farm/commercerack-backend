@@ -14,6 +14,12 @@
 //! The worker also sweeps: `expire_pending` cancels unpaid orders after `CRK_ORDER_PENDING_TTL`, and with
 //! Stripe configured `commercerack_payments::sweep` cancels intents of cancelled orders and refunds
 //! captures an order did not take.
+//!
+//! `run` loops until shutdown; `run_once` does one bounded pass of the same work and returns.
+
+mod once;
+
+pub use once::{MAIL_BATCH, MailReport, PassReport, run_once};
 
 use std::future::Future;
 use std::time::Duration;
@@ -48,6 +54,8 @@ pub enum JobsError {
     Encode(#[from] serde_json::Error),
     #[error("worker: {0}")]
     Worker(String),
+    #[error("worker pass: {0} failed (see log)")]
+    Pass(String),
 }
 
 /// Job payload: the outbox event as written.

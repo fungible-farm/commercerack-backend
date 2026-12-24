@@ -86,3 +86,4 @@ ring = "0.17" # HMAC (webhook signatures); already the rustls/sqlx provider
 hex = "0.4"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 governor = { version = "0.10", default-features = false, features = ["std", "dashmap", "quanta"] }
+lambda_http = { version = "1.3", default-features = false, features = ["apigw_http"] } # AWS' own runtime client + API Gateway v2 ⇄ http types

@@ -85,6 +85,10 @@ serve:
 worker:
     cargo run -p commercerack-server -- worker
 
+# one worker pass, then exit (what a scheduled Lambda invocation does)
+worker-once:
+    cargo run -p commercerack-server -- worker --once
+
 # local Mailpit: SMTP :1025, inbox UI http://localhost:8025 (or `just up`, which includes it)
 mailpit:
     docker run -d --rm --name crk-mailpit -p 127.0.0.1:1025:1025 -p 127.0.0.1:8025:8025 axllent/mailpit:latest
