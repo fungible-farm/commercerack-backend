@@ -6,7 +6,7 @@ Each layer proves something the others cannot. Every step is a `just` recipe; CI
 |---|---|---|---|
 | unit + fixtures | `just rust-ci` | documented cases (`tests/fixtures/*.json`) for quoting, tax, transitions, validation; fmt + clippy pedantic | behaviour between the cases |
 | proptest | `just rust-ci` (runs inside `cargo test`) | invariants over generated inputs, shrunk to minimal counterexamples | anything needing a database |
-| proptest state machine | same (`crates/order/tests/financial_props.rs`) | random payment-event sequences never leave the valid state space; SUT agrees with an independent reference model | provider semantics (Stripe) |
+| proptest state machine | same (`crates/rules/tests/financial_props.rs`) | random payment-event sequences never leave the valid state space; SUT agrees with an independent reference model | provider semantics (Stripe) |
 | sqlx DB tests | `just api-test` (`#[sqlx::test] #[ignore]`, fresh DB per test) | SQL, RLS tenant isolation (also as a **non-superuser** login role), checkout locking/oversell and lock scope (`lock_timeout` probe), search + collection ordering, HTTP contract, outbox atomicity + SKIP LOCKED relay, apalis email delivery (lettre stub), Stripe via wiremock (intents, cancel, auto-refund), media upload/serve, discount usage + gift card races, unpaid-order expiry, rate limits | browser/frontend behaviour, real SMTP/S3/Stripe, multi-replica rate limits |
 | cargo-mutants | `just mutants` (pure), `just mutants-diff <base> [k/n]`, `just mutants-db` (DB-bound) | the tests above actually *detect* deliberate defects (not just execute the code) | correctness of the spec itself |
 | e2e harness | anycommerce frontend harness + rust-anything replay | the storefront/admin UI works against this API end to end; recorded traffic replays unchanged | internals |
@@ -25,7 +25,7 @@ Each layer proves something the others cannot. Every step is a `just` recipe; CI
 | giftcard | `tests/props.rs` | `allocate`: Σ taken = min(due, Σ balances), each ≤ its balance, greedy in order; `normalize` idempotent, hash ignores case/dashes/spaces |
 | media | `tests/media.rs` | magic-byte prefix ⇒ `sniff` kind for any tail; declared ≠ actual ⇒ `Mismatch`; size boundary; `fit` ≤ box, never upscales, long side hits the box, aspect within 1 px |
 | notify | `tests/render.rs` | `format_money` lossless (digits = |amount|, sign, exponent-many decimals) for 0/2/3-exponent currencies |
-| order | `tests/financial_props.rs` | state machine (`proptest-state-machine`, 512 × ≤40 events): `0 ≤ refunded ≤ paid ≤ total`, status consistent with amounts, model == SUT |
+| rules | `tests/financial_props.rs` | state machine (`proptest-state-machine`, 512 × ≤40 events): `0 ≤ refunded ≤ paid ≤ total`, status consistent with amounts, model == SUT |
 
 ### Bugs found
 

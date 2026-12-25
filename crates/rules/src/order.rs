@@ -2,9 +2,9 @@
 //! Payment providers report `PaymentEvent`s; `apply` decides the next state or rejects/ignores it.
 
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum FinancialStatus {
     Pending,
@@ -37,7 +37,8 @@ impl FinancialStatus {
 }
 
 /// What a payment provider observed. Amounts are minor units of the order currency.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PaymentEvent {
     Authorized { amount_minor: i64 },
@@ -137,9 +138,54 @@ pub fn apply(cur: Fin, ev: PaymentEvent) -> Outcome {
     }
 }
 
+/// Why an open order cannot be cancelled, or `Ok`. Shipped stock can't be un-shipped by a status flip
+/// (it would also skip the restock): that is a refund / return.
+///
+/// # Errors
+/// The reason, as shown to staff.
+pub fn check_cancel(status: &str, fulfillment_status: &str) -> Result<(), &'static str> {
+    if status != "open" {
+        return Err("only open orders can be cancelled");
+    }
+    if fulfillment_status != "unfulfilled" {
+        return Err("fulfilled orders cannot be cancelled");
+    }
+    Ok(())
+}
+
+/// Why an order cannot be shipped, or `Ok`. Payment is not checked: staff may ship unpaid orders.
+///
+/// # Errors
+/// The reason, as shown to staff.
+pub fn check_fulfill(status: &str, fulfillment_status: &str) -> Result<(), &'static str> {
+    if status != "open" {
+        return Err("only open orders can be fulfilled");
+    }
+    if fulfillment_status == "fulfilled" {
+        return Err("already fulfilled");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancel_and_fulfill_by_status() {
+        // (status, fulfillment, can cancel, can fulfill)
+        for (s, f, cancel, fulfill) in [
+            ("open", "unfulfilled", true, true),
+            ("open", "partially_fulfilled", false, true),
+            ("open", "fulfilled", false, false),
+            ("cancelled", "unfulfilled", false, false),
+            ("closed", "unfulfilled", false, false),
+            ("closed", "fulfilled", false, false),
+        ] {
+            assert_eq!(check_cancel(s, f).is_ok(), cancel, "cancel {s}/{f}");
+            assert_eq!(check_fulfill(s, f).is_ok(), fulfill, "fulfill {s}/{f}");
+        }
+    }
 
     #[derive(Deserialize)]
     struct Case {

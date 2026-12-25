@@ -1,7 +1,8 @@
 //! commercerack-order: checkout (cart → order snapshot + inventory commit), order queries,
 //! cancellation, fulfillment and payment recording via the financial state machine.
 
-pub mod state;
+/// Financial state machine and status rules: shared with the browser, see `commercerack-rules`.
+pub use commercerack_rules::order as state;
 
 use chrono::{DateTime, Utc};
 use commercerack_cart as cart;
@@ -587,13 +588,7 @@ pub async fn cancel(tx: &mut Tx, shop_id: Uuid, id: Uuid, reason: &str) -> Resul
     if status == "cancelled" {
         return get(tx, id).await;
     }
-    if status != "open" {
-        return Err(Error::conflict("only open orders can be cancelled"));
-    }
-    // shipped stock can't be un-shipped by a status flip (would also skip the restock): refund/return flow instead
-    if fstatus != "unfulfilled" {
-        return Err(Error::conflict("fulfilled orders cannot be cancelled"));
-    }
+    state::check_cancel(&status, &fstatus).map_err(Error::conflict)?;
     let qty = open_qty(tx, id).await?;
     inventory::release(tx, shop_id, &qty, &format!("order:{id}")).await?;
     discount::repo::release_order(tx, id).await?;
@@ -643,12 +638,10 @@ pub async fn fulfill(
     tracking: Option<&str>,
 ) -> Result<Order, Error> {
     let (status, fstatus, _) = lock(tx, id).await?;
-    if status != "open" {
-        return Err(Error::conflict("only open orders can be fulfilled"));
+    if status == "open" && fstatus == "fulfilled" {
+        return get(tx, id).await; // repeated request
     }
-    if fstatus == "fulfilled" {
-        return get(tx, id).await;
-    }
+    state::check_fulfill(&status, &fstatus).map_err(Error::conflict)?;
     let qty = open_qty(tx, id).await?;
     inventory::fulfill(tx, shop_id, &qty, &format!("order:{id}")).await?;
     sqlx::query("UPDATE order_lines SET fulfilled_qty = quantity WHERE order_id = $1")

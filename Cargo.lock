@@ -1329,10 +1329,9 @@ dependencies = [
  "commercerack-events",
  "commercerack-giftcard",
  "commercerack-inventory",
+ "commercerack-rules",
  "commercerack-shipping",
  "http-body-util",
- "proptest",
- "proptest-state-machine",
  "serde",
  "serde_json",
  "sqlx",
@@ -1372,6 +1371,17 @@ dependencies = [
  "utoipa-axum",
  "uuid",
  "wiremock",
+]
+
+[[package]]
+name = "commercerack-rules"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "proptest-state-machine",
+ "serde",
+ "serde_json",
+ "utoipa",
 ]
 
 [[package]]

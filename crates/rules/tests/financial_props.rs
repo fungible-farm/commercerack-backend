@@ -1,7 +1,7 @@
-//! Property + state-machine tests for the financial state machine (`state::apply`).
+//! Property + state-machine tests for the financial state machine (`order::apply`).
 //! Random event sequences from random totals must never reach an invalid state.
 
-use commercerack_order::state::{Fin, FinancialStatus as S, Outcome, PaymentEvent as E, apply};
+use commercerack_rules::order::{Fin, FinancialStatus as S, Outcome, PaymentEvent as E, apply};
 use proptest::prelude::*;
 use proptest_state_machine::{ReferenceStateMachine, StateMachineTest, prop_state_machine};
 

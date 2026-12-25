@@ -3472,3 +3472,117 @@ async fn rejected_payment_event_keeps_audit_record(pool: PgPool) {
     assert_eq!(rejected.len(), 1, "audit record kept: {g}");
     assert_eq!(rejected[0]["data"]["reference"], "manual:nothing paid");
 }
+
+/// Phase 0 of the admin UI: who am I, and an append-only record of who changed what.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn me_and_audit_log(pool: PgPool) {
+    let t = T::new(pool).await;
+    let a = t.admin("shop-a").await;
+    let b = t.admin("shop-b").await;
+    let get = async |uri: &str, tok: Option<&str>| t.call("GET", uri, None, tok, None).await;
+
+    let (s, me) = get("/admin/api/v1/me", Some(&a)).await;
+    assert_eq!(s, StatusCode::OK, "{me}");
+    assert_eq!(
+        (&me["name"], &me["role"], &me["via_api_key"]),
+        (&json!("owner@x.test"), &json!("owner"), &json!(false))
+    );
+    assert_eq!(me["shop"]["handle"], "shop-a");
+    let (s, _) = get("/admin/api/v1/me", None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    // a key acts under its own name and role
+    let (s, k) = t
+        .call(
+            "POST",
+            "/admin/api/v1/api-keys",
+            None,
+            Some(&a),
+            Some(json!({"name": "picker", "role": "staff"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{k}");
+    let key = k["token"].as_str().expect("key");
+    let (_, me) = get("/admin/api/v1/me", Some(key)).await;
+    assert_eq!(
+        (&me["name"], &me["role"], &me["via_api_key"], &me["id"]),
+        (&json!("picker"), &json!("staff"), &json!(true), &k["id"])
+    );
+    let (s, _) = get("/admin/api/v1/audit-log", Some(key)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "staff cannot read the audit log");
+
+    let p = t.product(&a).await;
+    let vid = p["variants"][0]["id"].as_str().expect("variant");
+    let (s, _) = t
+        .call(
+            "PUT",
+            &format!("/admin/api/v1/variants/{vid}/inventory"),
+            None,
+            Some(key),
+            Some(json!({"available": 7})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    // refused or failed changes leave nothing behind
+    for (m, uri, tok, body, want) in [
+        (
+            "POST",
+            "/admin/api/v1/products",
+            key,
+            serde_json::from_str(include_str!("fixtures/tee_product.json")).expect("fixture"),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "PATCH",
+            "/admin/api/v1/products/00000000-0000-0000-0000-000000000000",
+            &a,
+            json!({"title": "x"}),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let (s, _) = t.call(m, uri, None, Some(tok), Some(body)).await;
+        assert_eq!(s, want, "{m} {uri}");
+    }
+
+    let (s, l) = get("/admin/api/v1/audit-log", Some(&a)).await;
+    assert_eq!(s, StatusCode::OK, "{l}");
+    let got: Vec<[&str; 3]> = l
+        .as_array()
+        .expect("list")
+        .iter()
+        .map(|e| ["actor_name", "action", "subject"].map(|f| e[f].as_str().expect("text")))
+        .collect();
+    let stock = format!("/variants/{vid}/inventory");
+    assert_eq!(
+        got,
+        [
+            ["picker", "PUT /variants/{id}/inventory", &stock],
+            ["owner@x.test", "POST /products", "/products"],
+            ["owner@x.test", "POST /api-keys", "/api-keys"],
+            ["owner@x.test", "sign_in", "password"],
+        ]
+    );
+    assert_eq!(
+        l[0]["actor"],
+        format!("api_key:{}", k["id"].as_str().expect("id"))
+    );
+    assert!(l[1]["actor"].as_str().expect("actor").starts_with("staff:"));
+
+    // paging, and no other shop's entries
+    let (_, first) = get("/admin/api/v1/audit-log?limit=1", Some(&a)).await;
+    assert_eq!(first.as_array().map(Vec::len), Some(1));
+    let before = first[0]["id"].as_str().expect("id");
+    let (_, rest) = get(
+        &format!("/admin/api/v1/audit-log?before={before}"),
+        Some(&a),
+    )
+    .await;
+    assert_eq!(
+        rest.as_array().expect("list")[..],
+        l.as_array().expect("list")[1..]
+    );
+    let (_, other) = get("/admin/api/v1/audit-log", Some(&b)).await;
+    assert_eq!(other.as_array().map(Vec::len), Some(1), "{other}");
+    t.pool.close().await;
+}

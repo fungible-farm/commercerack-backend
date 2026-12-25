@@ -147,16 +147,19 @@ pub async fn create_api_key(
     Ok((id, t))
 }
 
-/// `(shop_id, key_id, role)` for a non-revoked key; bumps last_used_at.
-pub async fn lookup_api_key(pool: &PgPool, token: &str) -> Result<Option<(Id, Id, Role)>, Error> {
-    let row: Option<(Id, Id, String)> = sqlx::query_as(
-        "UPDATE api_keys SET last_used_at = now() WHERE token_hash = $1 AND revoked_at IS NULL RETURNING shop_id, id, role",
+/// `(shop_id, key_id, role, key name)` for a non-revoked key; bumps last_used_at.
+pub async fn lookup_api_key(
+    pool: &PgPool,
+    token: &str,
+) -> Result<Option<(Id, Id, Role, String)>, Error> {
+    let row: Option<(Id, Id, String, String)> = sqlx::query_as(
+        "UPDATE api_keys SET last_used_at = now() WHERE token_hash = $1 AND revoked_at IS NULL RETURNING shop_id, id, role, name",
     )
     .bind(digest(token))
     .fetch_optional(pool)
     .await
     .db()?;
-    Ok(row.and_then(|(s, id, r)| Role::parse(&r).map(|r| (s, id, r))))
+    Ok(row.and_then(|(s, id, r, n)| Role::parse(&r).map(|r| (s, id, r, n))))
 }
 
 #[cfg(test)]

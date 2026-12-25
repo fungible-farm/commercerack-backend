@@ -1,6 +1,7 @@
 //! commercerack-auth: argon2id passwords, opaque bearer tokens (sha256 at rest), staff RBAC,
 //! OIDC access-token verification (Zitadel customers, Entra staff), and axum extractors that resolve the tenant (`Shop`) and principal (`Staff`, `Customer`).
 
+pub mod audit;
 pub mod entra;
 pub mod extract;
 pub mod oidc;
