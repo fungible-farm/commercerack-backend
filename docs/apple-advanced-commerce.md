@@ -803,7 +803,7 @@ The review bar for every PR is the same: draft PR, then review-council, gauntlet
 - ~~**Q21.**~~ **Resolved (owner 2026-12-23): one SKU per critter**, bulk-uploaded from the catalog. The §4.1 translation layer computes each SKU's list price at upload time; a catalog price change means a re-upload.
 - **Q22.** Deferred to M15 (owner 2026-12-23). NFT unlocks stay off on Fire until Amazon confirms.
 - ~~**Q23.**~~ **Resolved (owner 2026-12-20):** Google Play is #1 after Apple (M12).
-- **Q24.** Vega (new Fire TV Sticks): approve a 1-day spike of path A (wasm storefront in Vega WebView + IAP bridge)? A Vega Fire TV Stick 4K Select is needed for testing.
+- ~~**Q24.**~~ **Spiked 2026-12-25 (anycommerce PR #9, `docs/vega-spike.md`), on the Vega Virtual Device: path A is GO for browse + cart.** Vega WebView = Chromium 144; wasm incl. SIMD, WebGL2, IndexedDB work; the `--mode vega` single-file storefront boots from packaged files. The API must be https + accept origin `null` (or serve the storefront over https). IAP is still unverified: Amazon's IAP lib crashes on first call without App Tester (needs a developer-portal download). Path B is not needed for the storefront.
 - ~~**Q27.**~~ **Resolved (owner 2026-12-20):** Amazon Appstore is last (M15).
 
 ## Sources
