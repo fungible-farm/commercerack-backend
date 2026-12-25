@@ -1307,6 +1307,7 @@ dependencies = [
  "object_store",
  "proptest",
  "reqwest",
+ "rustls",
  "serde_json",
  "thiserror",
  "tokio",

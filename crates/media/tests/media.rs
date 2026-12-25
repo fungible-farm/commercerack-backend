@@ -169,3 +169,60 @@ proptest! {
         }
     }
 }
+
+/// Signing needs no network, and shows bucket, prefix, endpoint and credentials.
+async fn signed(url: &str, vars: &[(&str, &str)]) -> String {
+    let vars = vars.iter().map(|(k, v)| ((*k).into(), (*v).into()));
+    Store::from_vars(url, vars)
+        .expect("store")
+        .upload_url("shop/p", "image/png", std::time::Duration::from_secs(60))
+        .await
+        .expect("signed")
+        .expect("S3 signs")
+}
+
+const LAMBDA_ROLE: [(&str, &str); 4] = [
+    ("AWS_ACCESS_KEY_ID", "role"),
+    ("AWS_SECRET_ACCESS_KEY", "s"),
+    ("AWS_SESSION_TOKEN", "session"),
+    ("AWS_REGION", "ap-southeast-4"),
+];
+
+#[tokio::test]
+async fn s3_keys_go_below_the_prefix() {
+    for (url, path) in [
+        ("s3://b", "/b/shop/p?"),
+        ("s3://b/", "/b/shop/p?"),
+        ("s3://b/media", "/b/media/shop/p?"),
+        ("s3://b/a/media/", "/b/a/media/shop/p?"),
+    ] {
+        let signed = signed(url, &LAMBDA_ROLE).await;
+        assert!(signed.contains(path), "{url} → {signed}");
+    }
+    let vars = LAMBDA_ROLE.map(|(k, v)| (k.to_owned(), v.to_owned()));
+    assert!(Store::from_vars("s3://b/../x//y", vars).is_err());
+}
+
+/// On Lambda the plain `AWS_*` variables are the function's role: useless for a bucket elsewhere (R2).
+#[tokio::test]
+async fn own_bucket_credentials_replace_the_hosts() {
+    let host = signed("s3://b", &LAMBDA_ROLE).await;
+    assert!(host.contains("ap-southeast-4"), "{host}");
+    assert!(host.contains("X-Amz-Credential=role"), "{host}");
+    assert!(host.contains("X-Amz-Security-Token=session"), "{host}");
+
+    let mut vars = LAMBDA_ROLE.to_vec();
+    vars.extend([
+        ("CRK_MEDIA_AWS_ACCESS_KEY_ID", "bucket"),
+        ("CRK_MEDIA_AWS_SECRET_ACCESS_KEY", "s"),
+        ("CRK_MEDIA_AWS_REGION", "auto"),
+        ("CRK_MEDIA_AWS_ENDPOINT", "https://acct.r2.example"),
+    ]);
+    let own = signed("s3://b/media", &vars).await;
+    assert!(
+        own.starts_with("https://acct.r2.example/b/media/shop/p?"),
+        "{own}"
+    );
+    assert!(own.contains("X-Amz-Credential=bucket"), "{own}");
+    assert!(!own.contains("X-Amz-Security-Token"), "{own}");
+}

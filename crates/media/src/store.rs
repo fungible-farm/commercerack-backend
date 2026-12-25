@@ -34,21 +34,43 @@ pub struct Store {
     inner: Arc<dyn ObjectStore>,
     /// The same store when it can sign URLs for browsers (S3).
     s3: Option<Arc<AmazonS3>>,
+    /// Every key is below this path of the bucket.
+    prefix: Path,
     /// Local stores are served by the API at `/media/*`.
     pub local: bool,
 }
+
+/// S3 settings for the media bucket alone; when any is set, the plain `AWS_*` variables are ignored.
+const OWN: &str = "CRK_MEDIA_AWS_";
 
 impl Store {
     /// `file://<dir>` (created if missing), `s3://<bucket>[/prefix]` (AWS_* env: region, keys,
     /// `AWS_ENDPOINT` + `AWS_ALLOW_HTTP=true` for MinIO), or `memory:`.
     ///
+    /// Where `AWS_*` belongs to the host (a Lambda function's role), name the bucket's own settings
+    /// `CRK_MEDIA_AWS_*`.
+    ///
     /// # Errors
     /// Unknown scheme or backend construction failure.
     pub fn from_url(url: &str) -> Result<Self, StoreError> {
+        let vars = std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)));
+        Self::from_vars(url, vars)
+    }
+
+    /// `from_url` with these environment variables.
+    ///
+    /// # Errors
+    /// As `from_url`.
+    pub fn from_vars(
+        url: &str,
+        vars: impl IntoIterator<Item = (String, String)>,
+    ) -> Result<Self, StoreError> {
         if url == "memory:" {
             return Ok(Self {
                 inner: Arc::new(object_store::memory::InMemory::new()),
                 s3: None,
+                prefix: Path::default(),
                 local: true,
             });
         }
@@ -58,11 +80,30 @@ impl Store {
             return Ok(Self {
                 inner: Arc::new(fs),
                 s3: None,
+                prefix: Path::default(),
                 local: true,
             });
         }
-        if url.starts_with("s3://") {
-            return Self::s3(AmazonS3Builder::from_env().with_url(url));
+        if let Some(rest) = url.strip_prefix("s3://") {
+            let (bucket, prefix) = rest.split_once('/').unwrap_or((rest, ""));
+            let (own, host): (Vec<_>, Vec<_>) = vars
+                .into_iter()
+                .filter(|(k, _)| k.starts_with("AWS_") || k.starts_with(OWN))
+                .partition(|(k, _)| k.starts_with(OWN));
+            let builder = if own.is_empty() { host } else { own }
+                .into_iter()
+                .filter_map(|(k, v)| {
+                    let k = k
+                        .strip_prefix("CRK_MEDIA_")
+                        .unwrap_or(&k)
+                        .to_ascii_lowercase();
+                    Some((k.parse().ok()?, v))
+                })
+                .fold(AmazonS3Builder::new(), |b, (k, v)| b.with_config(k, v));
+            return Ok(Self {
+                prefix: Self::parse(prefix)?,
+                ..Self::s3(builder.with_bucket_name(bucket))?
+            });
         }
         Err(StoreError::Config(format!(
             "unsupported media store URL (file://, s3://, memory:): {}",
@@ -73,10 +114,15 @@ impl Store {
     /// # Errors
     /// Incomplete settings (bucket, credentials).
     pub fn s3(b: AmazonS3Builder) -> Result<Self, StoreError> {
+        // reqwest panics without a provider: pin ring like commercerack-auth does.
+        // Err = a provider is already installed, which is fine.
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let s3 = Arc::new(b.build()?);
         Ok(Self {
             inner: s3.clone(),
             s3: Some(s3),
+            prefix: Path::default(),
             local: false,
         })
     }
@@ -98,13 +144,18 @@ impl Store {
         let options = SignedUrlOptions::default()
             .with_signed_header(CONTENT_TYPE, HeaderValue::from_static(content_type));
         let url = s3
-            .signed_url_opts(Method::PUT, &Self::path(key)?, valid_for, &options)
+            .signed_url_opts(Method::PUT, &self.path(key)?, valid_for, &options)
             .await?;
         Ok(Some(url.into()))
     }
 
-    fn path(key: &str) -> Result<Path, StoreError> {
-        Path::parse(key).map_err(|e| StoreError::Config(e.to_string()))
+    fn parse(path: &str) -> Result<Path, StoreError> {
+        Path::parse(path).map_err(|e| StoreError::Config(e.to_string()))
+    }
+
+    fn path(&self, key: &str) -> Result<Path, StoreError> {
+        let key = Self::parse(key)?;
+        Ok(self.prefix.parts().chain(key.parts()).collect())
     }
 
     /// Store `bytes`; S3 serves them with the content type of the key's extension.
@@ -125,7 +176,7 @@ impl Store {
             ..PutOptions::default()
         };
         self.inner
-            .put_opts(&Self::path(key)?, PutPayload::from(bytes), options)
+            .put_opts(&self.path(key)?, PutPayload::from(bytes), options)
             .await?;
         Ok(())
     }
@@ -135,9 +186,7 @@ impl Store {
     /// # Errors
     /// Missing source, invalid key or backend failure.
     pub async fn copy(&self, from: &str, to: &str) -> Result<(), StoreError> {
-        self.inner
-            .copy(&Self::path(from)?, &Self::path(to)?)
-            .await?;
+        self.inner.copy(&self.path(from)?, &self.path(to)?).await?;
         Ok(())
     }
 
@@ -146,7 +195,7 @@ impl Store {
     /// # Errors
     /// Invalid key or backend failure.
     pub async fn size(&self, key: &str) -> Result<Option<u64>, StoreError> {
-        match self.inner.head(&Self::path(key)?).await {
+        match self.inner.head(&self.path(key)?).await {
             Ok(m) => Ok(Some(m.size)),
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(e) => Err(e.into()),
@@ -156,7 +205,7 @@ impl Store {
     /// # Errors
     /// `NotFound`, invalid key (`..`, empty segments) or backend failure.
     pub async fn get(&self, key: &str) -> Result<Bytes, StoreError> {
-        match self.inner.get(&Self::path(key)?).await {
+        match self.inner.get(&self.path(key)?).await {
             Ok(r) => Ok(r.bytes().await?),
             Err(object_store::Error::NotFound { .. }) => Err(StoreError::NotFound),
             Err(e) => Err(e.into()),
@@ -168,7 +217,7 @@ impl Store {
     /// # Errors
     /// Invalid key or backend failure.
     pub async fn delete(&self, key: &str) -> Result<(), StoreError> {
-        match self.inner.delete(&Self::path(key)?).await {
+        match self.inner.delete(&self.path(key)?).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(e) => Err(e.into()),
         }
