@@ -699,8 +699,19 @@ pub async fn record_payment(
     ev: PaymentEvent,
     reference: &str,
 ) -> Result<Outcome, Error> {
-    let (_, _, fin) = lock(tx, id).await?;
-    let out = state::apply(fin, ev);
+    let (status, _, fin) = lock(tx, id).await?;
+    // A cancelled order never takes more money: a late capture/authorization is rejected (the
+    // payments sweep flags it for refund). Refunded/Voided/Failed still go through the state
+    // machine — cancel() records a gift-card Refunded before it sets status.
+    let out = if status == "cancelled"
+        && matches!(
+            ev,
+            PaymentEvent::Captured { .. } | PaymentEvent::Authorized { .. }
+        ) {
+        Outcome::Rejected
+    } else {
+        state::apply(fin, ev)
+    };
     if let Outcome::Applied(f) = out {
         sqlx::query("UPDATE orders SET financial_status = $2, paid_minor = $3, refunded_minor = $4 WHERE id = $1")
             .bind(id)
