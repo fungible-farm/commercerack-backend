@@ -4,3 +4,5 @@
 //! (`just rules-wasm`).
 
 pub mod order;
+pub mod price;
+pub mod variants;

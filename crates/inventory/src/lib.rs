@@ -7,6 +7,12 @@
 //! put it ([`alloc::take_back`]).
 
 pub mod alloc;
+pub mod desk;
+
+pub use desk::{
+    LocationPatch, StockPage, StockQuery, StockRow, delete_location, set_tracking, stock,
+    update_location,
+};
 
 use std::collections::HashMap;
 
@@ -66,7 +72,10 @@ pub struct Adjustment {
     pub available_delta: i32,
     pub committed_delta: i32,
     pub reason: String,
+    /// Order id, or what the person wrote.
     pub reference: Option<String>,
+    /// Staff member or API key; `null` = checkout or a background job.
+    pub actor: Option<String>,
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -219,7 +228,7 @@ pub async fn sellable(
         .collect())
 }
 
-/// Set `available` to an absolute count (cycle count), recording the delta as a correction. The level
+/// Set `available` to an absolute count (cycle count), recording the delta as a correction with `note`. The level
 /// is created on first use at any location of the shop; unknown variant or location → `NotFound`.
 pub async fn set_available(
     tx: &mut Tx,
@@ -227,6 +236,7 @@ pub async fn set_available(
     variant_id: Uuid,
     location: Uuid,
     available: i32,
+    note: Option<&str>,
 ) -> Result<Level, Error> {
     let item = item_for_variant(tx, variant_id).await?;
     ensure_level(tx, shop_id, item, location).await?;
@@ -246,7 +256,7 @@ pub async fn set_available(
         available - cur,
         0,
         Reason::Correction,
-        None,
+        note,
     )
     .await
 }
@@ -291,7 +301,7 @@ pub async fn item_for_variant(tx: &mut Tx, variant_id: Uuid) -> Result<Uuid, Err
 
 pub async fn history(tx: &mut Tx, variant_id: Uuid, limit: i64) -> Result<Vec<Adjustment>, Error> {
     sqlx::query_as(
-        "SELECT a.id, a.location_id, a.available_delta, a.committed_delta, a.reason, a.reference, a.created_at \
+        "SELECT a.id, a.location_id, a.available_delta, a.committed_delta, a.reason, a.reference, a.actor, a.created_at \
          FROM inventory_adjustments a JOIN inventory_items i ON i.id = a.inventory_item_id \
          WHERE i.variant_id = $1 ORDER BY a.created_at DESC, a.id DESC LIMIT $2",
     )

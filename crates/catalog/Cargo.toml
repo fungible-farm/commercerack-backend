@@ -19,6 +19,7 @@ chrono.workspace = true
 validator.workspace = true
 slug.workspace = true
 commercerack-inventory.workspace = true
+commercerack-rules.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

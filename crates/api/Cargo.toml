@@ -39,8 +39,11 @@ governor.workspace = true
 hashlink.workspace = true
 
 [dev-dependencies]
+rustls.workspace = true
 commercerack-jobs.workspace = true
 form_urlencoded.workspace = true
+object_store.workspace = true
+reqwest.workspace = true
 wiremock.workspace = true
 jsonwebtoken.workspace = true
 ring.workspace = true

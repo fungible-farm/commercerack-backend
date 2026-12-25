@@ -93,17 +93,20 @@ pub fn sniff(b: &[u8]) -> Option<ImageKind> {
     }
 }
 
-/// Validate an upload: non-empty, `<= limit` bytes, declared type supported and equal to the sniffed type.
-pub fn check(declared: &str, b: &[u8], limit: usize) -> Result<ImageKind, MediaError> {
-    if b.is_empty() {
+/// Non-empty and `<= limit` bytes.
+pub fn check_size(size: usize, limit: usize) -> Result<(), MediaError> {
+    if size == 0 {
         return Err(MediaError::Empty);
     }
-    if b.len() > limit {
-        return Err(MediaError::TooLarge {
-            size: b.len(),
-            limit,
-        });
+    if size > limit {
+        return Err(MediaError::TooLarge { size, limit });
     }
+    Ok(())
+}
+
+/// Validate an upload: non-empty, `<= limit` bytes, declared type supported and equal to the sniffed type.
+pub fn check(declared: &str, b: &[u8], limit: usize) -> Result<ImageKind, MediaError> {
+    check_size(b.len(), limit)?;
     let want = ImageKind::from_mime(declared)
         .ok_or_else(|| MediaError::UnsupportedType(declared.into()))?;
     let got = sniff(b).ok_or(MediaError::NotAnImage)?;

@@ -4,8 +4,9 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use commercerack_auth::{Role, Staff, audit, token};
-use commercerack_catalog::{self as catalog, repo};
-use commercerack_core::{Currency, Error, money::parse_currency};
+use commercerack_catalog::desk as catalog_desk;
+use commercerack_catalog::{self as catalog, NewMedia, repo};
+use commercerack_core::{Currency, Error, money::parse_currency, new_id};
 use commercerack_customer as customer;
 use commercerack_db::{DbResultExt, Tx};
 use commercerack_inventory as inventory;
@@ -38,12 +39,23 @@ pub fn routes() -> OpenApiRouter<AppState> {
         ))
         .routes(routes!(create_api_key))
         .routes(routes!(list_products, create_product))
+        .routes(routes!(product_facets))
+        .routes(routes!(bulk_edit_products))
         .routes(routes!(get_product, update_product, delete_product))
+        .routes(routes!(duplicate_product))
+        .routes(routes!(set_product_options))
         .routes(routes!(add_variant))
         .routes(routes!(update_variant, delete_variant))
         .routes(routes!(list_collections, create_collection))
-        .routes(routes!(set_collection_products))
+        .routes(routes!(
+            get_collection,
+            update_collection,
+            delete_collection
+        ))
+        .routes(routes!(get_collection_products, set_collection_products))
         .routes(routes!(list_locations, create_location))
+        .routes(routes!(update_location, delete_location))
+        .routes(routes!(list_stock))
         .routes(routes!(get_inventory, set_inventory))
         .routes(routes!(adjust_inventory))
         .routes(routes!(list_customers))
@@ -60,7 +72,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(record_transaction))
 }
 
-async fn currency(st: &AppState, shop_id: Uuid) -> Result<Currency, Error> {
+pub(crate) async fn currency(st: &AppState, shop_id: Uuid) -> Result<Currency, Error> {
     let c: String = sqlx::query_scalar("SELECT currency FROM shops WHERE id = $1")
         .bind(shop_id)
         .fetch_one(&st.pool)
@@ -514,16 +526,16 @@ async fn create_api_key(
 
 // ------------------------------------------------------------------ catalog
 
-#[utoipa::path(get, path = "/products", tag = "admin", security(("bearer" = [])), params(catalog::ProductQuery),
-    responses((status = 200, body = catalog::Page<catalog::Product>)))]
+#[utoipa::path(get, path = "/products", tag = "admin", security(("bearer" = [])), params(catalog_desk::StaffProductQuery),
+    responses((status = 200, body = catalog_desk::ProductList)))]
 async fn list_products(
     State(st): State<AppState>,
     s: Staff,
-    Query(q): Query<catalog::ProductQuery>,
-) -> R<catalog::Page<catalog::Product>> {
+    Query(q): Query<catalog_desk::StaffProductQuery>,
+) -> R<catalog_desk::ProductList> {
     let cur = currency(&st, s.shop_id).await?;
     let mut t = staff_tx(&st, &s).await?;
-    let p = repo::list_products(&mut t, cur, &q, false).await?;
+    let p = catalog_desk::list(&mut t, cur, &q).await?;
     commit(t).await?;
     Ok(Json(p))
 }
@@ -583,12 +595,100 @@ async fn delete_product(
     let keys = repo::media_keys(&mut t, id).await?;
     repo::delete_product(&mut t, id).await?;
     commit(t).await?;
-    for k in keys {
-        if let Err(e) = st.media.delete(&k).await {
-            tracing::warn!(key = k, error = %e, "media object left behind");
+    crate::admin_media::discard(&st, keys).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Vendors, product types and tags in use, for filters and suggestions.
+#[utoipa::path(get, path = "/products/facets", tag = "admin", security(("bearer" = [])),
+    responses((status = 200, body = catalog_desk::ProductFacets)))]
+async fn product_facets(State(st): State<AppState>, s: Staff) -> R<catalog_desk::ProductFacets> {
+    let mut t = staff_tx(&st, &s).await?;
+    let f = catalog_desk::facets(&mut t).await?;
+    commit(t).await?;
+    Ok(Json(f))
+}
+
+/// Change status, tags and prices of up to 250 products, all or nothing. Each price names the one it
+/// replaces: 409 when any differs, so nobody overwrites a price they have not seen.
+#[utoipa::path(post, path = "/products/bulk", tag = "admin", security(("bearer" = [])), request_body = catalog_desk::BulkEdit,
+    responses((status = 204), (status = 409), (status = 422)))]
+async fn bulk_edit_products(
+    State(st): State<AppState>,
+    s: Staff,
+    Body(b): Body<catalog_desk::BulkEdit>,
+) -> Result<StatusCode, Error> {
+    s.require(Role::Admin)?;
+    let mut t = staff_tx(&st, &s).await?;
+    catalog_desk::bulk_edit(&mut t, b).await?;
+    commit(t).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Copy a product with its variants and images, as a draft without SKUs, barcodes or stock.
+#[utoipa::path(post, path = "/products/{id}/duplicate", tag = "admin", security(("bearer" = [])),
+    responses((status = 201, body = catalog::Product), (status = 404)))]
+async fn duplicate_product(
+    State(st): State<AppState>,
+    s: Staff,
+    Path(id): Path<Uuid>,
+) -> Result<(StatusCode, Json<catalog::Product>), Error> {
+    s.require(Role::Admin)?;
+    let cur = currency(&st, s.shop_id).await?;
+    let mut t = tx(&st, s.shop_id).await?;
+    let input = catalog_desk::copy_of(&mut t, cur, id).await?;
+    let images = repo::media_files(&mut t, id).await?;
+    commit(t).await?;
+    // every product owns its objects (deleting one removes them), so the files are copied too
+    let mut copies: Vec<NewMedia> = Vec::with_capacity(images.len());
+    let made = async {
+        for m in images {
+            let copy = m.renamed(new_id());
+            let (key, thumb_key) = (copy.key.clone(), copy.thumb_key.clone());
+            copies.push(copy);
+            for (from, to) in [(&m.key, &key), (&m.thumb_key, &thumb_key)] {
+                st.media
+                    .copy(from, to)
+                    .await
+                    .map_err(|e| Error::Internal(e.to_string()))?;
+            }
+        }
+        let mut t = staff_tx(&st, &s).await?;
+        let p = repo::create_product(&mut t, s.shop_id, cur, input).await?;
+        for m in &copies {
+            repo::add_media(&mut t, s.shop_id, p.id, m).await?;
+        }
+        let p = repo::get_product(&mut t, cur, p.id).await?;
+        commit(t).await?;
+        Ok::<_, Error>(p)
+    }
+    .await;
+    match made {
+        Ok(p) => Ok((StatusCode::CREATED, Json(p))),
+        Err(e) => {
+            let keys = copies.into_iter().flat_map(|m| [m.key, m.thumb_key]);
+            crate::admin_media::discard(&st, keys).await;
+            Err(e)
         }
     }
-    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Replace a product's options and variants in one step: rows with an `id` keep their stock and
+/// history, rows without are created, variants not named are deleted. 409 when a named one is gone.
+#[utoipa::path(put, path = "/products/{id}/options", tag = "admin", security(("bearer" = [])), request_body = catalog_desk::Grid,
+    responses((status = 200, body = catalog::Product), (status = 404), (status = 409), (status = 422)))]
+async fn set_product_options(
+    State(st): State<AppState>,
+    s: Staff,
+    Path(id): Path<Uuid>,
+    Body(b): Body<catalog_desk::Grid>,
+) -> R<catalog::Product> {
+    s.require(Role::Admin)?;
+    let cur = currency(&st, s.shop_id).await?;
+    let mut t = staff_tx(&st, &s).await?;
+    let p = catalog_desk::set_grid(&mut t, s.shop_id, cur, id, b).await?;
+    commit(t).await?;
+    Ok(Json(p))
 }
 
 #[utoipa::path(post, path = "/products/{id}/variants", tag = "admin", security(("bearer" = [])), request_body = catalog::VariantInput,
@@ -636,10 +736,13 @@ async fn delete_variant(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[utoipa::path(get, path = "/collections", tag = "admin", security(("bearer" = [])), responses((status = 200, body = Vec<catalog::Collection>)))]
-async fn list_collections(State(st): State<AppState>, s: Staff) -> R<Vec<catalog::Collection>> {
+#[utoipa::path(get, path = "/collections", tag = "admin", security(("bearer" = [])), responses((status = 200, body = Vec<catalog_desk::StaffCollection>)))]
+async fn list_collections(
+    State(st): State<AppState>,
+    s: Staff,
+) -> R<Vec<catalog_desk::StaffCollection>> {
     let mut t = staff_tx(&st, &s).await?;
-    let c = repo::list_collections(&mut t, false).await?;
+    let c = catalog_desk::collections(&mut t).await?;
     commit(t).await?;
     Ok(Json(c))
 }
@@ -656,6 +759,63 @@ async fn create_collection(
     let c = repo::create_collection(&mut t, s.shop_id, b).await?;
     commit(t).await?;
     Ok((StatusCode::CREATED, Json(c)))
+}
+
+#[utoipa::path(get, path = "/collections/{id}", tag = "admin", security(("bearer" = [])),
+    responses((status = 200, body = catalog_desk::StaffCollection), (status = 404)))]
+async fn get_collection(
+    State(st): State<AppState>,
+    s: Staff,
+    Path(id): Path<Uuid>,
+) -> R<catalog_desk::StaffCollection> {
+    let mut t = staff_tx(&st, &s).await?;
+    let c = catalog_desk::collection(&mut t, id).await?;
+    commit(t).await?;
+    Ok(Json(c))
+}
+
+#[utoipa::path(patch, path = "/collections/{id}", tag = "admin", security(("bearer" = [])), request_body = catalog_desk::CollectionPatch,
+    responses((status = 200, body = catalog_desk::StaffCollection), (status = 404), (status = 409), (status = 422)))]
+async fn update_collection(
+    State(st): State<AppState>,
+    s: Staff,
+    Path(id): Path<Uuid>,
+    Body(b): Body<catalog_desk::CollectionPatch>,
+) -> R<catalog_desk::StaffCollection> {
+    s.require(Role::Admin)?;
+    let mut t = staff_tx(&st, &s).await?;
+    let c = catalog_desk::update_collection(&mut t, id, b).await?;
+    commit(t).await?;
+    Ok(Json(c))
+}
+
+/// Delete a collection; its products stay.
+#[utoipa::path(delete, path = "/collections/{id}", tag = "admin", security(("bearer" = [])),
+    responses((status = 204), (status = 404)))]
+async fn delete_collection(
+    State(st): State<AppState>,
+    s: Staff,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, Error> {
+    s.require(Role::Admin)?;
+    let mut t = staff_tx(&st, &s).await?;
+    catalog_desk::delete_collection(&mut t, id).await?;
+    commit(t).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Every product of a collection, drafts included, in display order.
+#[utoipa::path(get, path = "/collections/{id}/products", tag = "admin", security(("bearer" = [])),
+    responses((status = 200, body = Vec<catalog_desk::CollectionProduct>), (status = 404)))]
+async fn get_collection_products(
+    State(st): State<AppState>,
+    s: Staff,
+    Path(id): Path<Uuid>,
+) -> R<Vec<catalog_desk::CollectionProduct>> {
+    let mut t = staff_tx(&st, &s).await?;
+    let p = catalog_desk::collection_products(&mut t, id).await?;
+    commit(t).await?;
+    Ok(Json(p))
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -708,6 +868,51 @@ async fn create_location(
     Ok((StatusCode::CREATED, Json(l)))
 }
 
+/// Rename, close, reopen or make default. 409 when that would close the default location.
+#[utoipa::path(patch, path = "/locations/{id}", tag = "admin", security(("bearer" = [])), request_body = inventory::LocationPatch,
+    responses((status = 200, body = inventory::Location), (status = 404), (status = 409), (status = 422)))]
+async fn update_location(
+    State(st): State<AppState>,
+    s: Staff,
+    Path(id): Path<Uuid>,
+    Body(b): Body<inventory::LocationPatch>,
+) -> R<inventory::Location> {
+    s.require(Role::Admin)?;
+    let mut t = staff_tx(&st, &s).await?;
+    let l = inventory::update_location(&mut t, id, &b).await?;
+    commit(t).await?;
+    Ok(Json(l))
+}
+
+/// Delete an empty location. 409 for the default one, or while it holds or owes stock.
+#[utoipa::path(delete, path = "/locations/{id}", tag = "admin", security(("bearer" = [])),
+    responses((status = 204), (status = 404), (status = 409)))]
+async fn delete_location(
+    State(st): State<AppState>,
+    s: Staff,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, Error> {
+    s.require(Role::Admin)?;
+    let mut t = staff_tx(&st, &s).await?;
+    inventory::delete_location(&mut t, id).await?;
+    commit(t).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Stock of every variant, by product title; `max_available` finds what runs low.
+#[utoipa::path(get, path = "/inventory", tag = "admin", security(("bearer" = [])), params(inventory::StockQuery),
+    responses((status = 200, body = inventory::StockPage)))]
+async fn list_stock(
+    State(st): State<AppState>,
+    s: Staff,
+    Query(q): Query<inventory::StockQuery>,
+) -> R<inventory::StockPage> {
+    let mut t = staff_tx(&st, &s).await?;
+    let p = inventory::stock(&mut t, &q).await?;
+    commit(t).await?;
+    Ok(Json(p))
+}
+
 #[derive(Serialize, ToSchema)]
 pub struct InventoryView {
     pub levels: Vec<inventory::Level>,
@@ -736,6 +941,8 @@ pub struct SetInventory {
     /// Defaults to the shop's default location.
     pub location_id: Option<Uuid>,
     pub available: i32,
+    /// Why, for the history.
+    pub reference: Option<String>,
 }
 
 #[utoipa::path(put, path = "/variants/{id}/inventory", tag = "admin", security(("bearer" = [])), request_body = SetInventory,
@@ -752,7 +959,15 @@ async fn set_inventory(
         Some(l) => l,
         None => inventory::default_location(&mut t).await?,
     };
-    let l = inventory::set_available(&mut t, s.shop_id, id, loc, b.available).await?;
+    let l = inventory::set_available(
+        &mut t,
+        s.shop_id,
+        id,
+        loc,
+        b.available,
+        b.reference.as_deref(),
+    )
+    .await?;
     commit(t).await?;
     Ok(Json(l))
 }
