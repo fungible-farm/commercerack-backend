@@ -6,8 +6,13 @@
 //! commercerack bootstrap … --if-missing   # idempotent: existing handle → its id, no changes
 //! commercerack serve
 //! commercerack worker    # outbox relay + email jobs (CRK_SMTP_URL, CRK_MAIL_FROM) + unpaid-order expiry (CRK_ORDER_PENDING_TTL)
+//! commercerack worker --once   # one pass of the same work, then exit (cron, scale-to-zero)
+//! commercerack lambda    # AWS Lambda: HTTP API + scheduled worker passes; default command on Lambda
 //! commercerack openapi > openapi.json
 //! ```
+
+mod lambda;
+mod secrets;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
@@ -29,7 +34,14 @@ enum Cmd {
     /// Apply database migrations, then serve HTTP.
     Serve,
     /// Apply database migrations, then run the background worker (outbox relay + emails).
-    Worker,
+    Worker {
+        /// Do one bounded pass and exit; non-zero when a step failed.
+        #[arg(long)]
+        once: bool,
+    },
+    /// Serve AWS Lambda invocations: API Gateway HTTP API requests, and a worker pass for the payload
+    /// `{"task":"worker"}`. Does NOT migrate: run `migrate` in the deploy first.
+    Lambda,
     /// Apply database migrations and exit.
     Migrate,
     /// Create a shop with owner account, primary domain and default location.
@@ -60,15 +72,21 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .json()
         .init();
-    let cli = Cli::parse();
+    let on_lambda = std::env::var_os("AWS_LAMBDA_RUNTIME_API").is_some();
+    let cli = Cli::parse_from(lambda::args(std::env::args_os().collect(), on_lambda));
     if let Cmd::Openapi = cli.cmd {
         println!("{}", commercerack_api::openapi().to_pretty_json()?);
         return Ok(());
     }
+    // before anything reads the settings; replaces this process when there was something to resolve
+    secrets::resolve_ssm_references().await?;
     let cfg = Config::load().context("config")?;
-    let pool = commercerack_db::connect(&cfg.database_url)
+    let pool = commercerack_db::connect(&cfg.database_url, cfg.db_max_connections)
         .await
         .context("connect database")?;
+    if let Cmd::Lambda = cli.cmd {
+        return Box::pin(serve_lambda(pool, cfg)).await;
+    }
     commercerack_db::MIGRATOR
         .run(&pool)
         .await
@@ -84,7 +102,7 @@ async fn main() -> anyhow::Result<()> {
         );
     }
     match cli.cmd {
-        Cmd::Migrate | Cmd::Openapi => Ok(()),
+        Cmd::Migrate | Cmd::Openapi | Cmd::Lambda => Ok(()),
         Cmd::Bootstrap {
             handle,
             name,
@@ -114,25 +132,21 @@ async fn main() -> anyhow::Result<()> {
             println!("{id}");
             Ok(())
         }
-        Cmd::Worker => {
-            let mailer = commercerack_notify::Mailer::from_url(&cfg.smtp_url, &cfg.mail_from)
-                .context("mail config (CRK_SMTP_URL, CRK_MAIL_FROM)")?;
-            let ttl = commercerack_core::duration::parse_duration(&cfg.order_pending_ttl)
-                .map_err(anyhow::Error::msg)
-                .context("CRK_ORDER_PENDING_TTL")?;
+        Cmd::Worker { once } => {
+            let (mailer, sweeps) = worker_parts(&cfg)?;
+            if once {
+                return pass(&pool, &mailer, &sweeps).await;
+            }
             tracing::info!(
                 poll_ms = cfg.worker_poll_ms,
-                order_pending_ttl_s = ttl.as_secs(),
+                order_pending_ttl_s = sweeps.pending_ttl.map(|t| t.as_secs()),
                 "worker started"
             );
             commercerack_jobs::run(
                 pool,
                 mailer,
                 std::time::Duration::from_millis(cfg.worker_poll_ms),
-                commercerack_jobs::Sweeps {
-                    pending_ttl: Some(ttl),
-                    stripe: payments_config()?,
-                },
+                sweeps,
                 shutdown(),
             )
             .await?;
@@ -141,17 +155,10 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Serve => {
             let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
             tracing::info!(addr = %cfg.bind, "listening");
-            let payments = payments(&pool)?;
-            let (oidc, entra) = sso(&cfg)?;
-            let state = AppState::new(pool, cfg)
-                .context("media store (CRK_MEDIA_STORE)")?
-                .with_oidc(oidc)
-                .with_entra(entra);
             // ConnectInfo: client IP for rate limits (or X-Forwarded-For with CRK_TRUSTED_PROXY_HOPS)
             axum::serve(
                 listener,
-                app_with(state, payments)
-                    .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                router(pool, cfg)?.into_make_service_with_connect_info::<std::net::SocketAddr>(),
             )
             .with_graceful_shutdown(shutdown())
             .await?;
@@ -160,24 +167,79 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
-/// Stripe settings when `STRIPE_SECRET_KEY` is set (payments are optional).
-fn payments_config() -> anyhow::Result<Option<commercerack_payments::Config>> {
-    let cfg = commercerack_payments::Config::from_env().context("payments config")?;
-    if cfg.stripe_secret_key.is_empty() {
-        tracing::warn!("STRIPE_SECRET_KEY unset: Stripe payments disabled");
-        return Ok(None);
-    }
-    Ok(Some(cfg))
+/// `lambda`. No migrations here: instances start concurrently, and would add their latency to cold starts.
+async fn serve_lambda(pool: sqlx::PgPool, cfg: Config) -> anyhow::Result<()> {
+    let (mailer, sweeps) = worker_parts(&cfg)?;
+    let secret = std::env::var("CRK_EDGE_SECRET").unwrap_or_default();
+    let deps = std::sync::Arc::new((pool.clone(), mailer, sweeps));
+    let pass = move || {
+        let deps = deps.clone();
+        async move { pass(&deps.0, &deps.1, &deps.2).await }
+    };
+    let router = lambda::behind_edge(router(pool, cfg)?, &secret, pass.clone())?;
+    lambda::run(router, pass).await
 }
 
-/// Stripe payments are optional: without `STRIPE_SECRET_KEY` the server runs without them.
+/// The whole HTTP API, for `serve` and `lambda`.
+fn router(pool: sqlx::PgPool, cfg: Config) -> anyhow::Result<axum::Router> {
+    let payments = payments(&pool)?;
+    let (oidc, entra) = sso(&cfg)?;
+    let state = AppState::new(pool, cfg)
+        .context("media store (CRK_MEDIA_STORE)")?
+        .with_oidc(oidc)
+        .with_entra(entra);
+    Ok(app_with(state, payments))
+}
+
+/// Mail transport and sweep settings, for `worker` and `lambda`.
+fn worker_parts(
+    cfg: &Config,
+) -> anyhow::Result<(commercerack_notify::Mailer, commercerack_jobs::Sweeps)> {
+    let mailer = commercerack_notify::Mailer::from_url(&cfg.smtp_url, &cfg.mail_from)
+        .context("mail config (CRK_SMTP_URL, CRK_MAIL_FROM)")?;
+    let ttl = commercerack_core::duration::parse_duration(&cfg.order_pending_ttl)
+        .map_err(anyhow::Error::msg)
+        .context("CRK_ORDER_PENDING_TTL")?;
+    let sweeps = commercerack_jobs::Sweeps {
+        pending_ttl: Some(ttl),
+        payments: payments_config()?,
+    };
+    Ok((mailer, sweeps))
+}
+
+/// One worker pass (`worker --once`, or a scheduled Lambda invocation).
+async fn pass(
+    pool: &sqlx::PgPool,
+    mailer: &commercerack_notify::Mailer,
+    sweeps: &commercerack_jobs::Sweeps,
+) -> anyhow::Result<()> {
+    let report = commercerack_jobs::run_once(pool, mailer, sweeps).await?;
+    tracing::info!(?report, "worker pass");
+    Ok(())
+}
+
+/// Payment settings when Stripe (`STRIPE_SECRET_KEY`) or PayPal (`PAYPAL_CLIENT_ID` + secret) is set; both
+/// are optional and work without the other.
+fn payments_config() -> anyhow::Result<Option<commercerack_payments::Config>> {
+    let cfg = commercerack_payments::Config::from_env().context("payments config")?;
+    if !cfg.stripe_enabled() {
+        tracing::warn!("STRIPE_SECRET_KEY unset: Stripe payments disabled");
+    }
+    if !cfg.paypal_enabled() {
+        tracing::warn!("PAYPAL_CLIENT_ID unset: PayPal payments disabled");
+    }
+    Ok((cfg.stripe_enabled() || cfg.paypal_enabled()).then_some(cfg))
+}
+
+/// Payment routes, when a provider is configured.
 fn payments(pool: &sqlx::PgPool) -> anyhow::Result<Option<commercerack_payments::PaymentsState>> {
+    commercerack_payments::Config::from_env()
+        .context("payments config")?
+        .validate()
+        .map_err(anyhow::Error::msg)?;
     let Some(cfg) = payments_config()? else {
         return Ok(None);
     };
-    if cfg.stripe_webhook_secret.is_empty() {
-        anyhow::bail!("STRIPE_WEBHOOK_SECRET is required when STRIPE_SECRET_KEY is set");
-    }
     Ok(Some(commercerack_payments::PaymentsState::new(
         pool.clone(),
         cfg,

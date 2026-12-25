@@ -26,7 +26,7 @@ One image, five subcommands (`ENTRYPOINT commercerack`):
 | Command | Role | Replicas |
 |---|---|---|
 | `serve` (default) | HTTP API on `CRK_BIND` (image default `0.0.0.0:8080`) | N, stateless except in-process rate limits |
-| `worker` | outbox relay → apalis queue → email; unpaid-order expiry; Stripe sweep (if `STRIPE_SECRET_KEY`) | 1+ (`SKIP LOCKED`, at-least-once) |
+| `worker` | outbox relay → apalis queue → email; unpaid-order expiry; payments sweep (if Stripe or PayPal is configured) | 1+ (`SKIP LOCKED`, at-least-once) |
 | `migrate` | apply migrations, exit | one-shot per release |
 | `bootstrap --if-missing --handle … --domain … --owner-email …` | create shop + owner (`CRK_OWNER_PASSWORD`) | one-shot per shop |
 | `openapi` | print OpenAPI JSON, no DB | CI / client generation |
@@ -47,11 +47,12 @@ Distroless has no shell: health checks must be HTTP from the orchestrator, not `
 
 ## 2. Configuration
 
-Config = defaults ← `CRK_*` env (figment). Stripe vars are **unprefixed** (`CRK_STRIPE_*` is ignored).
+Config = defaults ← `CRK_*` env (figment). Stripe and PayPal vars are **unprefixed** (`CRK_STRIPE_*` is ignored).
 
 | Var | Default | Used by | Notes |
 |---|---|---|---|
-| `CRK_DATABASE_URL` | `postgres://postgres@localhost/commercerack` | all | 🚩 secret. Pool max 20 per process |
+| `CRK_DATABASE_URL` | `postgres://postgres@localhost/commercerack` | all | 🚩 secret |
+| `CRK_DB_MAX_CONNECTIONS` | 20 | all | pool limit per process, ≥ 1. On Lambda every concurrent instance has its own pool: use 1–2 |
 | `CRK_BIND` | `0.0.0.0:8080` (image) | serve | |
 | `CRK_CORS_ORIGINS` | empty (no CORS) | serve | comma list of exact origins. Add Capacitor origins here (see `docs/godot-client.md`) |
 | `CRK_TRUSTED_PROXY_HOPS` | `0` | serve | = number of proxies appending to `X-Forwarded-For` (storefront nginx overwrites XFF → `1`). Never expose the API port directly when > 0. Server **refuses to start** if legacy `CRK_TRUST_FORWARDED_FOR` is set |
@@ -65,9 +66,12 @@ Config = defaults ← `CRK_*` env (figment). Stripe vars are **unprefixed** (`CR
 | `CRK_MAIL_FROM` | `orders@localhost` | worker | envelope sender; SPF/DKIM for its domain = operator |
 | `CRK_WORKER_POLL_MS` | 1000 | worker | |
 | `CRK_ORDER_PENDING_TTL` | `30m` | worker | unpaid orders cancelled + stock released after this; `0` disables |
-| `STRIPE_SECRET_KEY` | empty → payments **not mounted** | serve, worker | 🚩 secret; use a restricted key |
+| `STRIPE_SECRET_KEY` | empty → no Stripe (payments not mounted without PayPal either) | serve, worker | 🚩 secret; use a restricted key |
 | `STRIPE_PUBLISHABLE_KEY` | – | serve | returned by `GET /storefront/api/v1/payments/config` |
 | `STRIPE_WEBHOOK_SECRET` | – | serve | **required** when the secret key is set (server exits otherwise). 🚩 secret |
+| `PAYPAL_CLIENT_ID` | empty → no PayPal | serve, worker | public; returned by `…/payments/config` |
+| `PAYPAL_CLIENT_SECRET`, `PAYPAL_WEBHOOK_ID` | – | serve, worker (secret only) | **required** with the client id (server exits otherwise). 🚩 the first is a secret |
+| `PAYPAL_ENV` | `sandbox` | serve, worker | `live` takes real money |
 | `PAYMENTS_CAPTURE` | automatic | serve | `manual` = authorize now, capture later |
 | `RUST_LOG` | `info` | all | logs are JSON on stdout |
 | `CRK_OWNER_PASSWORD` | – | bootstrap | 🚩 one-shot secret; do not keep in the long-running env |
@@ -87,7 +91,36 @@ Config = defaults ← `CRK_*` env (figment). Stripe vars are **unprefixed** (`CR
   GRANT crk_app, crk_relay TO commercerack;
   ```
 - The worker creates schema `apalis` itself (its own migrations).
-- Managed PG (RDS/Cloud SQL/Neon): fine; connections = 20 × (api replicas + workers) + headroom.
+- Managed PG (RDS/Cloud SQL/Neon): fine; connections = `CRK_DB_MAX_CONNECTIONS` × (api replicas + workers) + headroom.
+
+### AWS Lambda / scale to zero
+
+One binary, one function. `commercerack lambda` (the default command when `AWS_LAMBDA_RUNTIME_API` is set, so the
+binary can be the bundle's `bootstrap`) answers two kinds of invocation:
+
+| Invocation | Does |
+|---|---|
+| API Gateway **HTTP API** (payload format 2.0, `$default` stage) | the same router as `serve` |
+| payload exactly `{"task":"worker"}` (EventBridge schedule, async invoke) | one worker pass, as `worker --once`; a failed step fails the invocation |
+
+- It does **not** migrate on start: run `commercerack migrate` in the deploy, before the new code goes live.
+- A pass does one round of: Stripe sweep, unpaid-order expiry, outbox relay, up to 50 emails (one attempt each),
+  session purge. Unpaid orders are therefore released at `CRK_ORDER_PENDING_TTL` **plus** up to one schedule period.
+- A timer that fires every minute keeps a scale-to-zero Postgres awake all month. Schedule passes hourly and invoke
+  one after a checkout or webhook.
+- Set `CRK_DB_MAX_CONNECTIONS` to 1–2 and `CRK_MEDIA_STORE` to `s3://…` (the file system is not kept).
+- 🚩 `CRK_EDGE_SECRET` (**required**, ≥ 32 characters): every request must carry it in `x-crk-edge`, else 403. The API
+  Gateway address is public; without this a caller could skip the edge proxy and forge `X-Forwarded-For`.
+- `POST /internal/worker` (same header) runs a worker pass: the edge calls it after a checkout or webhook.
+- `CRK_TRUSTED_PROXY_HOPS`: `2` when an edge proxy sets `X-Forwarded-For` to the shopper's address and API Gateway
+  appends the proxy's (0 puts every client in one rate-limit bucket).
+- Secrets: any variable may be `ssm:/parameter/name` (all commands, not only `lambda`). It is read from SSM Parameter
+  Store at start (`ssm:GetParameters`), so the function's configuration and Terraform state never hold the value. A
+  missing parameter stops the start.
+- 🚩 The function serves **every** route, `/admin/api/*` included. Publish only the routes you need in API Gateway.
+- 🚩 Rate limits are in-process, so per instance: cap the function's concurrency.
+- Without a mail server set `CRK_SMTP_URL=stub:` (accepts and discards); the default host fails each email up to
+  10 passes.
 
 ## 4. Release procedure
 
@@ -167,6 +200,7 @@ Deploy credentials (registry push, cluster) are not in either repo: **operator c
 ## 12. Pre-go-live checklist
 
 - [ ] `STRIPE_*` live keys, webhook endpoint + secret, domains registered
+- [ ] `PAYPAL_*`: live app, `PAYPAL_ENV=live`, webhook on `/webhooks/paypal` ([payments.md](payments.md#paypal))
 - [ ] DB login is non-superuser, member of `crk_app` + `crk_relay`; `CREATEROLE` removed after first migrate
 - [ ] `CRK_CORS_ORIGINS` lists exactly the web/Capacitor origins in use
 - [ ] `CRK_TRUSTED_PROXY_HOPS` matches the proxy chain; API port not public

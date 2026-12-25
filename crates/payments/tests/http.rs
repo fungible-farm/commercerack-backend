@@ -11,7 +11,7 @@ use axum::http::{Request, StatusCode};
 use commercerack_core::new_id;
 use commercerack_db::MIGRATOR;
 use commercerack_order::PaymentEvent;
-use commercerack_payments::ledger::{self, NewIntent};
+use commercerack_payments::ledger::{self, NewIntent, Provider};
 use commercerack_payments::status::{Transition, Txn, TxnKind, TxnStatus};
 use commercerack_payments::{Config, PaymentsState, storefront_routes, webhook_routes};
 use http_body_util::BodyExt;
@@ -44,7 +44,7 @@ fn cfg_at(base: &str) -> Config {
         stripe_publishable_key: "pk_test_123".into(),
         stripe_webhook_secret: WHSEC.into(),
         stripe_api_base: Some(base.into()),
-        payments_capture: None,
+        ..Config::default()
     }
 }
 
@@ -110,6 +110,7 @@ async fn setup_with(pool: PgPool, cfg: Config) -> T {
         id: new_id(),
         shop_id: shop,
         order_id: order,
+        provider: Provider::Stripe,
         stripe_intent_id: PI.into(),
         amount_minor: 1999,
         currency: "USD".into(),
@@ -713,6 +714,21 @@ async fn authorized_intent_blocks_a_second_intent(pool: PgPool) {
     assert_eq!(code, StatusCode::CONFLICT, "{body}");
 }
 
+/// A Stripe payment still `processing` does not lock the shopper out of the card form: Stripe replays the
+/// same intent (idempotency key), it does not start a second payment.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn processing_stripe_intent_is_replayed(pool: PgPool) {
+    let stripe = stripe_stub().await;
+    let t = setup_with(pool, cfg_at(&stripe.uri())).await;
+    sqlx::query("UPDATE payment_intents SET status = 'processing'")
+        .execute(&t.pool)
+        .await
+        .expect("status");
+    let (code, body) = send(&t.app, intent_req(&t, t.order)).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+}
+
 /// Stripe re-sends the same state under a new event id (e.g. `amount_capturable_updated` after
 /// `succeeded`): new money only comes from cumulative kinds, so a repeated capture is stale.
 #[sqlx::test(migrator = "MIGRATOR")]
@@ -936,6 +952,7 @@ async fn capture_on_cancelled_or_paid_order_is_refunded(pool: PgPool) {
                 id: new_id(),
                 shop_id: t2.shop,
                 order_id: t2.order,
+                provider: Provider::Stripe,
                 stripe_intent_id: pi_id.into(),
                 amount_minor: 1999,
                 currency: "USD".into(),
@@ -1068,6 +1085,7 @@ async fn lost_dispute_only_reverses_what_the_order_took(pool: PgPool) {
             id: new_id(),
             shop_id: t.shop,
             order_id: t.order,
+            provider: Provider::Stripe,
             stripe_intent_id: "pi_second".into(),
             amount_minor: 1999,
             currency: "USD".into(),

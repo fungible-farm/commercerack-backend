@@ -1,6 +1,7 @@
 //! Process config via figment: defaults ← `CRK_*` env. `CRK_DATABASE_URL` → `database_url`.
 
 use std::net::SocketAddr;
+use std::num::NonZeroU32;
 
 use serde::{Deserialize, Serialize};
 
@@ -10,6 +11,9 @@ pub const DEFAULT_OIDC_REVOKE_EVENTS: &str = "user.deactivated,user.locked,user.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub database_url: String,
+    /// Connection pool limit per process. On AWS Lambda every concurrent instance has its own pool: keep
+    /// it small (1–2).
+    pub db_max_connections: NonZeroU32,
     pub bind: SocketAddr,
     /// Customer/staff session lifetime in hours.
     pub session_ttl_hours: i64,
@@ -76,6 +80,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             database_url: "postgres://postgres@localhost/commercerack".into(),
+            db_max_connections: const { NonZeroU32::new(20).unwrap() },
             bind: SocketAddr::from(([0, 0, 0, 0], 8080)),
             session_ttl_hours: 24 * 30,
             cors_origins: String::new(),
@@ -122,5 +127,27 @@ impl Config {
             .merge(Env::prefixed("CRK_"))
             .extract()
             .map_err(Box::new)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+
+    #[test]
+    #[allow(clippy::result_large_err)] // figment::Jail closures return figment::Error
+    fn pool_size_defaults_to_20_and_rejects_zero() {
+        figment::Jail::expect_with(|jail| {
+            jail.clear_env();
+            assert_eq!(
+                Config::load().expect("defaults").db_max_connections.get(),
+                20
+            );
+            jail.set_env("CRK_DB_MAX_CONNECTIONS", "2");
+            assert_eq!(Config::load().expect("env").db_max_connections.get(), 2);
+            jail.set_env("CRK_DB_MAX_CONNECTIONS", "0");
+            assert!(Config::load().is_err(), "a pool of 0 could never connect");
+            Ok(())
+        });
     }
 }

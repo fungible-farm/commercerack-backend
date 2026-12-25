@@ -1,6 +1,8 @@
 //! commercerack-db: pool, the single migration set, and tenant-scoped transactions.
 //! 🤓 all workspace migrations live in crates/db/migrations (sqlx keeps one `_sqlx_migrations`).
 
+use std::num::NonZeroU32;
+
 use commercerack_core::{Error, Id};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Postgres, Transaction};
@@ -11,8 +13,12 @@ pub type Tx = Transaction<'static, Postgres>;
 
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
-pub async fn connect(url: &str) -> Result<PgPool, sqlx::Error> {
-    PgPoolOptions::new().max_connections(20).connect(url).await
+/// Pool of at most `max_connections` (`CRK_DB_MAX_CONNECTIONS`).
+pub async fn connect(url: &str, max_connections: NonZeroU32) -> Result<PgPool, sqlx::Error> {
+    PgPoolOptions::new()
+        .max_connections(max_connections.get())
+        .connect(url)
+        .await
 }
 
 /// Begin a tx where RLS restricts every tenant table to `shop_id`.

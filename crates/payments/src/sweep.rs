@@ -11,7 +11,13 @@
 //!   `ledger::apply_event`) is refunded, once (idempotency key per intent + amount due), less what a
 //!   lost dispute already returned (`dispute_unapplied_minor`, review round 3 R3-1).
 //!
-//! Stripe is called outside any tx; the follow-up writes run in the shop's tenant tx. A failed call is
+//! PayPal orders (`payment_intents.provider = 'paypal'`) go through the same three steps. One difference:
+//! an uncaptured PayPal order holds no money and has no cancel call, so it is only closed here (the capture
+//! route refuses it from then on, because the order is cancelled).
+//!
+//! Rows of a provider that is not configured are left alone.
+//!
+//! Providers are called outside any tx; the follow-up writes run in the shop's tenant tx. A failed call is
 //! logged and retried on the next sweep. The resulting webhooks (`payment_intent.canceled`,
 //! `charge.refunded`) are ledgered as usual; refunds up to `refund_due_minor` count as
 //! `auto_refunded_minor` and never reach the order (`ledger::apply_event`, review round 2 F1).
@@ -29,28 +35,33 @@ use stripe_core::refund::CreateRefund;
 use uuid::Uuid;
 
 use crate::Config;
-use crate::status::IntentStatus;
+use crate::ledger::Provider;
+use crate::paypal::{self, Amount, ApiError};
+use crate::status::{IntentStatus, Transition};
 
 /// What one sweep did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct SweepReport {
-    /// Intents cancelled with Stripe.
+    /// Intents of cancelled orders closed.
     pub cancelled: usize,
-    /// Refunds created with Stripe.
+    /// Refunds created.
     pub refunded: usize,
-    /// Open intents checked against Stripe (missed-webhook reconciliation).
+    /// Open intents checked with their provider (missed-webhook reconciliation).
     pub reconciled: usize,
 }
 
 pub struct Sweeper {
     pool: PgPool,
-    stripe: Client,
+    stripe: Option<Client>,
+    paypal: Option<paypal::Client>,
 }
 
 struct Owed {
     id: Uuid,
     order_id: Uuid,
     stripe_intent_id: String,
+    provider: Provider,
+    currency: String,
     due: i64,
     requested: i64,
 }
@@ -64,18 +75,19 @@ impl Owed {
 
 impl Sweeper {
     /// # Errors
-    /// Invalid Stripe client configuration.
-    pub fn new(pool: PgPool, cfg: &Config) -> Result<Self, stripe::StripeError> {
+    /// Invalid client configuration.
+    pub fn new(pool: PgPool, cfg: &Config) -> Result<Self, Error> {
         Ok(Self {
             pool,
             stripe: crate::stripe_client(cfg)?,
+            paypal: crate::paypal_client(cfg)?,
         })
     }
 
     /// One pass over every shop.
     ///
     /// # Errors
-    /// Database failure (Stripe failures are logged and retried next sweep).
+    /// Database failure (provider failures are logged and retried next sweep).
     pub async fn run_once(&self) -> Result<SweepReport, Error> {
         let shops: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM shops ORDER BY id")
             .fetch_all(&self.pool)
@@ -85,29 +97,31 @@ impl Sweeper {
         for shop in shops {
             r.reconciled += self.reconcile(shop).await?;
             let mut tx = tenant_tx(&self.pool, shop).await.db()?;
-            let open: Vec<(Uuid, String)> = sqlx::query_as(
-                "SELECT p.id, p.stripe_intent_id FROM payment_intents p JOIN orders o ON o.id = p.order_id \
+            let open: Vec<(Uuid, String, Provider)> = sqlx::query_as(
+                "SELECT p.id, p.stripe_intent_id, p.provider FROM payment_intents p JOIN orders o ON o.id = p.order_id \
                  WHERE o.status = 'cancelled' AND p.status IN ('requires_payment_method', 'requires_action', 'requires_capture')",
             )
             .fetch_all(&mut *tx)
             .await
             .db()?;
-            let owed: Vec<(Uuid, Uuid, String, i64, i64)> = sqlx::query_as(
-                "SELECT id, order_id, stripe_intent_id, refund_due_minor - dispute_unapplied_minor, refund_requested_minor \
+            let owed: Vec<(Uuid, Uuid, String, Provider, String, i64, i64)> = sqlx::query_as(
+                "SELECT id, order_id, stripe_intent_id, provider, currency::text, refund_due_minor - dispute_unapplied_minor, refund_requested_minor \
                  FROM payment_intents WHERE refund_due_minor - dispute_unapplied_minor > refund_requested_minor",
             )
             .fetch_all(&mut *tx)
             .await
             .db()?;
-            drop(tx); // read-only; never hold a tx across a Stripe call
-            for (id, pi) in open {
-                r.cancelled += usize::from(self.cancel(shop, id, &pi).await?);
+            drop(tx); // read-only; never hold a tx across a provider call
+            for (id, pi, provider) in open {
+                r.cancelled += usize::from(self.cancel(shop, id, &pi, provider).await?);
             }
-            for (id, order_id, stripe_intent_id, due, requested) in owed {
+            for (id, order_id, stripe_intent_id, provider, currency, due, requested) in owed {
                 let o = Owed {
                     id,
                     order_id,
                     stripe_intent_id,
+                    provider,
+                    currency,
                     due,
                     requested,
                 };
@@ -117,11 +131,11 @@ impl Sweeper {
         Ok(r)
     }
 
-    /// Fetch this shop's stale open intents from Stripe and apply what changed; returns intents checked.
+    /// Fetch this shop's stale open intents from their provider and apply what changed; returns intents checked.
     async fn reconcile(&self, shop: Uuid) -> Result<usize, Error> {
         let mut tx = tenant_tx(&self.pool, shop).await.db()?;
-        let stale: Vec<(Uuid, String, IntentStatus)> = sqlx::query_as(
-            "SELECT id, stripe_intent_id, status FROM payment_intents \
+        let stale: Vec<(Uuid, String, IntentStatus, Provider)> = sqlx::query_as(
+            "SELECT id, stripe_intent_id, status, provider FROM payment_intents \
              WHERE status NOT IN ('succeeded', 'canceled') \
                AND created_at < now() - interval '10 minutes' AND created_at > now() - interval '7 days' \
                AND (reconciled_at IS NULL OR reconciled_at < now() - interval '15 minutes') \
@@ -130,22 +144,18 @@ impl Sweeper {
         .fetch_all(&mut *tx)
         .await
         .db()?;
-        drop(tx); // never hold a tx across a Stripe call
+        drop(tx); // never hold a tx across a provider call
         let mut checked = 0;
-        for (id, pi, local) in stale {
-            let fetched = match RetrievePaymentIntent::new(pi.as_str())
-                .send(&self.stripe)
-                .await
-            {
-                Ok(p) => p,
+        for (id, pi, local, provider) in stale {
+            let fetched = match self.fetch(&pi, provider).await {
+                Ok(Some(t)) => t,
+                Ok(None) => continue, // provider not configured
                 Err(e) => {
-                    tracing::warn!(intent = pi, error = %e, "stripe retrieve intent (reconcile)");
+                    tracing::warn!(intent = pi, error = e, "retrieve intent (reconcile)");
                     continue; // retried next sweep
                 }
             };
-            if let Some(t) = crate::status::from_intent(&fetched)
-                .filter(|t| t.status.is_some_and(|s| s != local))
-            {
+            if let Some(t) = fetched.filter(|t| t.status.is_some_and(|s| s != local)) {
                 let status = format!("{:?}", t.status.unwrap_or(local));
                 let r = crate::ledger::apply_event(
                     &self.pool,
@@ -174,15 +184,64 @@ impl Sweeper {
         Ok(checked)
     }
 
-    async fn cancel(&self, shop: Uuid, id: Uuid, pi: &str) -> Result<bool, Error> {
-        let res = CancelPaymentIntent::new(pi)
-            .cancellation_reason(CancelPaymentIntentCancellationReason::Abandoned)
-            .send(&self.stripe)
-            .await;
-        if let Err(e) = res {
-            // e.g. it succeeded meanwhile: the capture webhook then flags it for refund
-            tracing::warn!(intent = pi, error = %e, "stripe cancel intent");
-            return Ok(false);
+    /// What the provider says about an intent now. Outer `None`: provider not configured; inner `None`:
+    /// nothing to ledger (e.g. a PayPal order nobody paid).
+    async fn fetch(
+        &self,
+        id: &str,
+        provider: Provider,
+    ) -> Result<Option<Option<Transition>>, String> {
+        match provider {
+            Provider::Stripe => {
+                let Some(stripe) = &self.stripe else {
+                    return Ok(None);
+                };
+                let pi = RetrievePaymentIntent::new(id)
+                    .send(stripe)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(Some(crate::status::from_intent(&pi)))
+            }
+            Provider::Paypal => {
+                let Some(pp) = &self.paypal else {
+                    return Ok(None);
+                };
+                let order = match pp.order(id).await {
+                    Ok(o) => o,
+                    // never paid: PayPal forgets such orders after a few hours
+                    Err(ApiError::Status { status: 404, .. }) => return Ok(Some(None)),
+                    Err(e) => return Err(e.to_string()),
+                };
+                match order.capture() {
+                    Some(c) => paypal::from_capture(id, &c)
+                        .map(Some)
+                        .map_err(|e| e.to_string()),
+                    None => Ok(Some(None)),
+                }
+            }
+        }
+    }
+
+    async fn cancel(
+        &self,
+        shop: Uuid,
+        id: Uuid,
+        pi: &str,
+        provider: Provider,
+    ) -> Result<bool, Error> {
+        if provider == Provider::Stripe {
+            let Some(stripe) = &self.stripe else {
+                return Ok(false);
+            };
+            let res = CancelPaymentIntent::new(pi)
+                .cancellation_reason(CancelPaymentIntentCancellationReason::Abandoned)
+                .send(stripe)
+                .await;
+            if let Err(e) = res {
+                // e.g. it succeeded meanwhile: the capture webhook then flags it for refund
+                tracing::warn!(intent = pi, error = %e, "stripe cancel intent");
+                return Ok(false);
+            }
         }
         let mut tx = tenant_tx(&self.pool, shop).await.db()?;
         sqlx::query(
@@ -197,10 +256,17 @@ impl Sweeper {
         Ok(true)
     }
 
-    async fn refund(&self, shop: Uuid, o: &Owed) -> Result<bool, Error> {
-        let amount = o.outstanding();
-        let key = IdempotencyKey::new(format!("crk-refund-{}-{}", o.stripe_intent_id, o.due))
-            .map_err(|e| Error::Internal(e.to_string()))?;
+    /// Ask Stripe for the refund; its id, or `None` when Stripe is not configured or refused.
+    async fn refund_stripe(
+        &self,
+        shop: Uuid,
+        o: &Owed,
+        key: String,
+    ) -> Result<Option<String>, Error> {
+        let Some(stripe) = &self.stripe else {
+            return Ok(None);
+        };
+        let key = IdempotencyKey::new(key).map_err(|e| Error::Internal(e.to_string()))?;
         let meta = HashMap::from([
             ("shop_id".to_owned(), shop.to_string()),
             ("order_id".to_owned(), o.order_id.to_string()),
@@ -208,18 +274,63 @@ impl Sweeper {
         ]);
         let res = CreateRefund::new()
             .payment_intent(o.stripe_intent_id.clone())
-            .amount(amount)
+            .amount(o.outstanding())
             .metadata(meta)
             .customize()
             .request_strategy(RequestStrategy::Idempotent(key))
-            .send(&self.stripe)
+            .send(stripe)
             .await;
-        let refund = match res {
-            Ok(r) => r,
+        match res {
+            Ok(r) => Ok(Some(r.id.to_string())),
             Err(e) => {
                 tracing::error!(intent = o.stripe_intent_id, error = %e, "stripe auto refund");
-                return Ok(false);
+                Ok(None)
             }
+        }
+    }
+
+    /// Ask PayPal for the refund of the order's capture; its id, or `None` like `refund_stripe`.
+    async fn refund_paypal(
+        &self,
+        shop: Uuid,
+        o: &Owed,
+        key: &str,
+    ) -> Result<Option<String>, Error> {
+        let Some(pp) = &self.paypal else {
+            return Ok(None);
+        };
+        let mut tx = tenant_tx(&self.pool, shop).await.db()?;
+        let capture: String = sqlx::query_scalar(
+            "SELECT stripe_object_id FROM payment_transactions \
+             WHERE payment_intent_id = $1 AND kind = 'sale' AND status = 'success'",
+        )
+        .bind(o.id)
+        .fetch_one(&mut *tx) // `refund_due_minor` is only ever set by a capture
+        .await
+        .db()?;
+        drop(tx);
+        let amount = Amount {
+            value: paypal::to_value(o.outstanding(), &o.currency)?,
+            currency_code: o.currency.clone(),
+        };
+        match pp.refund(&capture, &amount, key).await {
+            Ok(r) => Ok(Some(r.id)),
+            Err(e) => {
+                tracing::error!(paypal_order = o.stripe_intent_id, error = %e, "paypal auto refund");
+                Ok(None)
+            }
+        }
+    }
+
+    async fn refund(&self, shop: Uuid, o: &Owed) -> Result<bool, Error> {
+        let amount = o.outstanding();
+        let key = format!("crk-refund-{}-{}", o.stripe_intent_id, o.due);
+        let refund = match o.provider {
+            Provider::Stripe => self.refund_stripe(shop, o, key).await?,
+            Provider::Paypal => self.refund_paypal(shop, o, &key).await?,
+        };
+        let Some(refund) = refund else {
+            return Ok(false);
         };
         let mut tx = tenant_tx(&self.pool, shop).await.db()?;
         sqlx::query(
@@ -235,7 +346,7 @@ impl Sweeper {
             shop,
             o.order_id,
             "auto_refund",
-            serde_json::json!({ "reference": o.stripe_intent_id, "refund": refund.id.as_str(), "amount_minor": amount }),
+            serde_json::json!({ "reference": o.stripe_intent_id, "refund": refund, "amount_minor": amount }),
         )
         .await?;
         tx.commit().await.db()?;
@@ -250,7 +361,7 @@ impl Sweeper {
 
 #[cfg(test)]
 mod tests {
-    use super::Owed;
+    use super::{Owed, Provider};
     use uuid::Uuid;
 
     #[test]
@@ -259,6 +370,8 @@ mod tests {
             id: Uuid::nil(),
             order_id: Uuid::nil(),
             stripe_intent_id: "pi_x".into(),
+            provider: Provider::Stripe,
+            currency: "USD".into(),
             due: 1000,
             requested: 300,
         };
