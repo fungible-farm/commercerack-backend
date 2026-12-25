@@ -12,6 +12,7 @@
 //! ```
 
 mod lambda;
+mod secrets;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
@@ -77,15 +78,14 @@ async fn main() -> anyhow::Result<()> {
         println!("{}", commercerack_api::openapi().to_pretty_json()?);
         return Ok(());
     }
+    // before anything reads the settings; replaces this process when there was something to resolve
+    secrets::resolve_ssm_references().await?;
     let cfg = Config::load().context("config")?;
     let pool = commercerack_db::connect(&cfg.database_url, cfg.db_max_connections)
         .await
         .context("connect database")?;
     if let Cmd::Lambda = cli.cmd {
-        // no migrations on a cold start: instances start concurrently and would add their latency
-        let (mailer, sweeps) = worker_parts(&cfg)?;
-        let router = router(pool.clone(), cfg)?;
-        return lambda::run(router, || pass(&pool, &mailer, &sweeps)).await;
+        return Box::pin(serve_lambda(pool, cfg)).await;
     }
     commercerack_db::MIGRATOR
         .run(&pool)
@@ -165,6 +165,19 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
     }
+}
+
+/// `lambda`. No migrations here: instances start concurrently, and would add their latency to cold starts.
+async fn serve_lambda(pool: sqlx::PgPool, cfg: Config) -> anyhow::Result<()> {
+    let (mailer, sweeps) = worker_parts(&cfg)?;
+    let secret = std::env::var("CRK_EDGE_SECRET").unwrap_or_default();
+    let deps = std::sync::Arc::new((pool.clone(), mailer, sweeps));
+    let pass = move || {
+        let deps = deps.clone();
+        async move { pass(&deps.0, &deps.1, &deps.2).await }
+    };
+    let router = lambda::behind_edge(router(pool, cfg)?, &secret, pass.clone())?;
+    lambda::run(router, pass).await
 }
 
 /// The whole HTTP API, for `serve` and `lambda`.

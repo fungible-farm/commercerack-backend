@@ -3,14 +3,70 @@
 //!
 //! The two cannot be confused: API Gateway wraps every request, so a caller only controls fields inside
 //! the event, never the whole event.
+//!
+//! Every HTTP request must carry the edge proxy's secret (`x-crk-edge` = `CRK_EDGE_SECRET`): the API Gateway
+//! address is public, and a direct caller could forge `X-Forwarded-For` (rate limits) and skip the edge.
+//! `POST /internal/worker` runs a worker pass for the edge, right after a checkout or webhook.
 
 use std::future::Future;
 
 use axum::Router;
+use axum::extract::Request;
+use axum::http::StatusCode;
+use axum::middleware::{self, Next};
+use axum::response::IntoResponse;
+use axum::routing::post;
 use lambda_http::lambda_runtime::{Error, LambdaEvent};
 use lambda_http::request::LambdaRequest;
 use lambda_http::{Adapter, Service};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+/// Request header that carries the edge secret.
+const EDGE_HEADER: &str = "x-crk-edge";
+
+/// `router` plus `POST /internal/worker`, all behind the edge secret (403 without it).
+///
+/// # Errors
+/// A secret under 32 characters: this address is public, so an unset or weak one must not start.
+pub fn behind_edge<F>(
+    router: Router,
+    secret: &str,
+    pass: impl Fn() -> F + Clone + Send + Sync + 'static,
+) -> anyhow::Result<Router>
+where
+    F: Future<Output = anyhow::Result<()>> + Send,
+{
+    anyhow::ensure!(
+        secret.len() >= 32,
+        "CRK_EDGE_SECRET must be set to at least 32 characters"
+    );
+    let want = Sha256::digest(secret);
+    let worker = move || async move {
+        match pass().await {
+            Ok(()) => StatusCode::NO_CONTENT,
+            Err(e) => {
+                tracing::error!(error = %format!("{e:#}"), "worker pass");
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        }
+    };
+    let guard = move |req: Request, next: Next| async move {
+        // digests, not the values: comparing them leaks no useful timing
+        let ok = req
+            .headers()
+            .get(EDGE_HEADER)
+            .is_some_and(|v| Sha256::digest(v.as_bytes()) == want);
+        if ok {
+            next.run(req).await
+        } else {
+            StatusCode::FORBIDDEN.into_response()
+        }
+    };
+    Ok(router
+        .route("/internal/worker", post(worker))
+        .layer(middleware::from_fn(guard)))
+}
 
 /// `{"task":"worker"}`: the invocation payload that asks for a worker pass.
 fn is_worker_pass(event: &Value) -> bool {
@@ -164,6 +220,62 @@ mod tests {
         assert_eq!(r["body"], r#"{"task":"worker"}"#);
         event["task"] = json!("worker");
         assert!(!is_worker_pass(&event));
+    }
+
+    #[tokio::test]
+    async fn only_the_edge_gets_in() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static PASSES: AtomicUsize = AtomicUsize::new(0);
+        let secret = "s".repeat(32);
+        let pass = || async {
+            PASSES.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        };
+        let r = behind_edge(router(), &secret, pass).expect("router");
+        let send = async |method: &str, path: &str, header: Option<&str>| {
+            let mut event = http(method, path, None, false);
+            if let Some(h) = header {
+                event["headers"][EDGE_HEADER] = json!(h);
+            }
+            let no_pass = || async { panic!("HTTP event") };
+            let r = handle(
+                r.clone(),
+                no_pass,
+                LambdaEvent::new(event, Context::default()),
+            );
+            r.await.expect("ok")["statusCode"].clone()
+        };
+        for bad in [None, Some(""), Some("sss"), Some(&*"S".repeat(32))] {
+            assert_eq!(send("GET", "/show", bad).await, 403, "{bad:?}");
+            assert_eq!(
+                send("GET", "/nope", bad).await,
+                403,
+                "{bad:?}: no route probing"
+            );
+            assert_eq!(send("POST", "/internal/worker", bad).await, 403, "{bad:?}");
+        }
+        assert_eq!(PASSES.load(Ordering::SeqCst), 0);
+        assert_eq!(send("GET", "/show", Some(&secret)).await, 200);
+        assert_eq!(send("POST", "/internal/worker", Some(&secret)).await, 204);
+        assert_eq!(PASSES.load(Ordering::SeqCst), 1);
+
+        let failing = behind_edge(router(), &secret, || async { anyhow::bail!("no db") });
+        let mut event = http("POST", "/internal/worker", None, false);
+        event["headers"][EDGE_HEADER] = json!(secret);
+        let no_pass = || async { panic!("HTTP event") };
+        let r = handle(
+            failing.expect("router"),
+            no_pass,
+            LambdaEvent::new(event, Context::default()),
+        );
+        assert_eq!(r.await.expect("ok")["statusCode"], 500);
+    }
+
+    #[test]
+    fn refuses_to_start_without_a_strong_edge_secret() {
+        for weak in ["", "short", &"s".repeat(31)] {
+            assert!(behind_edge(router(), weak, || async { Ok(()) }).is_err());
+        }
     }
 
     #[test]

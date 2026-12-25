@@ -106,8 +106,14 @@ binary can be the bundle's `bootstrap`) answers two kinds of invocation:
 - A timer that fires every minute keeps a scale-to-zero Postgres awake all month. Schedule passes hourly and invoke
   one after a checkout or webhook.
 - Set `CRK_DB_MAX_CONNECTIONS` to 1–2 and `CRK_MEDIA_STORE` to `s3://…` (the file system is not kept).
-- `CRK_TRUSTED_PROXY_HOPS`: API Gateway appends the caller to `X-Forwarded-For`, so count it (≥ 1; 0 puts every
-  client in one rate-limit bucket).
+- 🚩 `CRK_EDGE_SECRET` (**required**, ≥ 32 characters): every request must carry it in `x-crk-edge`, else 403. The API
+  Gateway address is public; without this a caller could skip the edge proxy and forge `X-Forwarded-For`.
+- `POST /internal/worker` (same header) runs a worker pass: the edge calls it after a checkout or webhook.
+- `CRK_TRUSTED_PROXY_HOPS`: `2` when an edge proxy sets `X-Forwarded-For` to the shopper's address and API Gateway
+  appends the proxy's (0 puts every client in one rate-limit bucket).
+- Secrets: any variable may be `ssm:/parameter/name` (all commands, not only `lambda`). It is read from SSM Parameter
+  Store at start (`ssm:GetParameters`), so the function's configuration and Terraform state never hold the value. A
+  missing parameter stops the start.
 - 🚩 The function serves **every** route, `/admin/api/*` included. Publish only the routes you need in API Gateway.
 - 🚩 Rate limits are in-process, so per instance: cap the function's concurrency.
 - Without a mail server set `CRK_SMTP_URL=stub:` (accepts and discards); the default host fails each email up to
