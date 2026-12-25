@@ -837,6 +837,11 @@ async fn stock_customers_and_shipments_are_applied(pool: PgPool) {
     assert_eq!(problems(&i)[0].split(':').next(), Some("3 "));
     let o = t.get(&format!("/orders/{sent}")).await;
     assert_eq!(o["fulfillment_status"], "fulfilled");
+    let sent = &o["fulfillments"][0];
+    assert_eq!(
+        json!([sent["tracking"], sent["carrier"]]),
+        json!(["AB", "Post"])
+    );
     let i = t.import("orders", "number,tracking\n1,AB\n").await;
     assert_eq!(counts(&i), [0, 1, 0]);
     let i = t.import("orders", "number,tracking\n1,XY\n").await;
