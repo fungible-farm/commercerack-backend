@@ -3753,8 +3753,9 @@ async fn notes_and_tags_stay_with_staff(pool: PgPool) {
         .await;
     assert_eq!(s, StatusCode::OK);
     for body in [json!({"body": " "}), json!({"body": "x".repeat(5001)})] {
-        let (s, _) = t.desk(&a, "POST", &o, "/notes", Some(body)).await;
+        let (s, r) = t.desk(&a, "POST", &o, "/notes", Some(body)).await;
         assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(r.to_string().contains("1 to 5000 characters"), "{r}");
     }
     let longest = json!({"body": "x".repeat(5000)});
     let (s, _) = t.desk(&a, "POST", &o, "/notes", Some(longest)).await;
@@ -4083,8 +4084,12 @@ async fn card_refund_reaches_stripe_once_and_never_exceeds_what_was_paid(pool: P
     ] {
         assert_eq!(refund(&body).await.0, want, "{body}");
     }
-    let (s, r) = refund(&json!({"id": uuid(), "method": "original", "amount_minor": 2500})).await;
+    // the rest of the money, and the last of the two shipped items
+    let rest = json!({"id": uuid(), "method": "original", "amount_minor": 2500,
+        "restock": [{"line_id": line, "quantity": 1}]});
+    let (s, r) = refund(&rest).await;
     assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(t.available(&a, v).await, (5, 0));
     assert_eq!(r["financial_status"], "refunded");
     assert_eq!(r["refundable"]["total"]["amount_minor"], 0);
 
@@ -4261,6 +4266,16 @@ async fn authorized_card_is_captured_from_the_desk(pool: PgPool) {
         .expect(1)
         .mount(&stripe)
         .await;
+    // the bank says no the first time
+    wiremock::Mock::given(method("POST"))
+        .and(path("/v1/payment_intents/pi_1/capture"))
+        .respond_with(wiremock::ResponseTemplate::new(400).set_body_json(json!({
+            "error": {"type": "invalid_request_error", "message": "The authorization has expired."}
+        })))
+        .with_priority(1)
+        .up_to_n_times(1)
+        .mount(&stripe)
+        .await;
     let t = T::with_stripe(pool, stripe.uri()).await;
     let a = t.admin("shop-a").await;
     let p = t.product(&a).await;
@@ -4292,6 +4307,10 @@ async fn authorized_card_is_captured_from_the_desk(pool: PgPool) {
         .await
         .expect("authorized");
     assert_eq!(t.desk(&a, "GET", &o, "", None).await.1["capturable"], true);
+    let (s, r) = t.desk(&a, "POST", &o, "/capture", None).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let why = r.to_string();
+    assert!(why.contains("authorization has expired"), "{why}");
     let (s, r) = t.desk(&a, "POST", &o, "/capture", None).await;
     assert_eq!(s, StatusCode::OK, "{r}");
     assert_eq!(

@@ -898,4 +898,39 @@ async fn staff_refund_through_paypal(pool: PgPool) {
     ))
     .await;
     assert_eq!(t.fin().await, ("partially_refunded".into(), 2000, 500));
+
+    // PayPal gives one up: nothing was paid back, and the money can be refunded again
+    for status in ["FAILED", "CANCELLED"] {
+        let n = NewRefund {
+            id: new_id(),
+            ..n.clone()
+        };
+        let mut given_up = refund("REF2", "5.00");
+        given_up["status"] = json!(status);
+        Mock::given(method("POST"))
+            .and(path(route.clone()))
+            .and(header(
+                "paypal-request-id",
+                format!("crk-staff-refund-{}", n.id),
+            ))
+            .respond_with(ResponseTemplate::new(201).set_body_json(given_up))
+            .mount(&t.pp)
+            .await;
+        let mut tx = commercerack_db::tenant_tx(&t.pool, t.shop)
+            .await
+            .expect("tx");
+        desk::begin(&mut tx, t.shop, t.order, "ada", &n)
+            .await
+            .expect("begin");
+        tx.commit().await.expect("commit");
+        desk.finish(t.shop, n.id).await.expect("finish");
+        let mut tx = commercerack_db::tenant_tx(&t.pool, t.shop)
+            .await
+            .expect("tx");
+        let m = desk::money_side(&mut tx, t.order).await.expect("money");
+        let last = m.refunds.iter().find(|r| r.id == n.id).expect("refund");
+        assert_eq!(last.status, RefundStatus::Failed, "{status}");
+        assert_eq!(m.refundable.original.amount_minor, 1500);
+        assert_eq!(t.fin().await.2, 500);
+    }
 }
