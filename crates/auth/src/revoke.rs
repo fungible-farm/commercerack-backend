@@ -90,7 +90,7 @@ pub fn verify_signature(
     let Ok(ts) = t.parse::<i64>() else {
         return false;
     };
-    if tolerance_secs > 0 && (now - ts).abs() > tolerance_secs {
+    if tolerance_secs > 0 && now.abs_diff(ts) > tolerance_secs.unsigned_abs() {
         return false;
     }
     let k = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
