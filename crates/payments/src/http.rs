@@ -27,13 +27,15 @@ use uuid::Uuid; // concrete type: utoipa derives see through `Uuid`, not the `Id
 
 use crate::amount;
 use crate::config::Config;
-use crate::ledger::{self, NewIntent};
-use crate::status::{self, IntentStatus};
+use crate::ledger::{self, NewIntent, Provider};
+use crate::status;
+use crate::{paypal, paypal_http};
 
-struct Inner {
-    pool: PgPool,
-    cfg: Config,
-    stripe: Client,
+pub(crate) struct Inner {
+    pub(crate) pool: PgPool,
+    pub(crate) cfg: Config,
+    stripe: Option<Client>,
+    pub(crate) paypal: Option<Arc<paypal::Client>>,
     oidc: Option<commercerack_auth::OidcBearer>,
 }
 
@@ -43,13 +45,15 @@ pub struct PaymentsState(Arc<Inner>);
 
 impl PaymentsState {
     /// # Errors
-    /// Invalid Stripe client configuration.
-    pub fn new(pool: PgPool, cfg: Config) -> Result<Self, stripe::StripeError> {
+    /// Invalid client configuration.
+    pub fn new(pool: PgPool, cfg: Config) -> Result<Self, Error> {
         let stripe = crate::stripe_client(&cfg)?;
+        let paypal = crate::paypal_client(&cfg)?.map(Arc::new);
         Ok(Self(Arc::new(Inner {
             pool,
             cfg,
             stripe,
+            paypal,
             oidc: None,
         })))
     }
@@ -61,9 +65,14 @@ impl PaymentsState {
             pool: a.pool.clone(),
             cfg: a.cfg.clone(),
             stripe: a.stripe.clone(),
+            paypal: a.paypal.clone(),
             oidc: a.oidc.clone(),
         });
         Self(Arc::new(Inner { oidc, ..i }))
+    }
+
+    pub(crate) fn inner(&self) -> &Inner {
+        &self.0
     }
 }
 
@@ -80,31 +89,38 @@ impl FromRef<PaymentsState> for PgPool {
     }
 }
 
-type St = State<PaymentsState>;
+pub(crate) type St = State<PaymentsState>;
 
 /// Spec for the storefront routes (paths relative to the nest point). Usable without state,
 /// e.g. `spec.nest("/storefront/api/v1/payments", PaymentsApi::openapi())`.
 #[derive(OpenApi)]
 #[openapi(
-    paths(get_config, create_intent),
-    tags((name = "payments", description = "Stripe: card, Apple Pay, Google Pay"))
+    paths(get_config, create_intent, paypal_http::create_order, paypal_http::capture_order),
+    tags((name = "payments", description = "Stripe (card, Apple Pay, Google Pay) and PayPal"))
 )]
 pub struct PaymentsApi;
 
-/// `GET /config`, `POST /intents`. Nest at `/storefront/api/v1/payments`.
+/// `GET /config`, `POST /intents`, `POST /paypal/orders`, `POST /paypal/orders/{id}/capture`. Nest at `/storefront/api/v1/payments`.
 pub fn storefront_routes<S: Clone + Send + Sync + 'static>(
     state: PaymentsState,
 ) -> OpenApiRouter<S> {
     OpenApiRouter::with_openapi(PaymentsApi::openapi())
         .routes(routes!(get_config))
         .routes(routes!(create_intent))
+        .routes(routes!(paypal_http::create_order))
+        .routes(routes!(paypal_http::capture_order))
         .with_state(state)
 }
 
-/// `POST /webhooks/stripe`; merge at the root. Not in OpenAPI (Stripe is the only caller).
+/// `POST /webhooks/stripe`, `POST /webhooks/paypal`; merge at the root. Not in OpenAPI (only the
+/// providers call them).
 pub fn webhook_routes<S: Clone + Send + Sync + 'static>(state: PaymentsState) -> Router<S> {
     Router::new()
         .route("/webhooks/stripe", axum::routing::post(webhook))
+        .route(
+            "/webhooks/paypal",
+            axum::routing::post(paypal_http::webhook),
+        )
         .with_state(state)
 }
 
@@ -112,14 +128,28 @@ pub fn webhook_routes<S: Clone + Send + Sync + 'static>(state: PaymentsState) ->
 pub struct ConfigBody {
     pub publishable_key: String,
     pub manual_capture: bool,
+    /// Absent when the shop does not take PayPal.
+    pub paypal: Option<PaypalConfigBody>,
 }
 
-/// Stripe.js bootstrap: publishable key only.
+#[derive(Serialize, ToSchema)]
+pub struct PaypalConfigBody {
+    pub client_id: String,
+    /// `sandbox` or `live`: which SDK script to load.
+    pub environment: &'static str,
+}
+
+/// Stripe.js / PayPal JS SDK bootstrap: public ids only. `publishable_key` is empty without Stripe.
 #[utoipa::path(get, path = "/config", tag = "payments", responses((status = 200, body = ConfigBody)))]
 async fn get_config(State(st): St) -> Json<ConfigBody> {
+    let cfg = &st.0.cfg;
     Json(ConfigBody {
-        publishable_key: st.0.cfg.stripe_publishable_key.clone(),
-        manual_capture: st.0.cfg.manual_capture(),
+        publishable_key: cfg.stripe_publishable_key.clone(),
+        manual_capture: cfg.manual_capture(),
+        paypal: cfg.paypal_enabled().then(|| PaypalConfigBody {
+            client_id: cfg.paypal_client_id.clone(),
+            environment: if cfg.paypal_live() { "live" } else { "sandbox" },
+        }),
     })
 }
 
@@ -148,7 +178,7 @@ pub struct CreateIntentRes {
     responses(
         (status = 200, body = CreateIntentRes),
         (status = 401, description = "invalid customer session"),
-        (status = 404, description = "order not found, or caller is neither its signed-in owner nor holds its cart id"),
+        (status = 404, description = "Stripe not configured, order not found, or caller is neither its signed-in owner nor holds its cart id"),
         (status = 409, description = "order not payable (paid, authorized, cancelled)"),
         (status = 422, description = "currency unsupported by Stripe, or amount not chargeable exactly (3-decimal currencies: multiples of 10)"),
     ))]
@@ -158,6 +188,7 @@ async fn create_intent(
     Json(req): Json<CreateIntentReq>,
 ) -> Result<Json<CreateIntentRes>, Error> {
     let s = &st.0;
+    let stripe = s.stripe.as_ref().ok_or(Error::NotFound)?;
     let shop = m.shop;
     let mut tx = tenant_tx(&s.pool, shop.id).await.db()?;
     // payments gap 3: only the order's owner (session) or the guest holding its cart id may pay it
@@ -165,14 +196,8 @@ async fn create_intent(
     let due = commercerack_order::amount_due(&mut tx, req.order_id)
         .await?
         .ok_or_else(|| Error::conflict("order not payable"))?;
-    let existing = ledger::order_intents(&mut tx, req.order_id).await?;
+    ledger::check_unpaid(&mut tx, req.order_id, Provider::Stripe).await?;
     drop(tx); // read-only; never hold a tx across the Stripe call
-    if existing
-        .iter()
-        .any(|x| matches!(x, IntentStatus::Succeeded | IntentStatus::RequiresCapture))
-    {
-        return Err(Error::conflict("order already paid or authorized"));
-    }
     let code = due.currency.code().to_owned(); // "USD"
     let currency = amount::stripe_currency(&code)?;
     let capture = if s.cfg.manual_capture() {
@@ -195,13 +220,14 @@ async fn create_intent(
     let pi: PaymentIntent = create
         .customize()
         .request_strategy(RequestStrategy::Idempotent(key))
-        .send(&s.stripe)
+        .send(stripe)
         .await
         .map_err(|e| Error::Internal(format!("stripe: {e}")))?;
     let new = NewIntent {
         id: new_id(),
         shop_id: shop.id,
         order_id: req.order_id,
+        provider: Provider::Stripe,
         stripe_intent_id: pi.id.to_string(),
         amount_minor: due.amount_minor,
         currency: code.clone(),
@@ -225,13 +251,20 @@ fn is_ledger_event(event_type: &str) -> bool {
 }
 
 /// An authentic event the SDK cannot parse (review round 4 F2): kept verbatim in `stripe_unparsed_events`
-/// (attempts counted). A type the ledger consumes → 5xx, so Stripe retries for up to 3 days and the
+/// (attempts counted). A type the ledger consumes → 5xx, so the provider retries for up to 3 days and the
 /// payments sweep reconciles the intent meanwhile; any other type is acked (we would ignore it anyway).
-async fn unparseable(pool: &sqlx::PgPool, payload: &str, error: &str) -> Response {
+pub(crate) async fn unparseable(
+    pool: &sqlx::PgPool,
+    payload: &str,
+    error: &str,
+    is_ledger_event: fn(&str) -> bool,
+) -> Response {
     let raw: serde_json::Value = serde_json::from_str(payload)
         .unwrap_or_else(|_| serde_json::Value::String(payload.to_owned()));
     let field = |k: &str| raw.get(k).and_then(serde_json::Value::as_str).unwrap_or("");
-    let (id, event_type) = (field("id"), field("type"));
+    // Stripe: `type`, PayPal: `event_type`
+    let (id, event_type) = (field("id"), [field("type"), field("event_type")].concat());
+    let event_type = event_type.as_str();
     let id = if id.is_empty() {
         let d = commercerack_auth::token::digest(payload);
         format!(
@@ -265,7 +298,7 @@ async fn unparseable(pool: &sqlx::PgPool, payload: &str, error: &str) -> Respons
             event = id,
             event_type,
             error,
-            "webhook authentic but unparseable; kept, Stripe retries"
+            "webhook authentic but unparseable; kept, the provider retries"
         );
         return Error::Internal("unparseable ledger event".into()).into_response();
     }
@@ -279,6 +312,9 @@ async fn unparseable(pool: &sqlx::PgPool, payload: &str, error: &str) -> Respons
 }
 
 async fn webhook(State(st): St, headers: HeaderMap, body: Bytes) -> Response {
+    let Some(stripe) = &st.0.stripe else {
+        return Error::NotFound.into_response();
+    };
     let bad = |m: &str| {
         (
             StatusCode::BAD_REQUEST,
@@ -299,7 +335,7 @@ async fn webhook(State(st): St, headers: HeaderMap, body: Bytes) -> Response {
         Ok(e) => e,
         // authentic (signature + timestamp verified) but the SDK can't parse it (API-version drift)
         Err(stripe_webhook::WebhookError::BadParse(m)) => {
-            return unparseable(&st.0.pool, payload, &m).await;
+            return unparseable(&st.0.pool, payload, &m, is_ledger_event).await;
         }
         Err(e) => {
             tracing::warn!(error = %e, "webhook rejected");
@@ -318,7 +354,7 @@ async fn webhook(State(st): St, headers: HeaderMap, body: Bytes) -> Response {
     let shop_id = match t.shop_id {
         Some(s) => Some(s),
         None => match RetrievePaymentIntent::new(t.stripe_intent_id.as_str())
-            .send(&st.0.stripe)
+            .send(stripe)
             .await
         {
             Ok(pi) => pi.metadata.get("shop_id").and_then(|s| s.parse().ok()),

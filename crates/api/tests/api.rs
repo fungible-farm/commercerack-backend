@@ -983,7 +983,7 @@ async fn shipping_and_tax_flow_into_checkout(pool: PgPool) {
             stripe_publishable_key: "pk_test_x".into(),
             stripe_webhook_secret: "whsec_x".into(),
             stripe_api_base: Some(stripe.uri()),
-            payments_capture: None,
+            ..Default::default()
         },
     )
     .expect("payments");
@@ -1962,7 +1962,7 @@ async fn non_superuser_login_role_takes_payment(pool: PgPool) {
             stripe_publishable_key: "pk_test_x".into(),
             stripe_webhook_secret: "whsec_x".into(),
             stripe_api_base: Some(stripe.uri()),
-            payments_capture: None,
+            ..Default::default()
         },
     )
     .expect("payments");

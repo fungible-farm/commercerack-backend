@@ -1,5 +1,5 @@
-//! Stripe settings, read from env by `from_env` (or built by the server).
-//! 🤓 kept separate from commercerack_core::config so a shop without Stripe keys still boots.
+//! Stripe and PayPal settings, read from env by `from_env` (or built by the server).
+//! 🤓 kept separate from commercerack_core::config so a shop without payment keys still boots.
 
 use figment::Figment;
 use figment::providers::{Env, Serialized};
@@ -15,8 +15,19 @@ pub struct Config {
     pub stripe_webhook_secret: String,
     /// Override API base, e.g. a wiremock server in tests.
     pub stripe_api_base: Option<String>,
-    /// `manual` = authorize now, capture later; anything else = automatic capture.
+    /// `manual` = authorize now, capture later; anything else = automatic capture. Stripe only: PayPal
+    /// always captures when the buyer approves.
     pub payments_capture: Option<String>,
+    /// REST app client id; public, the JS SDK runs with it.
+    pub paypal_client_id: String,
+    /// 🚩 never commit; inject via env / secret store.
+    pub paypal_client_secret: String,
+    /// Id of the app's webhook on `/webhooks/paypal`; not a secret, but deliveries verify against it.
+    pub paypal_webhook_id: String,
+    /// `sandbox` (default) or `live`.
+    pub paypal_env: Option<String>,
+    /// Override API base, e.g. a wiremock server in tests.
+    pub paypal_api_base: Option<String>,
 }
 
 /// 🚩 manual Debug: `{:?}` of Config (or anything embedding it, e.g. jobs::Sweeps) must never print secrets.
@@ -28,6 +39,11 @@ impl std::fmt::Debug for Config {
             .field("stripe_webhook_secret", &"<redacted>")
             .field("stripe_api_base", &self.stripe_api_base)
             .field("payments_capture", &self.payments_capture)
+            .field("paypal_client_id", &self.paypal_client_id)
+            .field("paypal_client_secret", &"<redacted>")
+            .field("paypal_webhook_id", &self.paypal_webhook_id)
+            .field("paypal_env", &self.paypal_env)
+            .field("paypal_api_base", &self.paypal_api_base)
             .finish()
     }
 }
@@ -43,9 +59,62 @@ impl Config {
                 "stripe_webhook_secret",
                 "stripe_api_base",
                 "payments_capture",
+                "paypal_client_id",
+                "paypal_client_secret",
+                "paypal_webhook_id",
+                "paypal_env",
+                "paypal_api_base",
             ]))
             .extract()
             .map_err(Box::new)
+    }
+
+    #[must_use]
+    pub fn stripe_enabled(&self) -> bool {
+        !self.stripe_secret_key.is_empty()
+    }
+
+    #[must_use]
+    pub fn paypal_enabled(&self) -> bool {
+        !self.paypal_client_id.is_empty() && !self.paypal_client_secret.is_empty()
+    }
+
+    #[must_use]
+    pub fn paypal_live(&self) -> bool {
+        self.paypal_env.as_deref() == Some("live")
+    }
+
+    /// REST base URL of the configured environment.
+    #[must_use]
+    pub fn paypal_base(&self) -> &str {
+        match &self.paypal_api_base {
+            Some(url) => url,
+            None if self.paypal_live() => "https://api-m.paypal.com",
+            None => "https://api-m.sandbox.paypal.com",
+        }
+    }
+
+    /// Settings that would take money but lose track of it (no webhook), or are half filled in.
+    ///
+    /// # Errors
+    /// The env var to fix.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.stripe_enabled() && self.stripe_webhook_secret.is_empty() {
+            return Err("STRIPE_WEBHOOK_SECRET is required when STRIPE_SECRET_KEY is set");
+        }
+        if self.paypal_client_id.is_empty() != self.paypal_client_secret.is_empty() {
+            return Err("PAYPAL_CLIENT_ID and PAYPAL_CLIENT_SECRET go together");
+        }
+        if self.paypal_enabled() && self.paypal_webhook_id.is_empty() {
+            return Err("PAYPAL_WEBHOOK_ID is required when PAYPAL_CLIENT_ID is set");
+        }
+        if !matches!(
+            self.paypal_env.as_deref(),
+            None | Some("" | "sandbox" | "live")
+        ) {
+            return Err("PAYPAL_ENV must be sandbox or live");
+        }
+        Ok(())
     }
 
     #[must_use]
@@ -57,6 +126,8 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::Config;
+
+    type Break = fn(&mut Config);
 
     #[test]
     fn only_manual_means_manual_capture() {
@@ -86,11 +157,69 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::result_large_err)]
+    fn paypal_from_env_defaults_to_the_sandbox() {
+        figment::Jail::expect_with(|jail| {
+            jail.set_env("PAYPAL_CLIENT_ID", "cid");
+            jail.set_env("PAYPAL_CLIENT_SECRET", "sec");
+            jail.set_env("PAYPAL_WEBHOOK_ID", "WH1");
+            let c = Config::from_env().expect("config");
+            assert!(c.paypal_enabled() && !c.stripe_enabled() && !c.paypal_live());
+            assert_eq!(c.paypal_base(), "https://api-m.sandbox.paypal.com");
+            assert_eq!(c.validate(), Ok(()));
+            jail.set_env("PAYPAL_ENV", "live");
+            let c = Config::from_env().expect("config");
+            assert!(c.paypal_live());
+            assert_eq!(c.paypal_base(), "https://api-m.paypal.com");
+            jail.set_env("PAYPAL_API_BASE", "http://mock");
+            assert_eq!(
+                Config::from_env().expect("config").paypal_base(),
+                "http://mock"
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn half_configured_providers_are_refused() {
+        let ok = Config {
+            stripe_secret_key: "sk".into(),
+            stripe_webhook_secret: "wh".into(),
+            paypal_client_id: "id".into(),
+            paypal_client_secret: "sec".into(),
+            paypal_webhook_id: "WH1".into(),
+            ..Config::default()
+        };
+        assert_eq!(ok.validate(), Ok(()));
+        assert_eq!(Config::default().validate(), Ok(()), "no payments at all");
+        let broken: [(&str, Break); 5] = [
+            ("STRIPE_WEBHOOK_SECRET", |c| c.stripe_webhook_secret.clear()),
+            ("PAYPAL_CLIENT_SECRET", |c| c.paypal_client_secret.clear()),
+            ("PAYPAL_CLIENT_ID", |c| c.paypal_client_id.clear()),
+            ("PAYPAL_WEBHOOK_ID", |c| c.paypal_webhook_id.clear()),
+            ("PAYPAL_ENV", |c| c.paypal_env = Some("production".into())),
+        ];
+        for (var, f) in broken {
+            let mut c = ok.clone();
+            f(&mut c);
+            assert!(c.validate().is_err_and(|e| e.contains(var)), "{var}");
+        }
+        assert!(
+            !Config {
+                paypal_client_secret: String::new(),
+                ..ok
+            }
+            .paypal_enabled()
+        );
+    }
+
+    #[test]
     fn debug_redacts_secrets() {
         let c = super::Config {
             stripe_secret_key: "sk_test_SECRET".into(),
             stripe_webhook_secret: "whsec_SECRET".into(),
             stripe_publishable_key: "pk_test_ok".into(),
+            paypal_client_secret: "pp_SECRET".into(),
             ..Default::default()
         };
         let d = format!("{c:?}");

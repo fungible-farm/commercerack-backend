@@ -26,7 +26,7 @@ One image, five subcommands (`ENTRYPOINT commercerack`):
 | Command | Role | Replicas |
 |---|---|---|
 | `serve` (default) | HTTP API on `CRK_BIND` (image default `0.0.0.0:8080`) | N, stateless except in-process rate limits |
-| `worker` | outbox relay → apalis queue → email; unpaid-order expiry; Stripe sweep (if `STRIPE_SECRET_KEY`) | 1+ (`SKIP LOCKED`, at-least-once) |
+| `worker` | outbox relay → apalis queue → email; unpaid-order expiry; payments sweep (if Stripe or PayPal is configured) | 1+ (`SKIP LOCKED`, at-least-once) |
 | `migrate` | apply migrations, exit | one-shot per release |
 | `bootstrap --if-missing --handle … --domain … --owner-email …` | create shop + owner (`CRK_OWNER_PASSWORD`) | one-shot per shop |
 | `openapi` | print OpenAPI JSON, no DB | CI / client generation |
@@ -47,7 +47,7 @@ Distroless has no shell: health checks must be HTTP from the orchestrator, not `
 
 ## 2. Configuration
 
-Config = defaults ← `CRK_*` env (figment). Stripe vars are **unprefixed** (`CRK_STRIPE_*` is ignored).
+Config = defaults ← `CRK_*` env (figment). Stripe and PayPal vars are **unprefixed** (`CRK_STRIPE_*` is ignored).
 
 | Var | Default | Used by | Notes |
 |---|---|---|---|
@@ -66,9 +66,12 @@ Config = defaults ← `CRK_*` env (figment). Stripe vars are **unprefixed** (`CR
 | `CRK_MAIL_FROM` | `orders@localhost` | worker | envelope sender; SPF/DKIM for its domain = operator |
 | `CRK_WORKER_POLL_MS` | 1000 | worker | |
 | `CRK_ORDER_PENDING_TTL` | `30m` | worker | unpaid orders cancelled + stock released after this; `0` disables |
-| `STRIPE_SECRET_KEY` | empty → payments **not mounted** | serve, worker | 🚩 secret; use a restricted key |
+| `STRIPE_SECRET_KEY` | empty → no Stripe (payments not mounted without PayPal either) | serve, worker | 🚩 secret; use a restricted key |
 | `STRIPE_PUBLISHABLE_KEY` | – | serve | returned by `GET /storefront/api/v1/payments/config` |
 | `STRIPE_WEBHOOK_SECRET` | – | serve | **required** when the secret key is set (server exits otherwise). 🚩 secret |
+| `PAYPAL_CLIENT_ID` | empty → no PayPal | serve, worker | public; returned by `…/payments/config` |
+| `PAYPAL_CLIENT_SECRET`, `PAYPAL_WEBHOOK_ID` | – | serve, worker (secret only) | **required** with the client id (server exits otherwise). 🚩 the first is a secret |
+| `PAYPAL_ENV` | `sandbox` | serve, worker | `live` takes real money |
 | `PAYMENTS_CAPTURE` | automatic | serve | `manual` = authorize now, capture later |
 | `RUST_LOG` | `info` | all | logs are JSON on stdout |
 | `CRK_OWNER_PASSWORD` | – | bootstrap | 🚩 one-shot secret; do not keep in the long-running env |
@@ -197,6 +200,7 @@ Deploy credentials (registry push, cluster) are not in either repo: **operator c
 ## 12. Pre-go-live checklist
 
 - [ ] `STRIPE_*` live keys, webhook endpoint + secret, domains registered
+- [ ] `PAYPAL_*`: live app, `PAYPAL_ENV=live`, webhook on `/webhooks/paypal` ([payments.md](payments.md#paypal))
 - [ ] DB login is non-superuser, member of `crk_app` + `crk_relay`; `CREATEROLE` removed after first migrate
 - [ ] `CRK_CORS_ORIGINS` lists exactly the web/Capacitor origins in use
 - [ ] `CRK_TRUSTED_PROXY_HOPS` matches the proxy chain; API port not public

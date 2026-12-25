@@ -100,11 +100,11 @@ impl Failed {
 }
 
 async fn payments(pool: &PgPool, sweeps: &Sweeps) -> Result<SweepReport, JobsError> {
-    let Some(cfg) = &sweeps.stripe else {
+    let Some(cfg) = &sweeps.payments else {
         return Ok(SweepReport::default());
     };
     let sweeper = Sweeper::new(pool.clone(), cfg)
-        .map_err(|e| JobsError::Worker(format!("stripe client: {e}")))?;
+        .map_err(|e| JobsError::Worker(format!("payments client: {e}")))?;
     Ok(payments_tick(&sweeper).await?.unwrap_or_default())
 }
 

@@ -443,7 +443,7 @@ async fn payments_accept_zitadel_bearer(pool: PgPool) {
             stripe_publishable_key: "pk_test_x".into(),
             stripe_webhook_secret: "whsec_x".into(),
             stripe_api_base: Some("http://127.0.0.1:9".into()), // never reached
-            payments_capture: None,
+            ..Default::default()
         },
     )
     .expect("payments");

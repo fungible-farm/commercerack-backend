@@ -172,10 +172,10 @@ pub async fn run(
         .pending_ttl
         .filter(|t| !t.is_zero())
         .map(|ttl| tokio::spawn(expire_loop(pool.clone(), ttl, sweep_every(ttl))));
-    let payments = match &sweeps.stripe {
+    let payments = match &sweeps.payments {
         Some(cfg) => {
             let s = Sweeper::new(pool.clone(), cfg)
-                .map_err(|e| JobsError::Worker(format!("stripe client: {e}")))?;
+                .map_err(|e| JobsError::Worker(format!("payments client: {e}")))?;
             Some(tokio::spawn(payments_loop(s, idle.max(PAYMENTS_SWEEP_MIN))))
         }
         None => None,
@@ -233,7 +233,7 @@ async fn payments_loop(s: Sweeper, every: Duration) {
 /// which is what `payments_loop` logs; an idle sweep is `None` and stays quiet.
 ///
 /// # Errors
-/// Database failure (Stripe failures are logged by the sweeper and retried next sweep).
+/// Database failure (provider failures are logged by the sweeper and retried next sweep).
 pub async fn payments_tick(s: &Sweeper) -> Result<Option<SweepReport>, commercerack_core::Error> {
     let r = s.run_once().await?;
     Ok((r != SweepReport::default()).then_some(r))
@@ -244,8 +244,8 @@ pub async fn payments_tick(s: &Sweeper) -> Result<Option<SweepReport>, commercer
 pub struct Sweeps {
     /// Reservation expiry (`CRK_ORDER_PENDING_TTL`); `None` or zero disables.
     pub pending_ttl: Option<Duration>,
-    /// Stripe reconciliation (`commercerack_payments::sweep`) when Stripe is configured.
-    pub stripe: Option<commercerack_payments::Config>,
+    /// Payment reconciliation (`commercerack_payments::sweep`) when Stripe or PayPal is configured.
+    pub payments: Option<commercerack_payments::Config>,
 }
 
 /// Expiry sweep period: a quarter of the TTL, between 1 s and 60 s.

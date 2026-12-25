@@ -1,4 +1,7 @@
-# Payments: Stripe (cards, Apple Pay, Google Pay)
+# Payments: Stripe (cards, Apple Pay, Google Pay) and PayPal
+
+Both providers are optional and work without each other. This page describes Stripe first; what differs for
+PayPal is under [PayPal](#paypal).
 
 `crates/payments` (crate `commercerack-payments`) is a library that `commercerack-api` mounts. It uses
 Stripe **PaymentIntents** with `automatic_payment_methods`. The storefront renders Stripe's
@@ -47,7 +50,7 @@ The tenant comes from the `commercerack_auth::Shop` extractor (`X-Shop-Domain`, 
 
 | Route | Body / result |
 |---|---|
-| `GET …/payments/config` | `{publishable_key, manual_capture}`. No secrets. |
+| `GET …/payments/config` | `{publishable_key, manual_capture, paypal: {client_id, environment} \| null}`. No secrets. |
 | `POST …/payments/intents` | `{order_id, cart_id?}` → `{id, stripe_intent_id, client_secret, amount_minor, currency}`. Caller must be the order's signed-in customer (`Authorization: Bearer`) or a guest presenting the order's `cart_id`. Errors: 401 bad session; 404 unknown order, another shop's (RLS), or caller not its owner / cart holder; 409 order not payable or already paid/authorized; 422 currency unsupported by Stripe, or a three-decimal amount Stripe cannot charge exactly |
 | `POST /webhooks/stripe` | Verified with `Stripe-Signature` → `{result: {applied, order_event, order_outcome}}` or `{result: null}` for ignored types. 400 bad signature; 5xx makes Stripe retry (also for authentic but unparseable ledger events, kept in `stripe_unparsed_events`) |
 
@@ -132,6 +135,63 @@ for up to 3 days while the sweep above reconciles the intent; other types are ac
 | `STRIPE_API_BASE` | Optional API base override (tests point it at an in-process wiremock server) |
 | `PAYMENTS_CAPTURE` | `manual` authorizes now and captures later. Any other value captures automatically |
 
+## PayPal
+
+PayPal's own button (JS SDK v6) with Orders v2 behind it. The browser never names an amount and never takes the money.
+
+```mermaid
+sequenceDiagram
+    participant B as Storefront (PayPal JS SDK)
+    participant A as commercerack-api
+    participant P as PayPal
+    participant DB as Postgres (RLS per shop)
+    B->>A: POST …/payments/paypal/orders {order_id, cart_id}
+    A->>P: create order (amount_due, custom_id = shop:order)
+    A->>DB: payment_intents (provider = paypal)
+    A-->>B: paypal_order_id
+    B->>P: shopper approves in PayPal's window
+    B->>A: POST …/payments/paypal/orders/{id}/capture {order_id, cart_id}
+    A->>A: order still payable, same total?
+    A->>P: capture
+    A->>DB: ledger row + record_payment, one tx
+    A-->>B: succeeded | processing | declined
+    P->>A: POST /webhooks/paypal (same capture: no-op; refunds, reversals)
+```
+
+| Route | Body / result |
+|---|---|
+| `POST …/payments/paypal/orders` | `{order_id, cart_id?}` → `{paypal_order_id, amount_minor, currency}`. Payer rules and errors as for `/intents`; also 409 while another payment is being processed |
+| `POST …/payments/paypal/orders/{id}/capture` | `{order_id, cart_id?}` → `{status, code}`, `status` ∈ succeeded/processing/declined. Repeatable. 404 unknown PayPal order for this order; 409 order paid, cancelled or its total changed (nothing captured) |
+| `POST /webhooks/paypal` | Verified by PayPal (`verify-webhook-signature`, raw body returned unchanged). 400 forged; 5xx makes PayPal retry (25 times over 3 days) |
+
+Same tables, same rules: `payment_intents.provider` is `stripe` or `paypal`, and the `stripe_*` id columns hold PayPal's
+order, capture and refund ids. `stripe_events` de-dups both providers' webhooks.
+
+| Webhook event (enable exactly these) | Transaction |
+|---|---|
+| `PAYMENT.CAPTURE.COMPLETED` | `sale` success |
+| `PAYMENT.CAPTURE.PENDING` | `sale` pending; the order is not expired and no second payment starts |
+| `PAYMENT.CAPTURE.DECLINED` (`DENIED`) | `sale` failure |
+| `PAYMENT.CAPTURE.REFUNDED` | `refund` success, one row per PayPal refund |
+| `PAYMENT.CAPTURE.REVERSED` | `dispute` failure (funds pulled back), one row per reversal |
+
+- **Tenant:** `custom_id` on the capture; a refund names only its capture, which is looked up. The PayPal order must then exist under that shop's RLS.
+- **Sweep:** missed captures are found by reading the PayPal order; money the order did not take (paid twice, or cancelled meanwhile) is refunded once through PayPal. An unpaid PayPal order has nothing to cancel, so it is only closed locally.
+- **Disputes** move money only when PayPal reverses the capture. `CUSTOMER.DISPUTE.*` is not consumed: answer disputes in PayPal.
+- **Currencies:** AUD BRL CAD CHF CNY CZK DKK EUR GBP HKD ILS JPY MXN MYR NOK NZD PHP PLN SEK SGD THB USD; anything else is 422. HUF and TWD are refused because PayPal takes them without decimals.
+- **`PAYMENTS_CAPTURE=manual` does not apply:** PayPal always captures on approval.
+- ⚠️ PayPal is told `NO_SHIPPING` (our checkout has the address), so PayPal's Seller Protection does not cover these sales. A shop selling for real should send the address (`SET_PROVIDED_ADDRESS`).
+
+| Var | Notes |
+|---|---|
+| `PAYPAL_CLIENT_ID` | REST app client id. Public. |
+| `PAYPAL_CLIENT_SECRET` | 🚩 Never commit it. |
+| `PAYPAL_WEBHOOK_ID` | Id (not the URL) of the app's webhook on `https://<shop>/webhooks/paypal`. The server refuses to start without it |
+| `PAYPAL_ENV` | `sandbox` (default) or `live`. Anything else: the server refuses to start |
+| `PAYPAL_API_BASE` | Optional API base override (tests) |
+
+Tests (`crates/payments/tests/paypal.rs`) run against a wiremock PayPal, never PayPal itself.
+
 ## Frontend
 
 ```js
@@ -202,6 +262,7 @@ Test cards: `4242 4242 4242 4242` succeeds, and `4000 0000 0000 9995` declines w
 
 ## Not yet
 
-- Refund and capture admin routes (`/admin/api/v1/payments/...`). Until they exist, use the Dashboard. Webhooks keep the ledger and the order in sync either way.
+- One PayPal account per installation, like Stripe. PayPal Pay Later and Venmo buttons.
+- Refund and capture admin routes (`/admin/api/v1/payments/...`). Until they exist, use the Stripe or PayPal dashboard. Webhooks keep the ledger and the order in sync either way.
 - Stripe Connect for each shop's own account. Today there is a single platform account.
 - HUF and TWD charge as two-decimal (ISO matches); only Stripe payouts treat them as zero-decimal, which this crate does not create.

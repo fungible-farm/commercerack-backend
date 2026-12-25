@@ -1,6 +1,6 @@
 [package]
 name = "commercerack-payments"
-description = "Stripe PaymentIntents: card, Apple Pay, Google Pay; webhooks -> order financial state"
+description = "Stripe (card, Apple Pay, Google Pay) and PayPal; webhooks -> order financial state"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -19,9 +19,12 @@ async-stripe-types = "1.0.0-rc.10"
 async-stripe-webhook = { version = "1.0.0-rc.10", features = ["async-stripe-core"] }
 axum.workspace = true
 figment.workspace = true
+reqwest = { workspace = true, features = ["json"] }
+rustls.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 sqlx.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 utoipa.workspace = true
 utoipa-axum.workspace = true
@@ -33,7 +36,6 @@ wiremock.workspace = true
 proptest.workspace = true
 form_urlencoded.workspace = true
 http-body-util.workspace = true
-tokio.workspace = true
 tower.workspace = true
 sqlx.workspace = true
 uuid.workspace = true
