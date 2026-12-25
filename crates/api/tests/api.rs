@@ -4115,6 +4115,17 @@ async fn card_refund_reaches_stripe_once_and_never_exceeds_what_was_paid(pool: P
             "restock": [{"line_id": line, "quantity": 2}]}),
             StatusCode::CONFLICT,
         ),
+        // one shipped item cannot come back twice in one refund, and "none" is not a restock
+        (
+            json!({"id": uuid(), "method": "original", "amount_minor": 1,
+            "restock": [{"line_id": line, "quantity": 1}, {"line_id": line, "quantity": 1}]}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({"id": uuid(), "method": "original", "amount_minor": 1,
+            "restock": [{"line_id": line, "quantity": 0}]}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
     ] {
         assert_eq!(refund(&body).await.0, want, "{body}");
     }
