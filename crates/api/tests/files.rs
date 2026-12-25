@@ -224,7 +224,17 @@ async fn sales_are_summed_in_the_shops_time_zone(pool: PgPool) {
     );
     assert_eq!(
         r["waiting"],
-        json!({"to_ship": 4, "unpaid": 0, "out_of_stock": 0})
+        json!({"to_ship": 4, "partly_shipped": 0, "unpaid": 0, "to_capture": 0, "out_of_stock": 0})
+    );
+    t.sql(
+        "UPDATE orders SET fulfillment_status = 'partially_fulfilled' WHERE number = 1; \
+           UPDATE orders SET financial_status = 'pending' WHERE number = 2; \
+           UPDATE orders SET financial_status = 'authorized' WHERE number = 3",
+    )
+    .await;
+    assert_eq!(
+        t.get("/reports/sales").await["waiting"],
+        json!({"to_ship": 1, "partly_shipped": 1, "unpaid": 1, "to_capture": 1, "out_of_stock": 0})
     );
 
     let starts = |v: &Value| {

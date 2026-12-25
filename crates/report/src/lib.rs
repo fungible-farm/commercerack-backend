@@ -93,10 +93,14 @@ pub struct SalesRow {
 /// Work that waits for staff, now.
 #[derive(Debug, Clone, Copy, Serialize, ToSchema, sqlx::FromRow)]
 pub struct Waiting {
-    /// Paid orders not fully shipped.
+    /// Open orders: paid, nothing shipped.
     pub to_ship: i64,
-    /// Open orders without full payment.
+    /// Open orders: some items shipped.
+    pub partly_shipped: i64,
+    /// Open orders: payment pending.
     pub unpaid: i64,
+    /// Open orders: card payment authorized, not captured.
+    pub to_capture: i64,
     /// Tracked variants of active products with nothing left to sell.
     pub out_of_stock: i64,
 }
@@ -204,14 +208,16 @@ pub async fn sales(tx: &mut Tx, q: &SalesQuery) -> Result<SalesReport, Error> {
     let length = Days::new(r.days().unsigned_abs());
     let previous = sales_between(tx, r.from - length, before).await?;
     let waiting = sqlx::query_as(
-        "SELECT (SELECT count(*) FROM orders WHERE status = 'open' AND fulfillment_status <> 'fulfilled' \
-             AND financial_status IN ('paid', 'partially_refunded')) AS to_ship, \
-           (SELECT count(*) FROM orders WHERE status = 'open' \
-             AND financial_status IN ('pending', 'authorized', 'partially_paid')) AS unpaid, \
+        "SELECT o.*, \
            (SELECT count(*) FROM inventory_items i JOIN variants v ON v.id = i.variant_id JOIN products p ON p.id = v.product_id \
              WHERE i.tracked AND p.status = 'active' AND NOT EXISTS (SELECT 1 FROM inventory_levels l \
                JOIN locations loc ON loc.id = l.location_id WHERE l.inventory_item_id = i.id AND loc.active \
-               GROUP BY l.inventory_item_id HAVING sum(l.available) > 0)) AS out_of_stock",
+               GROUP BY l.inventory_item_id HAVING sum(l.available) > 0)) AS out_of_stock \
+         FROM (SELECT count(*) FILTER (WHERE financial_status = 'paid' AND fulfillment_status = 'unfulfilled') AS to_ship, \
+             count(*) FILTER (WHERE fulfillment_status = 'partially_fulfilled') AS partly_shipped, \
+             count(*) FILTER (WHERE financial_status = 'pending') AS unpaid, \
+             count(*) FILTER (WHERE financial_status = 'authorized') AS to_capture \
+           FROM orders WHERE status = 'open') o",
     )
     .fetch_one(&mut **tx)
     .await
