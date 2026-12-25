@@ -510,6 +510,40 @@ async fn oversell_rejected_and_cancel_restocks(pool: PgPool) {
         )
         .await;
     assert_eq!(s, StatusCode::CONFLICT);
+
+    // qwen4 review: a late capture on a cancelled order is rejected, not booked as paid
+    let (s, _) = t
+        .call(
+            "POST",
+            &format!("/admin/api/v1/orders/{oid}/transactions"),
+            None,
+            Some(&tok),
+            Some(json!({"event": {"type": "captured", "amount_minor": 2700}, "reference": "late"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT, "late capture on cancelled order");
+    let (_, o) = t
+        .call(
+            "GET",
+            &format!("/admin/api/v1/orders/{oid}"),
+            None,
+            Some(&tok),
+            None,
+        )
+        .await;
+    assert_eq!(o["financial_status"], "voided");
+    // qwen4 review: set_available delta overflow → 422, not a panic/500
+    let (s, e) = t
+        .call(
+            "PUT",
+            &format!("/admin/api/v1/variants/{medium}/inventory"),
+            None,
+            Some(&tok),
+            Some(json!({"available": i32::MIN})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{e}");
+    assert_eq!(t.available(&tok, &medium).await, (1, 0));
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
@@ -761,6 +795,19 @@ async fn rbac_and_tenant_isolation(pool: PgPool) {
         .await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(e["error"]["code"], "invalid");
+    // qwen4 review: negative initial stock is rejected
+    let mut neg: Value =
+        serde_json::from_str(include_str!("fixtures/tee_product.json")).expect("fixture");
+    neg["handle"] = json!("neg-stock");
+    neg["variants"][0]["inventory_quantity"] = json!(-1);
+    let (s, _) = t
+        .call("POST", "/admin/api/v1/products", None, Some(&a), Some(neg))
+        .await;
+    assert_eq!(
+        s,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "negative inventory_quantity"
+    );
     t.pool.close().await;
 }
 

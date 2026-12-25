@@ -140,6 +140,9 @@ mod tests {
         assert!(!verify_signature(&good, b, b"other", t, 300), "wrong key");
         let rotated = format!("t={t},v1=00ff,v1={}", sign(t, b, k));
         assert!(verify_signature(&rotated, b, k, t, 300), "any v1 may match");
+        // qwen4 review: extreme timestamps must not overflow the window check
+        let far = format!("t={},v1={}", i64::MIN, sign(i64::MIN, b, k));
+        assert!(!verify_signature(&far, b, k, i64::MAX, 300), "i64 extremes");
         let wrong_t = format!("t={},v1={}", t + 1, sign(t, b, k));
         assert!(!verify_signature(&wrong_t, b, k, t, 300), "t is signed");
         for h in [
