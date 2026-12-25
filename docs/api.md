@@ -181,7 +181,7 @@ Financial states: `pending → authorized → partially_paid → paid → partia
 
 | call | role | does |
 |---|---|---|
-| `GET /orders?q=&tag=&status=&financial_status=&fulfillment_status=&before=&limit=` | any | newest first. `q` = whole order number (`#1001`), or part of an email, recipient or SKU |
+| `GET /orders?q=&tag=&status=&financial_status=&fulfillment_status=&customer_id=&from=&to=&before=&limit=` | any | newest first. `q` = whole order number (`#1001`), or part of an email, recipient or SKU |
 | `GET /orders/{id}` | any | order + `tags`, `notes`, `fulfillments`, `refunds`, `refundable`, `capturable` |
 | `PATCH /orders/{id}` | staff | `tags` (replaces), `email`, `shipping_address` (until something ships; shipping and tax are not recalculated) |
 | `POST /orders/{id}/notes {body}` | staff | note with the author's name |

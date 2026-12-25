@@ -3697,6 +3697,10 @@ async fn orders_are_found_by_number_email_name_sku_tag_and_status(pool: PgPool) 
         ("status=cancelled", vec![]),
         ("financial_status=pending&q=tee-s", vec![1001]),
         ("limit=1", vec![1002]),
+        ("from=2020-01-01T00:00:00Z", vec![1002, 1001]),
+        ("from=2100-01-01T00:00:00Z", vec![]),
+        ("to=2020-01-01T00:00:00Z", vec![]),
+        ("customer_id=00000000-0000-0000-0000-000000000000", vec![]),
     ] {
         assert_eq!(numbers(query).await, want, "{query}");
     }

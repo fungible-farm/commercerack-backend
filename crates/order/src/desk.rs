@@ -61,6 +61,11 @@ pub struct StaffOrderQuery {
     /// unfulfilled | partially_fulfilled | fulfilled
     pub fulfillment_status: Option<String>,
     pub tag: Option<String>,
+    pub customer_id: Option<Uuid>,
+    /// Placed at or after this moment (RFC 3339).
+    pub from: Option<DateTime<Utc>>,
+    /// Placed before this moment (RFC 3339).
+    pub to: Option<DateTime<Utc>>,
     /// Order number (`1001` or `#1001`), or part of an email, recipient name or SKU.
     pub q: Option<String>,
 }
@@ -77,6 +82,8 @@ pub async fn search(tx: &mut Tx, q: &StaffOrderQuery) -> Result<Vec<StaffOrder>,
            OR EXISTS (SELECT 1 FROM order_lines l WHERE l.order_id = o.id AND strpos(lower(l.sku), lower($6)) > 0) \
            OR EXISTS (SELECT 1 FROM order_addresses a WHERE a.order_id = o.id \
                       AND strpos(lower(a.first_name || ' ' || a.last_name), lower($6)) > 0)) \
+         AND ($9::uuid IS NULL OR customer_id = $9) AND ($10::timestamptz IS NULL OR created_at >= $10) \
+         AND ($11::timestamptz IS NULL OR created_at < $11) \
          ORDER BY id DESC LIMIT $8"
     )))
     .bind(q.before)
@@ -87,6 +94,9 @@ pub async fn search(tx: &mut Tx, q: &StaffOrderQuery) -> Result<Vec<StaffOrder>,
     .bind(text)
     .bind(number)
     .bind(q.limit.unwrap_or(50).clamp(1, 250))
+    .bind(q.customer_id)
+    .bind(q.from)
+    .bind(q.to)
     .fetch_all(&mut **tx)
     .await
     .db()?;
