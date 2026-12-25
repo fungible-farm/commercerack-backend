@@ -4578,3 +4578,791 @@ async fn locations_are_renamed_closed_and_deleted_when_empty(pool: PgPool) {
     assert_eq!(del(&empty).await, StatusCode::NO_CONTENT);
     assert_eq!(del(&empty).await, StatusCode::NOT_FOUND);
 }
+
+// ------------------------------------------------------------------ catalog desk
+
+impl T {
+    /// Admin call that must answer `want`.
+    async fn adm(
+        &self,
+        tok: &str,
+        want: StatusCode,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> Value {
+        let uri = format!("/admin/api/v1{path}");
+        let (s, v) = self.call(method, &uri, None, Some(tok), body).await;
+        assert_eq!(s, want, "{method} {path}: {v}");
+        v
+    }
+
+    async fn shopper(&self, path: &str) -> (StatusCode, Value) {
+        let uri = format!("/storefront/api/v1{path}");
+        self.call("GET", &uri, Some("a.test"), None, None).await
+    }
+}
+
+/// Field `key` of every item, as text.
+fn each(items: &Value, key: &str) -> Vec<String> {
+    items
+        .as_array()
+        .expect("array")
+        .iter()
+        .map(|i| {
+            i[key]
+                .as_str()
+                .map_or_else(|| i[key].to_string(), str::to_owned)
+        })
+        .collect()
+}
+
+fn id(v: &Value) -> String {
+    v["id"].as_str().expect("id").to_owned()
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn products_are_filtered_sorted_and_counted(pool: PgPool) {
+    const OK: StatusCode = StatusCode::OK;
+    let t = T::new(pool).await;
+    let tok = t.admin("shop-a").await;
+    for (title, vendor, kind, tag, status) in [
+        ("Mug", "Kiln", "Kitchen", "gift", "active"),
+        ("Apron", "Loom", "Kitchen", "linen", "draft"),
+        ("Zine 100%", "Press", "Print", "gift", "active"),
+        ("Bowl", "Kiln", "Kitchen", "gift", "archived"),
+    ] {
+        t.adm(&tok, StatusCode::CREATED, "POST", "/products", Some(json!({
+            "title": title, "vendor": vendor, "product_type": kind, "tags": [tag], "status": status,
+            "variants": [{"price_minor": 100, "sku": format!("SKU-{title}")}],
+        }))).await;
+    }
+    for (query, want, total) in [
+        ("", vec!["Bowl", "Zine 100%", "Apron", "Mug"], 4),
+        ("sort=oldest", vec!["Mug", "Apron", "Zine 100%", "Bowl"], 4),
+        ("sort=title", vec!["Apron", "Bowl", "Mug", "Zine 100%"], 4),
+        ("vendor=Kiln", vec!["Bowl", "Mug"], 2),
+        ("product_type=Print", vec!["Zine 100%"], 1),
+        ("tag=gift&status=active", vec!["Zine 100%", "Mug"], 2),
+        ("q=sku-bo", vec!["Bowl"], 1),
+        ("q=%20mug%20", vec!["Mug"], 1),
+        ("q=0%25", vec!["Zine 100%"], 1),
+        ("q=%20", vec!["Bowl", "Zine 100%", "Apron", "Mug"], 4),
+        ("vendor=Nobody", vec![], 0),
+    ] {
+        let l = t
+            .adm(&tok, OK, "GET", &format!("/products?{query}"), None)
+            .await;
+        assert_eq!(each(&l["items"], "title"), want, "{query}");
+        assert_eq!(l["total"], total, "{query}");
+        assert_eq!(l["next"], Value::Null, "{query}");
+    }
+    // pages of one, in every order, with the total of all pages
+    for (sort, want) in [
+        ("newest", ["Bowl", "Zine 100%", "Apron", "Mug"]),
+        ("oldest", ["Mug", "Apron", "Zine 100%", "Bowl"]),
+        ("title", ["Apron", "Bowl", "Mug", "Zine 100%"]),
+    ] {
+        let (mut seen, mut after) = (vec![], String::new());
+        loop {
+            let l = t
+                .adm(
+                    &tok,
+                    OK,
+                    "GET",
+                    &format!("/products?sort={sort}&limit=1{after}"),
+                    None,
+                )
+                .await;
+            assert_eq!(l["total"], 4);
+            seen.extend(each(&l["items"], "title"));
+            let Some(n) = l["next"].as_str() else { break };
+            after = format!("&after={n}");
+        }
+        assert_eq!(seen, want, "{sort}");
+    }
+    let f = t.adm(&tok, OK, "GET", "/products/facets", None).await;
+    assert_eq!(
+        f,
+        json!({"vendors": ["Kiln", "Loom", "Press"], "product_types": ["Kitchen", "Print"], "tags": ["gift", "linen"]})
+    );
+    let b = t.admin("shop-b").await;
+    assert_eq!(t.adm(&b, OK, "GET", "/products", None).await["total"], 0);
+    assert_eq!(
+        t.adm(&b, OK, "GET", "/products/facets", None).await["vendors"],
+        json!([])
+    );
+}
+
+/// Acceptance: 2 sizes × 3 colors = 6 variants, in the store once published; then the grid is edited.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn options_and_variants_are_edited_as_one_grid(pool: PgPool) {
+    const OK: StatusCode = StatusCode::OK;
+    let t = T::new(pool).await;
+    let tok = t.admin("shop-a").await;
+    let p = t.adm(&tok, StatusCode::CREATED, "POST", "/products", Some(json!({
+        "title": "Cap", "seo_title": "Caps", "variants": [{"price_minor": 1500, "sku": "CAP", "inventory_quantity": 4}],
+    }))).await;
+    let (pid, first) = (id(&p), id(&p["variants"][0]));
+    let path = format!("/products/{pid}/options");
+    let options = json!([{"name": "Size", "values": ["S", "M"]}, {"name": "Color", "values": ["Red", "Blue", "Green"]}]);
+    let mut rows: Vec<Value> = vec![];
+    for s in ["S", "M"] {
+        for c in ["Red", "Blue", "Green"] {
+            rows.push(json!({"options": [s, c], "price_minor": 1500, "sku": format!("CAP-{s}-{c}"), "inventory_quantity": 2}));
+        }
+    }
+    rows[0]["id"] = json!(first);
+    rows[0]["inventory_quantity"] = json!(99); // not how stock changes
+    rows[0]["track_inventory"] = json!(true);
+    let p = t
+        .adm(
+            &tok,
+            OK,
+            "PUT",
+            &path,
+            Some(json!({"options": options, "variants": rows})),
+        )
+        .await;
+    assert_eq!(
+        each(&p["variants"], "title"),
+        [
+            "S / Red",
+            "S / Blue",
+            "S / Green",
+            "M / Red",
+            "M / Blue",
+            "M / Green"
+        ]
+    );
+    assert_eq!(id(&p["variants"][0]), first, "the old variant goes on");
+    assert_eq!(
+        each(&p["variants"], "available"),
+        ["4", "2", "2", "2", "2", "2"]
+    );
+    assert_eq!(p["options"][1]["values"], json!(["Red", "Blue", "Green"]));
+
+    // a draft is not in the store; published, it is there with all six
+    assert_eq!(t.shopper("/products/cap").await.0, StatusCode::NOT_FOUND);
+    t.adm(
+        &tok,
+        OK,
+        "PATCH",
+        &format!("/products/{pid}"),
+        Some(json!({"status": "active", "seo_description": "Warm"})),
+    )
+    .await;
+    let (s, sp) = t.shopper("/products/cap").await;
+    assert_eq!((s, sp["variants"].as_array().map(Vec::len)), (OK, Some(6)));
+    assert_eq!(
+        (sp["seo_title"].as_str(), sp["seo_description"].as_str()),
+        (Some("Caps"), Some("Warm"))
+    );
+
+    // drop Green, swap two SKUs, reorder, change price and flags, all at once
+    let v = |i: usize| id(&p["variants"][i]);
+    let edit = json!({
+        "options": [{"name": "Colour", "values": ["Blue", "Red"]}, {"name": "Size", "values": ["S", "M"]}],
+        "variants": [
+            {"id": v(1), "options": ["Blue", "S"], "price_minor": 1600, "compare_at_minor": 2000, "sku": "CAP-S-Red", "weight_g": 90, "barcode": "123"},
+            {"id": first, "options": ["Red", "S"], "price_minor": 1500, "sku": "CAP-S-Blue", "allow_backorder": true},
+            {"options": ["Red", "M"], "price_minor": 1700, "title": "Big red", "inventory_quantity": 1},
+        ],
+    });
+    let q = t.adm(&tok, OK, "PUT", &path, Some(edit.clone())).await;
+    let vs = &q["variants"];
+    assert_eq!(each(vs, "title"), ["Blue / S", "Red / S", "Big red"]);
+    assert_eq!(each(vs, "sku"), ["CAP-S-Red", "CAP-S-Blue", "null"]);
+    assert_eq!(each(vs, "position"), ["0", "1", "2"]);
+    assert_eq!(
+        each(vs, "available"),
+        ["2", "null", "1"],
+        "backorder = unlimited"
+    );
+    assert_eq!(
+        (
+            &vs[0]["price"]["amount_minor"],
+            &vs[0]["compare_at_price"]["amount_minor"],
+            &vs[0]["weight_g"],
+            &vs[0]["barcode"]
+        ),
+        (&json!(1600), &json!(2000), &json!(90), &json!("123"))
+    );
+    assert_eq!(q["options"][0]["name"], "Colour");
+
+    // refused, and then nothing has changed
+    let bad = |f: &dyn Fn(&mut Value)| {
+        let mut e = edit.clone();
+        f(&mut e);
+        e
+    };
+    for (body, want) in [
+        (
+            bad(&|e| e["variants"][0]["id"] = json!(v(5))),
+            StatusCode::CONFLICT,
+        ), // deleted above
+        (
+            bad(&|e| e["variants"][2]["id"] = json!(first)),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            bad(&|e| e["variants"][2]["options"] = json!(["Red", "S"])),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            bad(&|e| e["variants"][2]["price_minor"] = json!(-1)),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            bad(&|e| e["options"][0]["name"] = json!("")),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            bad(&|e| e["variants"] = json!([])),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        t.adm(&tok, want, "PUT", &path, Some(body)).await;
+    }
+    let now = t
+        .adm(&tok, OK, "GET", &format!("/products/{pid}"), None)
+        .await;
+    assert_eq!(now["variants"], q["variants"]);
+    t.adm(
+        &tok,
+        StatusCode::NOT_FOUND,
+        "PUT",
+        &format!("/products/{}/options", uuid()),
+        Some(json!({"options": [], "variants": [{"price_minor": 1}]})),
+    )
+    .await;
+
+    // clearing single fields
+    let one = format!("/variants/{first}");
+    let c = t
+        .adm(
+            &tok,
+            OK,
+            "PATCH",
+            &one,
+            Some(json!({"sku": "", "barcode": "", "allow_backorder": false})),
+        )
+        .await;
+    assert_eq!(
+        (&c["variants"][1]["sku"], &c["variants"][1]["available"]),
+        (&Value::Null, &json!(4))
+    );
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_duplicate_is_a_draft_with_its_own_images(pool: PgPool) {
+    const OK: StatusCode = StatusCode::OK;
+    let t = T::new(pool).await;
+    let tok = t.admin("shop-a").await;
+    let p = t.product(&tok).await;
+    let pid = id(&p);
+    t.adm(
+        &tok,
+        OK,
+        "PATCH",
+        &format!("/variants/{}", id(&p["variants"][1])),
+        Some(json!({"track_inventory": false})),
+    )
+    .await;
+    for alt in ["front", "back"] {
+        assert_eq!(
+            t.upload(&pid, &tok, "image/png", &png(9, 9), alt).await.0,
+            StatusCode::CREATED
+        );
+    }
+    let path = format!("/products/{pid}/duplicate");
+    let c = t.adm(&tok, StatusCode::CREATED, "POST", &path, None).await;
+    assert_eq!(
+        (
+            c["title"].as_str(),
+            c["handle"].as_str(),
+            c["status"].as_str()
+        ),
+        (
+            Some("Organic Tee (copy)"),
+            Some("organic-tee-copy"),
+            Some("draft")
+        )
+    );
+    assert_eq!(
+        (&c["description"], &c["vendor"], &c["tags"]),
+        (&p["description"], &p["vendor"], &p["tags"])
+    );
+    assert_eq!(each(&c["variants"], "title"), ["S", "M"]);
+    assert_eq!(each(&c["variants"], "sku"), ["null", "null"]);
+    assert_eq!(each(&c["variants"], "available"), ["0", "null"]);
+    assert_eq!(
+        c["variants"][1]["compare_at_price"],
+        p["variants"][1]["compare_at_price"]
+    );
+    assert_eq!(each(&c["media"], "alt"), ["front", "back"]);
+    for h in ["organic-tee-copy-2", "organic-tee-copy-3"] {
+        assert_eq!(
+            t.adm(&tok, StatusCode::CREATED, "POST", &path, None).await["handle"],
+            h
+        );
+    }
+    // the copy keeps its files when the original goes
+    t.adm(
+        &tok,
+        StatusCode::NO_CONTENT,
+        "DELETE",
+        &format!("/products/{pid}"),
+        None,
+    )
+    .await;
+    for key in ["url", "thumbnail_url"] {
+        for url in each(&c["media"], key) {
+            let (s, _, _) = t
+                .raw(Request::get(&url).body(Body::empty()).expect("r"))
+                .await;
+            assert_eq!(s, OK, "{url}");
+        }
+    }
+    t.adm(&tok, StatusCode::NOT_FOUND, "POST", &path, None)
+        .await;
+}
+
+/// Acceptance: a bulk price change touches exactly the selected products, once.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn bulk_edit_changes_exactly_what_was_previewed(pool: PgPool) {
+    const OK: StatusCode = StatusCode::OK;
+    let t = T::new(pool).await;
+    let tok = t.admin("shop-a").await;
+    let mut ps = vec![];
+    for title in ["A", "B", "C"] {
+        ps.push(
+            t.adm(
+                &tok,
+                StatusCode::CREATED,
+                "POST",
+                "/products",
+                Some(json!({
+                    "title": title, "tags": ["old", "keep"], "variants": [{"price_minor": 1000}],
+                })),
+            )
+            .await,
+        );
+    }
+    let price = |i: usize, from: i64, to: i64| json!({"variant_id": id(&ps[i]["variants"][0]), "from_minor": from, "to_minor": to});
+    let state = async || {
+        let l = t.adm(&tok, OK, "GET", "/products?sort=title", None).await;
+        l["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|p| {
+                format!(
+                    "{} {} {}",
+                    p["status"].as_str().expect("s"),
+                    strs(&p["tags"]).join("+"),
+                    p["variants"][0]["price"]["amount_minor"]
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let edit = json!({
+        "product_ids": [id(&ps[0]), id(&ps[1]), id(&ps[1])], "status": "active",
+        "add_tags": [" sale ", "keep", ""], "remove_tags": ["old"],
+        "prices": [price(0, 1000, 900), price(1, 1000, 850)],
+    });
+    t.adm(
+        &tok,
+        StatusCode::NO_CONTENT,
+        "POST",
+        "/products/bulk",
+        Some(edit.clone()),
+    )
+    .await;
+    let done = [
+        "active keep+sale 900",
+        "active keep+sale 850",
+        "draft old+keep 1000",
+    ];
+    assert_eq!(state().await, done);
+    // pressed twice; a price outside the selection; a stale price; a deleted product; no selection
+    let gone = json!({"product_ids": [id(&ps[0]), uuid()], "status": "archived"});
+    for (body, want) in [
+        (edit, StatusCode::CONFLICT),
+        (
+            json!({"product_ids": [id(&ps[0])], "status": "archived", "prices": [price(2, 1000, 1)]}),
+            StatusCode::CONFLICT,
+        ),
+        (
+            json!({"product_ids": [id(&ps[0])], "status": "archived", "prices": [price(0, 1000, 1)]}),
+            StatusCode::CONFLICT,
+        ),
+        (
+            json!({"product_ids": [id(&ps[0])], "prices": [price(0, 900, -1)]}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (gone, StatusCode::CONFLICT),
+        (json!({"product_ids": []}), StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
+        t.adm(&tok, want, "POST", "/products/bulk", Some(body))
+            .await;
+    }
+    assert_eq!(state().await, done, "all or nothing");
+    // status alone leaves tags as they are
+    t.adm(
+        &tok,
+        StatusCode::NO_CONTENT,
+        "POST",
+        "/products/bulk",
+        Some(json!({"product_ids": [id(&ps[2])], "status": "archived"})),
+    )
+    .await;
+    assert_eq!(state().await[2], "archived old+keep 1000");
+    let key = t
+        .adm(
+            &tok,
+            StatusCode::CREATED,
+            "POST",
+            "/api-keys",
+            Some(json!({"name": "s", "role": "staff"})),
+        )
+        .await;
+    t.adm(
+        key["token"].as_str().expect("t"),
+        StatusCode::FORBIDDEN,
+        "POST",
+        "/products/bulk",
+        Some(json!({"product_ids": [id(&ps[2])], "status": "active"})),
+    )
+    .await;
+}
+
+/// Acceptance: reordering images changes the storefront's main image.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn image_order_decides_the_main_image(pool: PgPool) {
+    const OK: StatusCode = StatusCode::OK;
+    let t = T::new(pool).await;
+    let tok = t.admin("shop-a").await;
+    let pid = id(&t.product(&tok).await);
+    let mut m = vec![];
+    for alt in ["a", "b", "c"] {
+        m.push(id(&t
+            .upload(&pid, &tok, "image/png", &png(9, 9), alt)
+            .await
+            .1));
+    }
+    let path = format!("/products/{pid}/media");
+    let order =
+        json!({"media": [{"id": m[2], "alt": "main"}, {"id": m[0], "alt": "a"}, {"id": m[1]}]});
+    let out = t.adm(&tok, OK, "PUT", &path, Some(order)).await;
+    assert_eq!(each(&out, "alt"), ["main", "a", ""]);
+    let (_, sp) = t.shopper("/products/organic-tee").await;
+    assert_eq!(
+        (id(&sp["media"][0]), sp["media"][0]["alt"].as_str()),
+        (m[2].clone(), Some("main"))
+    );
+    for (body, want) in [
+        (
+            json!({"media": [{"id": m[0]}, {"id": m[1]}]}),
+            StatusCode::CONFLICT,
+        ),
+        (
+            json!({"media": [{"id": m[0]}, {"id": m[1]}, {"id": m[1]}]}),
+            StatusCode::CONFLICT,
+        ),
+        (
+            json!({"media": [{"id": m[0], "alt": "x".repeat(513)}, {"id": m[1]}, {"id": m[2]}]}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        t.adm(&tok, want, "PUT", &path, Some(body)).await;
+    }
+    assert_eq!(
+        t.shopper("/products/organic-tee").await.1["media"],
+        sp["media"]
+    );
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn collections_are_read_edited_and_deleted(pool: PgPool) {
+    const OK: StatusCode = StatusCode::OK;
+    let t = T::new(pool).await;
+    let tok = t.admin("shop-a").await;
+    let tee = id(&t.product(&tok).await);
+    let draft = id(&t
+        .adm(
+            &tok,
+            StatusCode::CREATED,
+            "POST",
+            "/products",
+            Some(json!({"title": "Soon", "variants": [{"price_minor": 1}]})),
+        )
+        .await);
+    t.upload(&tee, &tok, "image/png", &png(9, 9), "").await;
+    let c = t
+        .adm(
+            &tok,
+            StatusCode::CREATED,
+            "POST",
+            "/collections",
+            Some(json!({"title": "Summer"})),
+        )
+        .await;
+    let path = format!("/collections/{}", id(&c));
+    let products = format!("{path}/products");
+    t.adm(
+        &tok,
+        StatusCode::NO_CONTENT,
+        "PUT",
+        &products,
+        Some(json!({"product_ids": [draft, tee]})),
+    )
+    .await;
+    let l = t.adm(&tok, OK, "GET", &products, None).await;
+    assert_eq!(each(&l, "title"), ["Soon", "Organic Tee"]);
+    assert_eq!(each(&l, "status"), ["draft", "active"]);
+    assert!(
+        l[0]["thumbnail_url"].is_null() && l[1]["thumbnail_url"].is_string(),
+        "{l}"
+    );
+
+    let patch = json!({"title": "Winter", "handle": "Winter Sale", "published": true, "description": "Cold"});
+    let c = t.adm(&tok, OK, "PATCH", &path, Some(patch)).await;
+    assert_eq!(
+        (
+            c["title"].as_str(),
+            c["handle"].as_str(),
+            c["product_count"].as_i64()
+        ),
+        (Some("Winter"), Some("winter-sale"), Some(2))
+    );
+    assert_eq!(t.adm(&tok, OK, "GET", &path, None).await, c);
+    assert_eq!(
+        t.adm(&tok, OK, "GET", "/collections", None).await,
+        json!([c])
+    );
+    let (s, sc) = t.shopper("/collections/winter-sale").await;
+    assert_eq!(
+        (s, each(&sc["products"], "title")),
+        (OK, vec!["Organic Tee".to_owned()])
+    );
+    t.adm(
+        &tok,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "PATCH",
+        &path,
+        Some(json!({"title": ""})),
+    )
+    .await;
+
+    let b = t.admin("shop-b").await;
+    for (m, p, body) in [
+        ("GET", &path, None),
+        ("GET", &products, None),
+        ("PATCH", &path, Some(json!({"title": "Mine"}))),
+        ("PUT", &products, Some(json!({"product_ids": []}))),
+        ("DELETE", &path, None),
+    ] {
+        t.adm(&b, StatusCode::NOT_FOUND, m, p, body).await;
+    }
+    t.adm(&tok, StatusCode::NO_CONTENT, "DELETE", &path, None)
+        .await;
+    t.adm(&tok, StatusCode::NOT_FOUND, "GET", &path, None).await;
+    t.adm(&tok, OK, "GET", &format!("/products/{tee}"), None)
+        .await;
+}
+
+type Objects =
+    std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, (String, Vec<u8>)>>>;
+
+/// Just enough S3 to put, head, get and delete objects; keeps their content type.
+struct S3(Objects);
+
+impl wiremock::Respond for S3 {
+    fn respond(&self, r: &wiremock::Request) -> wiremock::ResponseTemplate {
+        let mut objects = self.0.lock().expect("lock");
+        let key = r.url.path().trim_start_matches("/media/").to_owned();
+        let answer = wiremock::ResponseTemplate::new;
+        match r.method.as_str() {
+            "PUT" => {
+                let ct = r.headers.get("content-type").and_then(|v| v.to_str().ok());
+                objects.insert(key, (ct.unwrap_or_default().to_owned(), r.body.clone()));
+                answer(200).insert_header("etag", "\"1\"")
+            }
+            "DELETE" => {
+                objects.remove(&key);
+                answer(204)
+            }
+            _ => objects.get(&key).map_or_else(
+                || answer(404),
+                |(_, b)| {
+                    answer(200)
+                        .insert_header("etag", "\"1\"")
+                        .insert_header("last-modified", "Thu, 25 Dec 2025 00:00:00 GMT")
+                        .set_body_bytes(b.clone())
+                },
+            ),
+        }
+    }
+}
+
+/// Acceptance: an 8 MB photo uploads, although the API never gets a request of that size.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_large_photo_goes_straight_to_storage(pool: PgPool) {
+    use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
+    // the same provider as commercerack-auth pins, for the reason given there
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let objects = Objects::default();
+    let s3 = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::any())
+        .respond_with(S3(objects.clone()))
+        .mount(&s3)
+        .await;
+    let mut t = T::new(pool).await;
+    let mut st = AppState::new(t.pool.clone(), mem_cfg()).expect("state");
+    st.media = commercerack_media::Store::s3(
+        AmazonS3Builder::new()
+            .with_endpoint(s3.uri())
+            .with_allow_http(true)
+            .with_bucket_name("media")
+            .with_access_key_id("k")
+            .with_secret_access_key("s")
+            .with_config(AmazonS3ConfigKey::DisableBulkDelete, "true"),
+    )
+    .expect("s3");
+    t.app = app(st);
+    let tok = t.admin("shop-a").await;
+    let pid = id(&t.product(&tok).await);
+    let path = format!("/products/{pid}/media/uploads");
+    let keys = || {
+        objects
+            .lock()
+            .expect("lock")
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    // random pixels do not compress: just over 8 MB
+    let mut seed = 1u32;
+    let noise = image::RgbImage::from_fn(1700, 1600, |_, _| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let [a, b, c, _] = seed.to_be_bytes();
+        image::Rgb([a, b, c])
+    });
+    let mut photo = Vec::new();
+    noise
+        .write_to(
+            &mut std::io::Cursor::new(&mut photo),
+            image::ImageFormat::Png,
+        )
+        .expect("png");
+    assert!(
+        (8_000_000..10_000_000).contains(&photo.len()),
+        "{}",
+        photo.len()
+    );
+
+    let ask = json!({"content_type": "image/png", "byte_size": photo.len()});
+    let ticket = t
+        .adm(&tok, StatusCode::OK, "POST", &path, Some(ask.clone()))
+        .await;
+    let url = ticket["url"].as_str().expect("url");
+    // the type is signed: the ticket is no way to store a web page, say
+    assert!(
+        url.contains("X-Amz-SignedHeaders=content-type%3Bhost"),
+        "{url}"
+    );
+    assert!(url.contains("X-Amz-Expires=900"), "{url}");
+    let finish = format!("{path}/{}", ticket["upload_id"].as_str().expect("id"));
+    let done = Some(json!({"content_type": "image/png", "alt": "Big"}));
+    t.adm(&tok, StatusCode::NOT_FOUND, "POST", &finish, done.clone())
+        .await; // nothing arrived yet
+    let send = async |url: &str, bytes: Vec<u8>| {
+        let r = reqwest::Client::new()
+            .put(url)
+            .header("content-type", "image/png")
+            .body(bytes)
+            .send()
+            .await;
+        assert!(r.expect("put").status().is_success());
+    };
+    send(url, photo.clone()).await;
+    let b = t.admin("shop-b").await;
+    let other = id(&t.product(&b).await);
+    let theirs = finish.replace(&pid, &other);
+    t.adm(&b, StatusCode::NOT_FOUND, "POST", &theirs, done.clone())
+        .await; // another shop's upload
+
+    let m = t
+        .adm(&tok, StatusCode::CREATED, "POST", &finish, done.clone())
+        .await;
+    assert_eq!(
+        (m["width"].as_i64(), m["alt"].as_str()),
+        (Some(1700), Some("Big"))
+    );
+    assert_eq!(
+        keys().len(),
+        2,
+        "original + thumbnail, no leftover: {:?}",
+        keys()
+    );
+    for (k, (ct, bytes)) in objects.lock().expect("lock").iter() {
+        let jpg = k.ends_with("_thumb.jpg");
+        assert_eq!(ct, if jpg { "image/jpeg" } else { "image/png" }, "{k}");
+        assert!(jpg || *bytes == photo);
+    }
+    t.adm(&tok, StatusCode::NOT_FOUND, "POST", &finish, done.clone())
+        .await; // used up
+
+    // refused before anything is sent
+    for bad in [
+        json!({"content_type": "image/svg+xml", "byte_size": 10}),
+        json!({"content_type": "image/png", "byte_size": 0}),
+        json!({"content_type": "image/png", "byte_size": mem_cfg().media_max_bytes + 1}),
+    ] {
+        t.adm(
+            &tok,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "POST",
+            &path,
+            Some(bad),
+        )
+        .await;
+    }
+    // what arrived is not an image: refused and removed
+    let ticket = t.adm(&tok, StatusCode::OK, "POST", &path, Some(ask)).await;
+    send(ticket["url"].as_str().expect("url"), b"<html>".to_vec()).await;
+    assert_eq!(keys().len(), 3);
+    let finish = format!("{path}/{}", ticket["upload_id"].as_str().expect("id"));
+    t.adm(
+        &tok,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "POST",
+        &finish,
+        done,
+    )
+    .await;
+    assert_eq!(keys().len(), 2);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_server_that_keeps_files_itself_offers_no_direct_upload(pool: PgPool) {
+    let t = T::new(pool).await;
+    let tok = t.admin("shop-a").await;
+    let path = format!("/products/{}/media/uploads", id(&t.product(&tok).await));
+    let ask = Some(json!({"content_type": "image/png", "byte_size": 10}));
+    assert_eq!(
+        t.adm(&tok, StatusCode::OK, "POST", &path, ask).await,
+        Value::Null
+    );
+}

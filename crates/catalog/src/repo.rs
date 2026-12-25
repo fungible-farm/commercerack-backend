@@ -605,6 +605,18 @@ pub async fn delete_media(
     .ok_or(Error::NotFound)
 }
 
+/// Every image of a product as stored, in display order (to copy them).
+pub async fn media_files(tx: &mut Tx, product_id: Uuid) -> Result<Vec<NewMedia>, Error> {
+    sqlx::query_as(
+        "SELECT id, alt, content_type, byte_size, width, height, key, url, thumb_key, thumb_url \
+         FROM product_media WHERE product_id = $1 ORDER BY position",
+    )
+    .bind(product_id)
+    .fetch_all(&mut **tx)
+    .await
+    .db()
+}
+
 /// Storage keys of every image of a product (to clean up after deleting the product).
 pub async fn media_keys(tx: &mut Tx, product_id: Uuid) -> Result<Vec<String>, Error> {
     let rows: Vec<(String, String)> =

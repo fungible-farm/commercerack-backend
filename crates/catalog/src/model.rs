@@ -258,7 +258,7 @@ pub struct Media {
 }
 
 /// What the API stores after validating + uploading the bytes.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct NewMedia {
     pub id: Uuid,
     pub alt: String,
@@ -270,4 +270,20 @@ pub struct NewMedia {
     pub url: String,
     pub thumb_key: String,
     pub thumb_url: String,
+}
+
+impl NewMedia {
+    /// The same image under another id: every key and URL names the id, so a copy gets its own objects.
+    #[must_use]
+    pub fn renamed(&self, id: Uuid) -> Self {
+        let (old, new) = (self.id.to_string(), id.to_string());
+        Self {
+            id,
+            key: self.key.replace(&old, &new),
+            url: self.url.replace(&old, &new),
+            thumb_key: self.thumb_key.replace(&old, &new),
+            thumb_url: self.thumb_url.replace(&old, &new),
+            ..self.clone()
+        }
+    }
 }

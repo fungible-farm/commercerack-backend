@@ -12,5 +12,5 @@ pub mod sniff;
 pub mod store;
 
 pub use image_ops::{Thumb, dimensions, thumbnail};
-pub use sniff::{ImageKind, MediaError, check, sniff};
+pub use sniff::{ImageKind, MediaError, check, check_size, sniff};
 pub use store::Store;
