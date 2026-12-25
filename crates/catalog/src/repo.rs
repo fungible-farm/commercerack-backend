@@ -203,6 +203,13 @@ pub async fn add_variant(
     v: VariantInput,
 ) -> Result<Product, Error> {
     v.validate().map_err(|e| invalid(&e))?;
+    // Lock the parent product row so concurrent add_variant calls cannot both validate against the same snapshot.
+    sqlx::query("SELECT 1 FROM products WHERE id = $1 FOR UPDATE")
+        .bind(product_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .db()?
+        .ok_or(Error::NotFound)?;
     let p = get_product(tx, currency, product_id).await?;
     let opts: Vec<OptionInput> = p
         .options
@@ -283,6 +290,12 @@ pub async fn delete_variant(tx: &mut Tx, variant_id: Uuid) -> Result<(), Error> 
         .await
         .db()?
         .ok_or(Error::NotFound)?;
+    // Lock the product row to serialize concurrent deletes so the at-least-one-variant guard holds.
+    sqlx::query("SELECT 1 FROM products WHERE id = $1 FOR UPDATE")
+        .bind(product_id)
+        .execute(&mut **tx)
+        .await
+        .db()?;
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM variants WHERE product_id = $1")
         .bind(product_id)
         .fetch_one(&mut **tx)
