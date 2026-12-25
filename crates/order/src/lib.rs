@@ -233,7 +233,10 @@ async fn debit_gift_cards(
 ) -> Result<(i64, String), Error> {
     let mut taken = 0i64;
     let mut refs = Vec::new();
-    for g in cards.iter().filter(|g| g.amount.amount_minor > 0) {
+    // Redeem in id order so concurrent checkouts lock in the same order.
+    let mut ordered: Vec<_> = cards.iter().filter(|g| g.amount.amount_minor > 0).collect();
+    ordered.sort_unstable_by_key(|g| g.id);
+    for g in ordered {
         // > 0: `redeem` takes min(want, balance) from a usable card, whose balance is positive
         let t = giftcard::repo::redeem(tx, shop_id, g.id, order_id, g.amount.amount_minor).await?;
         taken = taken.saturating_add(t);
