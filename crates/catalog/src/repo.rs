@@ -15,7 +15,7 @@ use crate::{
 };
 
 #[derive(sqlx::FromRow)]
-struct ProductRow {
+pub(crate) struct ProductRow {
     id: Uuid,
     handle: String,
     title: String,
@@ -24,6 +24,8 @@ struct ProductRow {
     vendor: String,
     product_type: String,
     tags: Vec<String>,
+    seo_title: String,
+    seo_description: String,
     created_at: chrono::DateTime<chrono::Utc>,
     updated_at: chrono::DateTime<chrono::Utc>,
 }
@@ -42,9 +44,9 @@ struct VariantRow {
     options: Vec<String>,
 }
 
-const PRODUCT_COLS: &str = "p.id, p.handle::text AS handle, p.title, p.description, p.status, p.vendor, p.product_type, p.tags, p.created_at, p.updated_at";
+pub(crate) const PRODUCT_COLS: &str = "p.id, p.handle::text AS handle, p.title, p.description, p.status, p.vendor, p.product_type, p.tags, p.seo_title, p.seo_description, p.created_at, p.updated_at";
 
-fn invalid(e: &validator::ValidationErrors) -> Error {
+pub(crate) fn invalid(e: &validator::ValidationErrors) -> Error {
     Error::invalid(e.to_string().replace('\n', "; "))
 }
 
@@ -59,8 +61,8 @@ pub async fn create_product(
     let id = new_id();
     let handle = handle_for(input.handle.as_deref(), &input.title)?;
     sqlx::query(
-        "INSERT INTO products (id, shop_id, handle, title, description, status, vendor, product_type, tags) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        "INSERT INTO products (id, shop_id, handle, title, description, status, vendor, product_type, tags, seo_title, seo_description) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(id)
     .bind(shop_id)
@@ -71,17 +73,33 @@ pub async fn create_product(
     .bind(&input.vendor)
     .bind(&input.product_type)
     .bind(&input.tags)
+    .bind(&input.seo_title)
+    .bind(&input.seo_description)
     .execute(&mut **tx)
     .await
     .db()?;
-    // option value text → id, per option position
+    let value_ids = insert_options(tx, shop_id, id, &input.options).await?;
+    for (pos, v) in (0i32..).zip(&input.variants) {
+        let ids = pick_values(&value_ids, &v.options);
+        insert_variant(tx, shop_id, id, pos, v, &ids).await?;
+    }
+    get_product(tx, currency, id).await
+}
+
+/// Insert a product's options; returns option value text → id, per option position.
+pub(crate) async fn insert_options(
+    tx: &mut Tx,
+    shop_id: Uuid,
+    product_id: Uuid,
+    options: &[OptionInput],
+) -> Result<Vec<HashMap<String, Uuid>>, Error> {
     let mut value_ids: Vec<HashMap<String, Uuid>> = Vec::new();
-    for (pos, o) in (0i32..).zip(&input.options) {
+    for (pos, o) in (0i32..).zip(options) {
         let oid = new_id();
         sqlx::query("INSERT INTO product_options (id, shop_id, product_id, name, position) VALUES ($1, $2, $3, $4, $5)")
             .bind(oid)
             .bind(shop_id)
-            .bind(id)
+            .bind(product_id)
             .bind(&o.name)
             .bind(pos)
             .execute(&mut **tx)
@@ -103,18 +121,19 @@ pub async fn create_product(
         }
         value_ids.push(m);
     }
-    for (pos, v) in (0i32..).zip(&input.variants) {
-        let ids: Vec<Uuid> = value_ids
-            .iter()
-            .zip(&v.options)
-            .filter_map(|(m, val)| m.get(val).copied())
-            .collect();
-        insert_variant(tx, shop_id, id, pos, v, &ids).await?;
-    }
-    get_product(tx, currency, id).await
+    Ok(value_ids)
 }
 
-async fn insert_variant(
+/// The value ids of a variant's option texts.
+pub(crate) fn pick_values(value_ids: &[HashMap<String, Uuid>], options: &[String]) -> Vec<Uuid> {
+    value_ids
+        .iter()
+        .zip(options)
+        .filter_map(|(m, val)| m.get(val).copied())
+        .collect()
+}
+
+pub(crate) async fn insert_variant(
     tx: &mut Tx,
     shop_id: Uuid,
     product_id: Uuid,
@@ -144,15 +163,7 @@ async fn insert_variant(
     .execute(&mut **tx)
     .await
     .db()?;
-    for ov in value_ids {
-        sqlx::query("INSERT INTO variant_option_values (shop_id, variant_id, option_value_id) VALUES ($1, $2, $3)")
-            .bind(shop_id)
-            .bind(vid)
-            .bind(ov)
-            .execute(&mut **tx)
-            .await
-            .db()?;
-    }
+    link_values(tx, shop_id, vid, value_ids).await?;
     inventory::create_item(
         tx,
         shop_id,
@@ -163,6 +174,24 @@ async fn insert_variant(
     )
     .await?;
     Ok(vid)
+}
+
+pub(crate) async fn link_values(
+    tx: &mut Tx,
+    shop_id: Uuid,
+    variant_id: Uuid,
+    value_ids: &[Uuid],
+) -> Result<(), Error> {
+    sqlx::query(
+        "INSERT INTO variant_option_values (shop_id, variant_id, option_value_id) SELECT $1, $2, unnest($3::uuid[])",
+    )
+    .bind(shop_id)
+    .bind(variant_id)
+    .bind(value_ids)
+    .execute(&mut **tx)
+    .await
+    .db()?;
+    Ok(())
 }
 
 /// Add a variant to an existing product; `options` must name a new, valid combination.
@@ -224,7 +253,9 @@ pub async fn update_variant(
 ) -> Result<Product, Error> {
     p.validate().map_err(|e| invalid(&e))?;
     let product_id: Uuid = sqlx::query_scalar(
-        "UPDATE variants SET title = coalesce($2, title), sku = coalesce($3, sku), barcode = coalesce($4, barcode), \
+        "UPDATE variants SET title = coalesce($2, title), \
+           sku = CASE WHEN $3::text IS NULL THEN sku ELSE nullif($3, '') END, \
+           barcode = CASE WHEN $4::text IS NULL THEN barcode ELSE nullif($4, '') END, \
            price_minor = coalesce($5, price_minor), \
            compare_at_minor = CASE WHEN $6::bigint IS NULL THEN compare_at_minor WHEN $6 = 0 THEN NULL ELSE $6 END, \
            weight_g = coalesce($7, weight_g) \
@@ -241,6 +272,7 @@ pub async fn update_variant(
     .await
     .db()?
     .ok_or(Error::NotFound)?;
+    inventory::set_tracking(tx, variant_id, p.track_inventory, p.allow_backorder).await?;
     get_product(tx, currency, product_id).await
 }
 
@@ -281,7 +313,8 @@ pub async fn update_product(
         .transpose()?;
     let n = sqlx::query(
         "UPDATE products SET handle = coalesce($2, handle), title = coalesce($3, title), description = coalesce($4, description), \
-           status = coalesce($5, status), vendor = coalesce($6, vendor), product_type = coalesce($7, product_type), tags = coalesce($8, tags) \
+           status = coalesce($5, status), vendor = coalesce($6, vendor), product_type = coalesce($7, product_type), tags = coalesce($8, tags), \
+           seo_title = coalesce($9, seo_title), seo_description = coalesce($10, seo_description) \
          WHERE id = $1",
     )
     .bind(id)
@@ -292,6 +325,8 @@ pub async fn update_product(
     .bind(p.vendor)
     .bind(p.product_type)
     .bind(p.tags)
+    .bind(p.seo_title)
+    .bind(p.seo_description)
     .execute(&mut **tx)
     .await
     .db()?
@@ -407,7 +442,7 @@ pub fn escape_like(s: &str) -> String {
 }
 
 /// Load options + variants (+ sellable stock) for many products in 3 queries.
-async fn hydrate(
+pub(crate) async fn hydrate(
     tx: &mut Tx,
     currency: Currency,
     rows: Vec<ProductRow>,
@@ -475,6 +510,8 @@ async fn hydrate(
             vendor: r.vendor,
             product_type: r.product_type,
             tags: r.tags,
+            seo_title: r.seo_title,
+            seo_description: r.seo_description,
             created_at: r.created_at,
             updated_at: r.updated_at,
         })
@@ -581,7 +618,7 @@ pub async fn media_keys(tx: &mut Tx, product_id: Uuid) -> Result<Vec<String>, Er
 
 // ------------------------------------------------------------------ collections
 
-const COLL_COLS: &str =
+pub(crate) const COLL_COLS: &str =
     "id, handle::text AS handle, title, description, published, created_at, updated_at";
 
 pub async fn create_collection(
@@ -637,6 +674,12 @@ pub async fn set_collection_products(
     collection_id: Uuid,
     product_ids: &[Uuid],
 ) -> Result<(), Error> {
+    sqlx::query("SELECT 1 FROM collections WHERE id = $1 FOR UPDATE")
+        .bind(collection_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .db()?
+        .ok_or(Error::NotFound)?;
     sqlx::query("DELETE FROM collection_products WHERE collection_id = $1")
         .bind(collection_id)
         .execute(&mut **tx)

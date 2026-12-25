@@ -4329,3 +4329,252 @@ async fn gift_card_money_goes_back_to_the_card(pool: PgPool) {
         "4000 - 2500 + 1000: {now}"
     );
 }
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn stock_is_listed_and_corrections_name_who_and_why(pool: PgPool) {
+    const NONE: [String; 0] = [];
+    let t = T::new(pool).await;
+    let tok = t.admin("shop-a").await;
+    let p = t.product(&tok).await;
+    let variants = p["variants"].as_array().expect("variants").clone();
+    let first = variants[0]["id"].as_str().expect("id").to_owned();
+    let get = async |path: String| {
+        let (s, v) = t
+            .call(
+                "GET",
+                &format!("/admin/api/v1{path}"),
+                None,
+                Some(&tok),
+                None,
+            )
+            .await;
+        assert_eq!(s, StatusCode::OK, "{path}: {v}");
+        v
+    };
+    let send = async |method: &str, path: String, body: Option<Value>| {
+        t.call(
+            method,
+            &format!("/admin/api/v1{path}"),
+            None,
+            Some(&tok),
+            body,
+        )
+        .await
+    };
+
+    // a correction shows who, when and why
+    let (s, l) = send(
+        "PUT",
+        format!("/variants/{first}/inventory"),
+        Some(json!({"available": 3, "reference": "shelf count"})),
+    )
+    .await;
+    assert_eq!(
+        (s, l["available"].as_i64()),
+        (StatusCode::OK, Some(3)),
+        "{l}"
+    );
+    let h = &get(format!("/variants/{first}/inventory")).await["history"][0];
+    assert_eq!(
+        (
+            h["reason"].as_str(),
+            h["reference"].as_str(),
+            h["actor"].as_str()
+        ),
+        (
+            Some("correction"),
+            Some("shelf count"),
+            Some("owner@x.test")
+        ),
+        "{h}"
+    );
+    assert!(h["created_at"].is_string());
+    let second = variants[1]["id"].as_str().expect("id");
+    let (s, _) = send(
+        "PUT",
+        format!("/variants/{second}/inventory"),
+        Some(json!({"available": 50})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    // checkout moves stock too, but nobody on staff did
+    t.order(&tok, &first, 1).await;
+    let h = &get(format!("/variants/{first}/inventory")).await["history"][0];
+    assert_eq!(
+        (h["reason"].as_str(), &h["actor"]),
+        (Some("order_placed"), &Value::Null)
+    );
+
+    // the list: every variant once across pages, in product order
+    let all = get("/inventory".into()).await;
+    let ids = |v: &Value| -> Vec<String> {
+        v["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|r| r["variant_id"].as_str().expect("id").to_owned())
+            .collect()
+    };
+    let want: Vec<String> = variants
+        .iter()
+        .map(|v| v["id"].as_str().expect("id").to_owned())
+        .collect();
+    assert_eq!(ids(&all), want);
+    assert_eq!(all["next"], Value::Null);
+    let (mut paged, mut after) = (vec![], String::new());
+    loop {
+        let page = get(format!("/inventory?limit=1{after}")).await;
+        paged.extend(ids(&page));
+        match page["next"].as_str() {
+            Some(n) => after = format!("&after={n}"),
+            None => break,
+        }
+    }
+    assert_eq!(paged, want);
+    let row = &all["items"][0];
+    assert_eq!(
+        (
+            row["available"].as_i64(),
+            row["levels"][0]["committed"].as_i64()
+        ),
+        (Some(2), Some(1)),
+        "{row}"
+    );
+
+    // search and low stock; an untracked variant is never low
+    let sku = variants[0]["sku"].as_str().expect("sku").to_lowercase();
+    assert_eq!(
+        ids(&get(format!("/inventory?q={sku}")).await),
+        std::slice::from_ref(&first)
+    );
+    assert_eq!(ids(&get("/inventory?q=nothing-like-it".into()).await), NONE);
+    assert_eq!(
+        ids(&get("/inventory?max_available=2".into()).await),
+        std::slice::from_ref(&first)
+    );
+    assert_eq!(ids(&get("/inventory?max_available=1".into()).await), NONE);
+    let pid = p["id"].as_str().expect("id");
+    assert_eq!(
+        ids(&get(format!("/inventory?product_id={pid}")).await),
+        want
+    );
+    let (s, _) = send(
+        "PATCH",
+        format!("/variants/{first}"),
+        Some(json!({"track_inventory": false})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let row = &get("/inventory".into()).await["items"][0];
+    assert_eq!(
+        (row["tracked"].as_bool(), row["allow_backorder"].as_bool()),
+        (Some(false), Some(false))
+    );
+    assert_eq!(ids(&get("/inventory?max_available=2".into()).await), NONE);
+
+    // another shop sees none of it
+    let b = t.admin("shop-b").await;
+    let (_, other) = t
+        .call("GET", "/admin/api/v1/inventory", None, Some(&b), None)
+        .await;
+    assert_eq!(other["items"], json!([]));
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn locations_are_renamed_closed_and_deleted_when_empty(pool: PgPool) {
+    let t = T::new(pool).await;
+    let tok = t.admin("shop-a").await;
+    let variant = t.product(&tok).await["variants"][0]["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    let send = async |method: &str, path: String, body: Option<Value>| {
+        t.call(
+            method,
+            &format!("/admin/api/v1{path}"),
+            None,
+            Some(&tok),
+            body,
+        )
+        .await
+    };
+    let (_, all) = send("GET", "/locations".into(), None).await;
+    let main = all[0]["id"].as_str().expect("id").to_owned();
+    let (_, l) = send("POST", "/locations".into(), Some(json!({"name": "Annex"}))).await;
+    let annex = l["id"].as_str().expect("id").to_owned();
+    let patch =
+        async |id: &str, body: Value| send("PATCH", format!("/locations/{id}"), Some(body)).await;
+
+    let (s, l) = patch(&annex, json!({"name": " Warehouse "})).await;
+    assert_eq!(
+        (s, l["name"].as_str()),
+        (StatusCode::OK, Some("Warehouse")),
+        "{l}"
+    );
+    assert_eq!(
+        patch(&annex, json!({"name": " "})).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        patch(&uuid(), json!({"name": "x"})).await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    // stock at a closed location is not for sale, but still counted there
+    let (s, _) = send(
+        "PUT",
+        format!("/variants/{variant}/inventory"),
+        Some(json!({"location_id": annex, "available": 7})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let total = async || {
+        let (_, v) = send("GET", "/inventory".into(), None).await;
+        v["items"][0]["available"].as_i64().expect("available")
+    };
+    let open = total().await;
+    let (s, l) = patch(&annex, json!({"active": false})).await;
+    assert_eq!((s, l["active"].as_bool()), (StatusCode::OK, Some(false)));
+    assert_eq!(total().await, open - 7);
+    let (_, at) = send("GET", format!("/inventory?location_id={annex}"), None).await;
+    assert_eq!(at["items"][0]["available"], 7);
+    assert_eq!(at["items"][0]["levels"].as_array().map(Vec::len), Some(2));
+
+    // a closed location cannot become the default; the default cannot close, stop or go
+    assert_eq!(
+        patch(&annex, json!({"is_default": true})).await.0,
+        StatusCode::CONFLICT
+    );
+    let (s, l) = patch(&annex, json!({"is_default": true, "active": true})).await;
+    assert_eq!(
+        (s, l["is_default"].as_bool()),
+        (StatusCode::OK, Some(true)),
+        "{l}"
+    );
+    let (_, all) = send("GET", "/locations".into(), None).await;
+    assert_eq!(
+        (all[0]["id"].as_str(), all[1]["is_default"].as_bool()),
+        (Some(annex.as_str()), Some(false))
+    );
+    assert_eq!(
+        patch(&annex, json!({"active": false})).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        patch(&annex, json!({"is_default": false})).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        patch(&main, json!({"is_default": false})).await.0,
+        StatusCode::OK
+    );
+    let del = async |id: &str| send("DELETE", format!("/locations/{id}"), None).await.0;
+    assert_eq!(del(&annex).await, StatusCode::CONFLICT, "default");
+    assert_eq!(del(&main).await, StatusCode::CONFLICT, "has stock");
+    let (_, l) = send("POST", "/locations".into(), Some(json!({"name": "Empty"}))).await;
+    let empty = l["id"].as_str().expect("id").to_owned();
+    assert_eq!(del(&empty).await, StatusCode::NO_CONTENT);
+    assert_eq!(del(&empty).await, StatusCode::NOT_FOUND);
+}

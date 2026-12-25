@@ -1,90 +1,28 @@
-//! Pure variant/option rules (no I/O): cartesian generation and input validation.
-
-use std::collections::HashSet;
+//! Variant/option input: checks from `commercerack-rules` (shared with the browser), and handles.
 
 use commercerack_core::Error;
+use commercerack_rules::variants::{self as rules, Axis, Row};
+pub use commercerack_rules::variants::{generate, title};
 
 use crate::{OptionInput, VariantInput};
 
-/// All combinations of option values, in option order.
-/// `generate(&[["S","M"],["Red"]])` → `[["S","Red"],["M","Red"]]`.
-#[must_use]
-pub fn generate(options: &[Vec<String>]) -> Vec<Vec<String>> {
-    options.iter().fold(vec![vec![]], |acc, values| {
-        acc.iter()
-            .flat_map(|prefix| {
-                values.iter().map(move |v| {
-                    let mut c = prefix.clone();
-                    c.push(v.clone());
-                    c
-                })
-            })
-            .collect()
-    })
-}
-
-/// Title from option values: `["Red","L"]` → `"Red / L"`, `[]` → `"Default"`.
-#[must_use]
-pub fn title(values: &[String]) -> String {
-    if values.is_empty() {
-        "Default".into()
-    } else {
-        values.join(" / ")
-    }
-}
-
-/// Options have unique names and values; every variant names exactly one value per option;
-/// no two variants share a combination; SKUs unique within the product.
+/// [`rules::validate`] for API input.
 pub fn validate(options: &[OptionInput], variants: &[VariantInput]) -> Result<(), Error> {
-    let mut names = HashSet::new();
-    for o in options {
-        if !names.insert(o.name.to_lowercase()) {
-            return Err(Error::invalid(format!("duplicate option {}", o.name)));
-        }
-        let mut seen = HashSet::new();
-        if o.values
-            .iter()
-            .any(|v| v.trim().is_empty() || !seen.insert(v.as_str()))
-        {
-            return Err(Error::invalid(format!(
-                "option {} has empty or duplicate values",
-                o.name
-            )));
-        }
-    }
-    if options.is_empty() && variants.len() > 1 {
-        return Err(Error::invalid("multiple variants require options"));
-    }
-    let mut combos = HashSet::new();
-    let mut skus = HashSet::new();
-    for v in variants {
-        if v.options.len() != options.len() {
-            return Err(Error::invalid(format!(
-                "variant needs {} option values",
-                options.len()
-            )));
-        }
-        for (o, val) in options.iter().zip(&v.options) {
-            if !o.values.contains(val) {
-                return Err(Error::invalid(format!(
-                    "{val} is not a value of option {}",
-                    o.name
-                )));
-            }
-        }
-        if !combos.insert(v.options.clone()) {
-            return Err(Error::invalid(format!(
-                "duplicate variant {}",
-                title(&v.options)
-            )));
-        }
-        if let Some(s) = &v.sku
-            && !skus.insert(s.as_str())
-        {
-            return Err(Error::invalid(format!("duplicate sku {s}")));
-        }
-    }
-    Ok(())
+    let axes: Vec<Axis> = options
+        .iter()
+        .map(|o| Axis {
+            name: o.name.clone(),
+            values: o.values.clone(),
+        })
+        .collect();
+    let rows: Vec<Row> = variants
+        .iter()
+        .map(|v| Row {
+            options: v.options.clone(),
+            sku: v.sku.clone(),
+        })
+        .collect();
+    rules::validate(&axes, &rows).map_err(Error::invalid)
 }
 
 /// Normalise a handle or derive one from the title. `handle_for(None, "Blue Shirt!")` → `"blue-shirt"`.
@@ -99,6 +37,8 @@ pub fn handle_for(handle: Option<&str>, title: &str) -> Result<String, Error> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
 
     #[derive(serde::Deserialize)]

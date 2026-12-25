@@ -46,9 +46,15 @@ fn strip(p: &str) -> &str {
     p.strip_prefix(PREFIX).unwrap_or(p)
 }
 
-/// Store the request's change in `tx` (nothing for reads).
+/// Store the request's change in `tx` (nothing for reads), and name the actor for rows that keep one
+/// (`inventory_adjustments.actor` defaults to `crk.actor`).
 pub async fn record(tx: &mut Tx, s: &Staff) -> Result<(), Error> {
     let Some(c) = &s.change else { return Ok(()) };
+    sqlx::query("SELECT set_config('crk.actor', $1, true)")
+        .bind(&s.name)
+        .execute(&mut **tx)
+        .await
+        .db()?;
     insert(tx, s, &c.action, &c.subject).await
 }
 

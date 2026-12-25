@@ -1133,6 +1133,7 @@ dependencies = [
  "commercerack-core",
  "commercerack-db",
  "commercerack-inventory",
+ "commercerack-rules",
  "http-body-util",
  "proptest",
  "serde",

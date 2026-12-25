@@ -44,6 +44,8 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(list_collections, create_collection))
         .routes(routes!(set_collection_products))
         .routes(routes!(list_locations, create_location))
+        .routes(routes!(update_location, delete_location))
+        .routes(routes!(list_stock))
         .routes(routes!(get_inventory, set_inventory))
         .routes(routes!(adjust_inventory))
         .routes(routes!(list_customers))
@@ -708,6 +710,51 @@ async fn create_location(
     Ok((StatusCode::CREATED, Json(l)))
 }
 
+/// Rename, close, reopen or make default. 409 when that would close the default location.
+#[utoipa::path(patch, path = "/locations/{id}", tag = "admin", security(("bearer" = [])), request_body = inventory::LocationPatch,
+    responses((status = 200, body = inventory::Location), (status = 404), (status = 409), (status = 422)))]
+async fn update_location(
+    State(st): State<AppState>,
+    s: Staff,
+    Path(id): Path<Uuid>,
+    Body(b): Body<inventory::LocationPatch>,
+) -> R<inventory::Location> {
+    s.require(Role::Admin)?;
+    let mut t = staff_tx(&st, &s).await?;
+    let l = inventory::update_location(&mut t, id, &b).await?;
+    commit(t).await?;
+    Ok(Json(l))
+}
+
+/// Delete an empty location. 409 for the default one, or while it holds or owes stock.
+#[utoipa::path(delete, path = "/locations/{id}", tag = "admin", security(("bearer" = [])),
+    responses((status = 204), (status = 404), (status = 409)))]
+async fn delete_location(
+    State(st): State<AppState>,
+    s: Staff,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, Error> {
+    s.require(Role::Admin)?;
+    let mut t = staff_tx(&st, &s).await?;
+    inventory::delete_location(&mut t, id).await?;
+    commit(t).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Stock of every variant, by product title; `max_available` finds what runs low.
+#[utoipa::path(get, path = "/inventory", tag = "admin", security(("bearer" = [])), params(inventory::StockQuery),
+    responses((status = 200, body = inventory::StockPage)))]
+async fn list_stock(
+    State(st): State<AppState>,
+    s: Staff,
+    Query(q): Query<inventory::StockQuery>,
+) -> R<inventory::StockPage> {
+    let mut t = staff_tx(&st, &s).await?;
+    let p = inventory::stock(&mut t, &q).await?;
+    commit(t).await?;
+    Ok(Json(p))
+}
+
 #[derive(Serialize, ToSchema)]
 pub struct InventoryView {
     pub levels: Vec<inventory::Level>,
@@ -736,6 +783,8 @@ pub struct SetInventory {
     /// Defaults to the shop's default location.
     pub location_id: Option<Uuid>,
     pub available: i32,
+    /// Why, for the history.
+    pub reference: Option<String>,
 }
 
 #[utoipa::path(put, path = "/variants/{id}/inventory", tag = "admin", security(("bearer" = [])), request_body = SetInventory,
@@ -752,7 +801,15 @@ async fn set_inventory(
         Some(l) => l,
         None => inventory::default_location(&mut t).await?,
     };
-    let l = inventory::set_available(&mut t, s.shop_id, id, loc, b.available).await?;
+    let l = inventory::set_available(
+        &mut t,
+        s.shop_id,
+        id,
+        loc,
+        b.available,
+        b.reference.as_deref(),
+    )
+    .await?;
     commit(t).await?;
     Ok(Json(l))
 }

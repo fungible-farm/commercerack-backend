@@ -68,6 +68,10 @@ pub struct Product {
     pub vendor: String,
     pub product_type: String,
     pub tags: Vec<String>,
+    /// Page title for search engines; empty = use `title`.
+    pub seo_title: String,
+    /// Meta description for search engines; empty = use `description`.
+    pub seo_description: String,
     pub options: Vec<ProductOption>,
     pub variants: Vec<Variant>,
     /// Images, by position (`POST /admin/api/v1/products/{id}/media`).
@@ -132,6 +136,12 @@ pub struct ProductInput {
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
+    #[validate(length(max = 255))]
+    pub seo_title: String,
+    #[serde(default)]
+    #[validate(length(max = 1024))]
+    pub seo_description: String,
+    #[serde(default)]
     #[validate(length(max = 3), nested)]
     pub options: Vec<OptionInput>,
     #[validate(length(min = 1, max = 100), nested)]
@@ -149,12 +159,19 @@ pub struct ProductPatch {
     pub vendor: Option<String>,
     pub product_type: Option<String>,
     pub tags: Option<Vec<String>>,
+    #[validate(length(max = 255))]
+    pub seo_title: Option<String>,
+    #[validate(length(max = 1024))]
+    pub seo_description: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Validate, ToSchema)]
 pub struct VariantPatch {
     pub title: Option<String>,
+    /// `""` clears it.
+    #[validate(length(max = 128))]
     pub sku: Option<String>,
+    /// `""` clears it.
     pub barcode: Option<String>,
     #[validate(range(min = 0))]
     pub price_minor: Option<i64>,
@@ -163,6 +180,8 @@ pub struct VariantPatch {
     pub compare_at_minor: Option<i64>,
     #[validate(range(min = 0))]
     pub weight_g: Option<i32>,
+    pub track_inventory: Option<bool>,
+    pub allow_backorder: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow, ToSchema)]
