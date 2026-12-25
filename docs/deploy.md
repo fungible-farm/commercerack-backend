@@ -62,6 +62,7 @@ Config = defaults ← `CRK_*` env (figment). Stripe and PayPal vars are **unpref
 | `CRK_MEDIA_PUBLIC_URL` | `/media` | serve | CDN/bucket URL; stored per upload (changing it needs a backfill) |
 | `CRK_MEDIA_MAX_BYTES` / `CRK_MEDIA_THUMB_PX` | 10 MiB / 400 | serve | |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `AWS_ENDPOINT`, `AWS_ALLOW_HTTP` | – | serve | object_store S3; 🚩 secrets. `AWS_ALLOW_HTTP` only for in-cluster MinIO |
+| `CRK_MEDIA_AWS_*` (the same names) | – | serve, lambda | S3 settings of the media bucket alone; when any is set, plain `AWS_*` is ignored. Needed on Lambda, where `AWS_*` is the function's role, for a bucket elsewhere such as R2 (`CRK_MEDIA_AWS_ENDPOINT=https://<account>.r2.cloudflarestorage.com`, `CRK_MEDIA_AWS_REGION=auto`) |
 | `CRK_SMTP_URL` | `smtp://localhost:1025` | worker | `smtps://user:pass@host:465`, `smtp://…`, `file:///dir`, `stub:`. 🚩 secret when it carries credentials |
 | `CRK_MAIL_FROM` | `orders@localhost` | worker | envelope sender; SPF/DKIM for its domain = operator |
 | `CRK_WORKER_POLL_MS` | 1000 | worker | |
