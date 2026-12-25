@@ -160,7 +160,7 @@ fn phone(p: Option<&str>) -> Option<&str> {
 }
 
 /// Fields staff may change; absent = unchanged.
-#[derive(Debug, Clone, Default, Deserialize, Validate, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Validate, ToSchema)]
 pub struct CustomerPatch {
     /// Not for customers with a login: they sign in with it. Placed orders keep their own email.
     #[validate(email)]

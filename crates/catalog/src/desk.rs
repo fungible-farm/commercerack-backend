@@ -127,7 +127,7 @@ pub async fn facets(tx: &mut Tx) -> Result<ProductFacets, Error> {
 
 // ------------------------------------------------------------------ options and variants
 
-#[derive(Debug, Clone, Serialize, Deserialize, Validate, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Validate, ToSchema)]
 pub struct GridVariant {
     /// The variant this row changes; without it the row is a new variant.
     pub id: Option<Uuid>,
@@ -235,20 +235,26 @@ async fn lock_product(tx: &mut Tx, id: Uuid) -> Result<(), Error> {
 
 // ------------------------------------------------------------------ duplicate
 
+/// `(tracked, allow_backorder)` of every variant of these products.
+pub async fn tracking(
+    tx: &mut Tx,
+    products: &[Uuid],
+) -> Result<HashMap<Uuid, (bool, bool)>, Error> {
+    let rows: Vec<(Uuid, bool, bool)> = sqlx::query_as(
+        "SELECT i.variant_id, i.tracked, i.allow_backorder FROM inventory_items i JOIN variants v ON v.id = i.variant_id WHERE v.product_id = ANY($1)",
+    )
+    .bind(products)
+    .fetch_all(&mut **tx)
+    .await
+    .db()?;
+    Ok(rows.into_iter().map(|(v, t, b)| (v, (t, b))).collect())
+}
+
 /// A copy of a product as input for [`repo::create_product`]: a draft with a free handle, no SKUs or
 /// barcodes (they name one article) and no stock.
 pub async fn copy_of(tx: &mut Tx, currency: Currency, id: Uuid) -> Result<ProductInput, Error> {
     let p = repo::get_product(tx, currency, id).await?;
-    let tracking: HashMap<Uuid, (bool, bool)> = sqlx::query_as::<_, (Uuid, bool, bool)>(
-        "SELECT i.variant_id, i.tracked, i.allow_backorder FROM inventory_items i JOIN variants v ON v.id = i.variant_id WHERE v.product_id = $1",
-    )
-    .bind(id)
-    .fetch_all(&mut **tx)
-    .await
-    .db()?
-    .into_iter()
-    .map(|(v, t, b)| (v, (t, b)))
-    .collect();
+    let tracking = tracking(tx, &[id]).await?;
     let title: String = p.title.chars().take(248).collect();
     let short: String = p.handle.chars().take(240).collect();
     let base = format!("{short}-copy");

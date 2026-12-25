@@ -26,7 +26,7 @@ One image, five subcommands (`ENTRYPOINT commercerack`):
 | Command | Role | Replicas |
 |---|---|---|
 | `serve` (default) | HTTP API on `CRK_BIND` (image default `0.0.0.0:8080`) | N, stateless except in-process rate limits |
-| `worker` | outbox relay → apalis queue → email; unpaid-order expiry; payments sweep (if Stripe or PayPal is configured) | 1+ (`SKIP LOCKED`, at-least-once) |
+| `worker` | outbox relay → apalis queue → email; unpaid-order expiry; payments sweep (if Stripe or PayPal is configured); confirmed CSV imports | 1+ (`SKIP LOCKED`, at-least-once) |
 | `migrate` | apply migrations, exit | one-shot per release |
 | `bootstrap --if-missing --handle … --domain … --owner-email …` | create shop + owner (`CRK_OWNER_PASSWORD`) | one-shot per shop |
 | `openapi` | print OpenAPI JSON, no DB | CI / client generation |

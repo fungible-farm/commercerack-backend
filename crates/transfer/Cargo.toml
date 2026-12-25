@@ -1,0 +1,26 @@
+[package]
+name = "commercerack-transfer"
+description = "CSV export and resumable CSV import of products, stock, customers and orders"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+commercerack-catalog.workspace = true
+commercerack-core.workspace = true
+commercerack-customer.workspace = true
+commercerack-db.workspace = true
+commercerack-inventory.workspace = true
+commercerack-order.workspace = true
+commercerack-rules = { workspace = true, features = ["openapi"] }
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tracing.workspace = true
+utoipa.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

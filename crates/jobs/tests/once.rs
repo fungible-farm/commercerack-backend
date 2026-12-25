@@ -86,6 +86,20 @@ async fn jobs(pool: &PgPool) -> Vec<(String, i32)> {
         .expect("jobs")
 }
 
+/// A confirmed import of one customer.
+async fn running_import(pool: &PgPool, shop: Uuid) {
+    sqlx::query(
+        "WITH i AS (INSERT INTO imports (id, shop_id, dataset, file_name, author, status, rows, units) \
+           VALUES (gen_random_uuid(), $1, 'customers', 'a.csv', 'owner', 'running', 1, 1) RETURNING id) \
+         INSERT INTO import_rows (shop_id, import_id, n, line, data) \
+           SELECT $1, id, 1, 2, '{\"kind\": \"customer\", \"email\": \"ada@x.test\"}' FROM i",
+    )
+    .bind(shop)
+    .execute(pool)
+    .await
+    .expect("import");
+}
+
 async fn expired_session(pool: &PgPool, shop: Uuid) {
     sqlx::query(
         "INSERT INTO sessions (token_hash, shop_id, kind, subject_id, expires_at) \
@@ -111,6 +125,7 @@ async fn one_pass_does_everything(_: PgPoolOptions, db: PgConnectOptions) {
     let shop = shop(&pool).await;
     let order = stale_order(&pool, shop).await;
     expired_session(&pool, shop).await;
+    running_import(&pool, shop).await;
     emit(&pool, shop, &[Topic::OrderCreated, Topic::OrderPaid]).await;
     let sweeps = Sweeps {
         pending_ttl: Some(Duration::from_mins(30)),
@@ -125,6 +140,7 @@ async fn one_pass_does_everything(_: PgPoolOptions, db: PgConnectOptions) {
             relayed: 3, // + order.cancelled from the expiry, which sends no mail
             mail: MailReport { sent: 2, failed: 0 },
             sessions: 1,
+            imports: 1,
             ..PassReport::default()
         }
     );

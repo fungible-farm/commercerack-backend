@@ -171,6 +171,35 @@ queue. ⚠️ It cannot reach database backups, emails already sent, logs, unpar
 records. A registered customer and a guest with the same email are two records: erase both. The API's login role needs
 `USAGE` on schema `apalis` and `SELECT, DELETE` on `apalis.jobs` (it has them when it also runs the worker).
 
+### Reports (admin)
+
+`crates/report`. Any role. Days are those of the shop's time zone; `from` and `to` are both included (or `days` up to `to`;
+default: the last 30). An order counts on the day it was placed, with everything refunded on it since; cancelled orders do not count. So
+the totals are the sums of the orders behind them, and a refund today changes the day of its order.
+
+- `GET /reports/sales?from=&to=&days=&by=day|week|month`: a row per period, `total`, `previous` (as many days before), `waiting`
+  (open orders to ship, partly shipped, unpaid, to capture; variants out of stock; now). Up to 3,660 days, 400 by day.
+- `GET /reports/products?from=&to=&days=`: per variant as sold, before order discounts, shipping and tax.
+- `GET /reports/stock?days=30`: units, value at today's price, days left at the pace of the past `days`.
+- `GET /reports/discounts?from=&to=&days=`: per code that still exists.
+
+### CSV files (admin)
+
+`crates/transfer`; columns, cell formats and row checks in `commercerack_rules::sheet`, which the admin also runs in the
+browser. Data sets: `products` (a row per variant), `stock` (a row per variant and location), `customers`, `orders`.
+
+- `POST /exports/{dataset}?after=`: `{csv, next}`. Join the pages. Nothing is stored; the start of an export is audited.
+- `POST /imports` `{dataset, file_name, csv}`: checks the file (4 MB, 20,000 rows) and changes nothing. `errors` has line,
+  column and message, never the cell. Unconfirmed files are dropped after a day.
+- `POST /imports/{id}/run`: confirms it and applies the next 100 rows or products. Call it until `status` is `done`; the
+  worker goes on when nobody does (10 s per `worker --once` pass). Rows with a problem are skipped.
+- `GET /imports` (the newest 50), `GET /imports/{id}`.
+
+A column that is left out keeps its values, an empty cell empties them. Nothing is ever deleted by an import. Text cells that
+a spreadsheet would run as a formula are written with a leading `'`, which an import removes. `stock` sets counts, so a file
+exported before a sale puts the sold units back. `orders` only reads `number`, `tracking`, `carrier`: a new tracking number ships
+what is left and emails the customer.
+
 ### Settings (admin)
 
 Reads and writes need admin; domains, owner.

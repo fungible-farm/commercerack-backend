@@ -7,6 +7,9 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+commercerack-rules = { workspace = true, features = ["openapi"] }
+commercerack-report.workspace = true
+commercerack-transfer.workspace = true
 commercerack-core = { workspace = true, features = ["http"] }
 commercerack-db.workspace = true
 commercerack-auth.workspace = true
@@ -41,7 +44,6 @@ governor.workspace = true
 hashlink.workspace = true
 
 [dev-dependencies]
-commercerack-rules.workspace = true
 rustls.workspace = true
 commercerack-jobs.workspace = true
 form_urlencoded.workspace = true

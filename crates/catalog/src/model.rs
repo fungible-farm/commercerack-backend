@@ -88,7 +88,7 @@ pub struct OptionInput {
     pub values: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Validate, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Validate, ToSchema)]
 pub struct VariantInput {
     #[validate(length(max = 255))]
     pub title: Option<String>,
@@ -148,7 +148,7 @@ pub struct ProductInput {
     pub variants: Vec<VariantInput>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Validate, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Validate, ToSchema)]
 pub struct ProductPatch {
     #[validate(length(min = 1, max = 255))]
     pub handle: Option<String>,
