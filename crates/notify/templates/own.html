@@ -1,0 +1,1 @@
+{% extends "layout.html" %}{% block body %}{% for p in paragraphs %}<p>{% for line in p %}{{ line }}{% if not loop.last %}<br>{% endif %}{% endfor %}</p>{% endfor %}{% endblock %}

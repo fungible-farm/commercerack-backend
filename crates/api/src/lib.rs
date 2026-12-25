@@ -10,6 +10,7 @@
 pub mod admin;
 pub mod admin_media;
 pub mod admin_promo;
+pub mod admin_settings;
 pub mod admin_shipping;
 pub mod bootstrap;
 pub mod extract;
@@ -40,6 +41,8 @@ pub struct AppState {
     pub entra: Option<Arc<commercerack_auth::entra::Entra>>,
     /// Refunds and captures; [`app_with`] adds the payment providers.
     pub desk: commercerack_payments::desk::Desk,
+    /// How the payment providers are set up; [`app_with`] fills it in.
+    pub payments: Vec<commercerack_payments::config::ProviderStatus>,
 }
 
 impl AppState {
@@ -51,6 +54,7 @@ impl AppState {
         let media = commercerack_media::Store::from_url(&cfg.media_store)?;
         Ok(Self {
             desk: commercerack_payments::desk::Desk::new(pool.clone(), None, None),
+            payments: commercerack_payments::Config::default().status(),
             pool,
             limits: Arc::new(limit::Limits::new(&cfg)),
             cfg: Arc::new(cfg),
@@ -146,7 +150,8 @@ pub fn api() -> (Router<AppState>, utoipa::openapi::OpenApi) {
             admin::routes()
                 .merge(admin_shipping::routes())
                 .merge(admin_media::routes())
-                .merge(admin_promo::routes()),
+                .merge(admin_promo::routes())
+                .merge(admin_settings::routes()),
         )
         .nest("/storefront/api/v1", storefront::routes())
         .split_for_parts();
@@ -179,6 +184,7 @@ pub fn app_with(
     let (mut router, spec) = api();
     if let Some(p) = payments {
         state.desk = p.desk();
+        state.payments = p.status();
         let p = p.with_oidc(Option::<commercerack_auth::OidcBearer>::from_ref(&state));
         let (pay, _) = commercerack_payments::storefront_routes(p.clone()).split_for_parts();
         router = router

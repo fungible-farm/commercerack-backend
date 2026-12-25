@@ -1,17 +1,12 @@
 //! commercerack-shipping: zones (countries, optional provinces) + rates, and the pure `quote` function.
 //!
-//! Rules:
-//! - A zone matches when the destination country is in `countries` and either `provinces` is empty
-//!   or contains the destination province. Province-specific zones win: if any matches, country-wide
-//!   zones are ignored (e.g. "Hawaii + Alaska" overrides "US").
-//! - `flat` rates always apply. `weight` (grams) and `price` (subtotal, minor units) rates apply when
-//!   `min_value <= x < max_value` (min inclusive, max exclusive, `max_value = null` → unbounded).
-//! - `free_over_minor`: subtotal ≥ threshold → the rate is quoted at 0.
-//! - Quotes are sorted by price, then name.
+//! The rules are in `commercerack_rules::quote`, shared with the browser.
 
 pub mod repo;
 
-use commercerack_core::{Money, normalize_region};
+use commercerack_core::Money;
+use commercerack_rules::quote as rules;
+pub use commercerack_rules::quote::RateKind;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -24,38 +19,6 @@ pub struct Zone {
     pub countries: Vec<String>,
     /// Province/state codes; empty = the whole country.
     pub provinces: Vec<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum RateKind {
-    /// Always applies; bounds ignored.
-    Flat,
-    /// Bounds are cart weight in grams.
-    Weight,
-    /// Bounds are cart subtotal in minor units.
-    Price,
-}
-
-impl RateKind {
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Flat => "flat",
-            Self::Weight => "weight",
-            Self::Price => "price",
-        }
-    }
-
-    #[must_use]
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "flat" => Some(Self::Flat),
-            "weight" => Some(Self::Weight),
-            "price" => Some(Self::Price),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -91,59 +54,44 @@ pub struct RateQuote {
     pub price: Money,
 }
 
-fn zone_matches(z: &Zone, country: &str, province: &str, with_provinces: bool) -> bool {
-    z.countries.iter().any(|c| c.eq_ignore_ascii_case(country))
-        && if with_provinces {
-            !z.provinces.is_empty()
-                && !province.is_empty()
-                && z.provinces.iter().any(|p| normalize_region(p) == province)
-        } else {
-            z.provinces.is_empty()
-        }
-}
-
-fn rate_applies(r: &Rate, s: &CartSummary) -> bool {
-    let x = match r.kind {
-        RateKind::Flat => return true,
-        RateKind::Weight => s.weight_g,
-        RateKind::Price => s.subtotal.amount_minor,
-    };
-    x >= r.min_value && r.max_value.is_none_or(|m| x < m)
-}
-
 /// Rates available for `s`, cheapest first. No matching zone → empty.
 #[must_use]
 pub fn quote(s: &CartSummary, zones: &[Zone], rates: &[Rate]) -> Vec<RateQuote> {
-    let country = s.country.trim();
-    let province = normalize_region(&s.province);
-    let pick = |with_provinces| -> Vec<Uuid> {
-        zones
-            .iter()
-            .filter(|z| zone_matches(z, country, &province, with_provinces))
-            .map(|z| z.id)
-            .collect()
-    };
-    let mut ids = pick(true);
-    if ids.is_empty() {
-        ids = pick(false);
-    }
-    let currency = s.subtotal.currency;
-    let mut out: Vec<RateQuote> = rates
+    let zones: Vec<rules::Zone<Uuid>> = zones
         .iter()
-        .filter(|r| ids.contains(&r.zone_id) && rate_applies(r, s))
-        .map(|r| {
-            let free = r
-                .free_over_minor
-                .is_some_and(|t| s.subtotal.amount_minor >= t);
-            RateQuote {
-                rate_id: r.id,
-                name: r.name.clone(),
-                price: Money::new(if free { 0 } else { r.price_minor }, currency),
-            }
+        .map(|z| rules::Zone {
+            id: z.id,
+            countries: z.countries.clone(),
+            provinces: z.provinces.clone(),
         })
         .collect();
-    out.sort_by(|a, b| (a.price.amount_minor, &a.name).cmp(&(b.price.amount_minor, &b.name)));
-    out
+    let rates: Vec<rules::Rate<Uuid>> = rates
+        .iter()
+        .map(|r| rules::Rate {
+            id: r.id,
+            zone_id: r.zone_id,
+            name: r.name.clone(),
+            kind: r.kind,
+            min_value: r.min_value,
+            max_value: r.max_value,
+            price_minor: r.price_minor,
+            free_over_minor: r.free_over_minor,
+        })
+        .collect();
+    let basket = rules::Basket {
+        subtotal_minor: s.subtotal.amount_minor,
+        weight_g: s.weight_g,
+        country: s.country.clone(),
+        province: s.province.clone(),
+    };
+    rules::shipping(&basket, &zones, &rates)
+        .into_iter()
+        .map(|q| RateQuote {
+            rate_id: q.rate_id,
+            name: q.name,
+            price: Money::new(q.price_minor, s.subtotal.currency),
+        })
+        .collect()
 }
 
 #[cfg(test)]

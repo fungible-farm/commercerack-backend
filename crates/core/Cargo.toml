@@ -10,6 +10,7 @@ rust-version.workspace = true
 http = ["dep:axum", "dep:serde_json", "dep:tracing"]
 
 [dependencies]
+commercerack-rules.workspace = true
 axum = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }

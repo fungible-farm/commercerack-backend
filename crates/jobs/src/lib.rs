@@ -27,7 +27,8 @@ use std::time::Duration;
 use apalis::prelude::{BoxDynError, Data, TaskBuilder, WorkerBuilder};
 use apalis_postgres::{PgTask, PostgresStorage};
 use commercerack_events::{self as events, OutboxEvent, Topic};
-use commercerack_notify::{Mailer, render};
+use commercerack_notify::render::template_for;
+use commercerack_notify::{Mailer, Wording, render, render_with};
 use commercerack_payments::sweep::{SweepReport, Sweeper};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -123,13 +124,39 @@ pub async fn deliver(deps: &Deps, e: &OutboxEvent) -> Result<bool, JobsError> {
     let Some(topic) = Topic::parse(&e.topic) else {
         return Ok(false);
     };
-    let shop: String = sqlx::query_scalar("SELECT name FROM shops WHERE id = $1")
-        .bind(e.shop_id)
-        .fetch_one(&deps.pool)
-        .await?;
-    let Some(mail) = render(topic, &shop, &e.payload)? else {
+    let Some(name) = template_for(topic) else {
         return Ok(false);
     };
+    let mut tx = commercerack_db::tenant_tx(&deps.pool, e.shop_id).await?;
+    let (shop, reply_to, subject, message): (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT s.name, s.contact_email::text, t.subject, t.message FROM shops s \
+             LEFT JOIN email_templates t ON t.shop_id = s.id AND t.name = $2 WHERE s.id = $1",
+    )
+    .bind(e.shop_id)
+    .bind(name)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let own = subject
+        .zip(message)
+        .map(|(subject, message)| Wording { subject, message });
+    let mail = match own {
+        // if the shop's own wording fails, the customer gets the built-in one rather than nothing
+        Some(own) => render_with(topic, &shop, &e.payload, Some(&own)).or_else(|err| {
+            tracing::warn!(shop_id = %e.shop_id, template = name, error = %err, "own email wording failed");
+            render(topic, &shop, &e.payload)
+        })?,
+        None => render(topic, &shop, &e.payload)?,
+    };
+    let Some(mut mail) = mail else {
+        return Ok(false);
+    };
+    mail.reply_to = reply_to;
     deps.mailer.send(&mail, &shop, &e.id.to_string()).await?;
     tracing::info!(event = %e.id, topic = e.topic, "notification sent");
     Ok(true)

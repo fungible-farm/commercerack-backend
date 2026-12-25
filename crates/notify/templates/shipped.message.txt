@@ -1,0 +1,3 @@
+{% if order.fulfillment_status == "partially_fulfilled" %}Part of order{% else %}Order{% endif %} #{{ order.number }} is on its way.{% if order.fulfillment_status == "partially_fulfilled" %} The rest follows separately.{% endif %}
+{% if tracking %}
+Tracking: {{ tracking }}{% endif %}

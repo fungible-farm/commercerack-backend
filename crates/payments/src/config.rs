@@ -30,6 +30,22 @@ pub struct Config {
     pub paypal_api_base: Option<String>,
 }
 
+/// How a payment provider is set up on this server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, utoipa::ToSchema)]
+#[allow(clippy::struct_excessive_bools)] // independent facts, shown one by one
+pub struct ProviderStatus {
+    /// `stripe` or `paypal`.
+    pub provider: String,
+    /// Keys are set, so customers can pay with it.
+    pub enabled: bool,
+    /// Real money; otherwise test mode.
+    pub live: bool,
+    /// The provider's confirmations are accepted. Without them paid orders stay unpaid.
+    pub webhook: bool,
+    /// Staff capture the money after the order; otherwise it is taken at checkout.
+    pub capture_later: bool,
+}
+
 /// 🚩 manual Debug: `{:?}` of Config (or anything embedding it, e.g. jobs::Sweeps) must never print secrets.
 impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -84,6 +100,28 @@ impl Config {
         self.paypal_env.as_deref() == Some("live")
     }
 
+    /// What is set up, without any secret.
+    #[must_use]
+    pub fn status(&self) -> Vec<ProviderStatus> {
+        let live = |key: &str| key.starts_with("sk_live_") || key.starts_with("rk_live_");
+        vec![
+            ProviderStatus {
+                provider: "stripe".into(),
+                enabled: self.stripe_enabled(),
+                live: live(&self.stripe_secret_key),
+                webhook: !self.stripe_webhook_secret.is_empty(),
+                capture_later: self.manual_capture(),
+            },
+            ProviderStatus {
+                provider: "paypal".into(),
+                enabled: self.paypal_enabled(),
+                live: self.paypal_live(),
+                webhook: !self.paypal_webhook_id.is_empty(),
+                capture_later: false,
+            },
+        ]
+    }
+
     /// REST base URL of the configured environment.
     #[must_use]
     pub fn paypal_base(&self) -> &str {
@@ -128,6 +166,48 @@ mod tests {
     use super::Config;
 
     type Break = fn(&mut Config);
+
+    #[test]
+    fn status_tells_live_from_test_without_secrets() {
+        let of = |f: Break| {
+            let mut c = Config::default();
+            f(&mut c);
+            let s = c.status();
+            assert_eq!([&*s[0].provider, &*s[1].provider], ["stripe", "paypal"]);
+            let bits = |i: usize| [s[i].enabled, s[i].live, s[i].webhook, s[i].capture_later];
+            (bits(0), bits(1))
+        };
+        let (off, on) = ([false; 4], [true, false, false, false]);
+        assert_eq!(of(|_| ()), (off, off));
+        assert_eq!(of(|c| c.stripe_secret_key = "sk_test_x".into()), (on, off));
+        for f in [
+            (|c| c.stripe_secret_key = "sk_live_x".into()) as Break,
+            |c| c.stripe_secret_key = "rk_live_x".into(),
+        ] {
+            assert_eq!(of(f), ([true, true, false, false], off));
+        }
+        assert_eq!(
+            of(|c| {
+                c.stripe_webhook_secret = "whsec_x".into();
+                c.payments_capture = Some("manual".into());
+            }),
+            ([false, false, true, true], off)
+        );
+        assert_eq!(
+            of(|c| {
+                c.paypal_client_id = "id".into();
+                c.paypal_client_secret = "x".into();
+            }),
+            (off, on)
+        );
+        assert_eq!(
+            of(|c| {
+                c.paypal_webhook_id = "WH".into();
+                c.paypal_env = Some("live".into());
+            }),
+            (off, [false, true, true, false])
+        );
+    }
 
     #[test]
     fn only_manual_means_manual_capture() {

@@ -56,7 +56,7 @@ test-db:
     @echo 'export DATABASE_URL=postgres://postgres@127.0.0.1:55432/postgres'
 
 # pure (no-I/O) sources under mutation test; DB code is proven by api-test instead
-mutants_files := "-f crates/core/src/money.rs -f crates/core/src/duration.rs -f crates/core/src/address.rs -f crates/core/src/email.rs -f crates/shipping/src/lib.rs -f crates/tax/src/lib.rs -f crates/rules/src/order.rs -f crates/rules/src/variants.rs -f crates/rules/src/price.rs -f crates/catalog/src/variants.rs -f crates/cart/src/pricing.rs -f crates/discount/src/lib.rs -f crates/giftcard/src/lib.rs -f crates/media/src/sniff.rs -f crates/media/src/image_ops.rs -f crates/notify/src/format.rs -f crates/notify/src/render.rs -f crates/payments/src/amount.rs -f crates/inventory/src/alloc.rs"
+mutants_files := "-f crates/core/src/money.rs -f crates/core/src/duration.rs -f crates/core/src/address.rs -f crates/core/src/email.rs -f crates/shipping/src/lib.rs -f crates/tax/src/lib.rs -f crates/rules/src/order.rs -f crates/rules/src/variants.rs -f crates/rules/src/price.rs -f crates/rules/src/quote.rs -f crates/catalog/src/variants.rs -f crates/cart/src/pricing.rs -f crates/discount/src/lib.rs -f crates/giftcard/src/lib.rs -f crates/media/src/sniff.rs -f crates/media/src/image_ops.rs -f crates/notify/src/format.rs -f crates/notify/src/render.rs -f crates/payments/src/amount.rs -f crates/inventory/src/alloc.rs"
 
 # mutation testing (cargo-mutants) of the pure crates; report in mutants.out/
 mutants *args:

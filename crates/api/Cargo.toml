@@ -19,6 +19,8 @@ commercerack-cart.workspace = true
 commercerack-order.workspace = true
 commercerack-payments.workspace = true
 commercerack-media.workspace = true
+commercerack-events.workspace = true
+commercerack-notify.workspace = true
 commercerack-discount.workspace = true
 commercerack-giftcard.workspace = true
 tokio.workspace = true
@@ -39,6 +41,7 @@ governor.workspace = true
 hashlink.workspace = true
 
 [dev-dependencies]
+commercerack-rules.workspace = true
 rustls.workspace = true
 commercerack-jobs.workspace = true
 form_urlencoded.workspace = true

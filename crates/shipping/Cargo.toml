@@ -9,6 +9,7 @@ rust-version.workspace = true
 [dependencies]
 commercerack-core.workspace = true
 commercerack-db.workspace = true
+commercerack-rules = { workspace = true, features = ["openapi"] }
 serde.workspace = true
 sqlx.workspace = true
 utoipa.workspace = true

@@ -1,0 +1,20 @@
+{
+  "number": 1001,
+  "email": "ada@example.com",
+  "currency": "USD",
+  "subtotal": {"amount_minor": 5000, "currency": "USD"},
+  "shipping": {"amount_minor": 1000, "currency": "USD"},
+  "tax": {"amount_minor": 600, "currency": "USD"},
+  "discount": {"amount_minor": 0, "currency": "USD"},
+  "total": {"amount_minor": 6600, "currency": "USD"},
+  "paid": {"amount_minor": 6600, "currency": "USD"},
+  "refunded": {"amount_minor": 0, "currency": "USD"},
+  "status": "open",
+  "financial_status": "paid",
+  "fulfillment_status": "fulfilled",
+  "shipping_address": {"first_name": "Ada", "last_name": "Lovelace", "company": "", "line1": "12 Example Street", "line2": "", "city": "Sampletown", "region": "", "postal_code": "1000", "country": "AU", "phone": ""},
+  "lines": [
+    {"title": "Sample product", "variant_title": "Small", "sku": "SAMPLE-S", "quantity": 2, "unit_price": {"amount_minor": 2500, "currency": "USD"}, "total": {"amount_minor": 5000, "currency": "USD"}}
+  ],
+  "events": [{"kind": "fulfilled", "data": {"tracking": "SAMPLE123456"}, "created_at": "2026-01-01T00:00:00Z"}]
+}
