@@ -253,7 +253,9 @@ pub async fn set_available(
         shop_id,
         item,
         location,
-        available - cur,
+        available
+            .checked_sub(cur)
+            .ok_or_else(|| Error::invalid("available out of range"))?,
         0,
         Reason::Correction,
         note,
