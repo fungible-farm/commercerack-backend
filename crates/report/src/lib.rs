@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
-/// Days in a report without `from`.
-const DEFAULT_DAYS: u64 = 30;
+/// Days in a report without `from` and `days`.
+const DEFAULT_DAYS: u16 = 30;
 /// Longest range, and longest range with a row per day.
 const MAX_DAYS: i64 = 3660;
 const MAX_DAILY: i64 = 400;
@@ -44,8 +44,10 @@ impl Period {
 
 #[derive(Debug, Clone, Default, Deserialize, IntoParams)]
 pub struct SalesQuery {
-    /// First day; by default 29 days before `to`.
+    /// First day.
     pub from: Option<NaiveDate>,
+    /// Without `from`: this many days up to `to`, default 30.
+    pub days: Option<u16>,
     /// Last day; by default today in the shop's time zone.
     pub to: Option<NaiveDate>,
     /// One row per `day` (default), `week` or `month`.
@@ -55,8 +57,10 @@ pub struct SalesQuery {
 
 #[derive(Debug, Clone, Default, Deserialize, IntoParams)]
 pub struct RangeQuery {
-    /// First day; by default 29 days before `to`.
+    /// First day.
     pub from: Option<NaiveDate>,
+    /// Without `from`: this many days up to `to`, default 30.
+    pub days: Option<u16>,
     /// Last day; by default today in the shop's time zone.
     pub to: Option<NaiveDate>,
 }
@@ -123,6 +127,7 @@ impl Range {
         tx: &mut Tx,
         from: Option<NaiveDate>,
         to: Option<NaiveDate>,
+        days: Option<u16>,
     ) -> Result<Self, Error> {
         let (today, timezone, currency): (NaiveDate, String, String) = sqlx::query_as(
             "SELECT (now() AT TIME ZONE timezone)::date, timezone, currency FROM shops \
@@ -132,7 +137,8 @@ impl Range {
         .await
         .db()?;
         let to = to.unwrap_or(today);
-        let from = from.unwrap_or(to - Days::new(DEFAULT_DAYS - 1));
+        let from =
+            from.unwrap_or(to + Days::new(1) - Days::new(days.unwrap_or(DEFAULT_DAYS).into()));
         let r = Self {
             from,
             to,
@@ -173,7 +179,7 @@ async fn sales_between(tx: &mut Tx, from: NaiveDate, to: NaiveDate) -> Result<Sa
 }
 
 pub async fn sales(tx: &mut Tx, q: &SalesQuery) -> Result<SalesReport, Error> {
-    let r = Range::new(tx, q.from, q.to).await?;
+    let r = Range::new(tx, q.from, q.to, q.days).await?;
     let by = q.by.unwrap_or_default();
     if by == Period::Day && r.days() > MAX_DAILY {
         return Err(Error::invalid(format!(
@@ -250,7 +256,7 @@ pub struct ProductReport {
 }
 
 pub async fn products(tx: &mut Tx, q: &RangeQuery) -> Result<ProductReport, Error> {
-    let r = Range::new(tx, q.from, q.to).await?;
+    let r = Range::new(tx, q.from, q.to, q.days).await?;
     let rows = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT (array_agg(p.id))[1] AS product_id, max(l.title) AS title, max(l.variant_title) AS variant_title, \
            max(l.sku) AS sku, count(DISTINCT o.id) AS orders, sum(l.quantity)::bigint AS quantity, \
@@ -316,7 +322,7 @@ pub async fn stock(tx: &mut Tx, q: &StockReportQuery) -> Result<StockReport, Err
     if !(1..=365).contains(&days) {
         return Err(Error::invalid("days: 1 to 365"));
     }
-    let r = Range::new(tx, None, None).await?;
+    let r = Range::new(tx, None, None, None).await?;
     let all = "SELECT v.id AS variant_id, p.id AS product_id, p.title AS product_title, v.title AS variant_title, v.sku, \
            a.available, greatest(a.available, 0) * v.price_minor AS value_minor \
          FROM variants v JOIN products p ON p.id = v.product_id JOIN inventory_items i ON i.variant_id = v.id \
@@ -370,7 +376,7 @@ pub struct DiscountReport {
 }
 
 pub async fn discounts(tx: &mut Tx, q: &RangeQuery) -> Result<DiscountReport, Error> {
-    let r = Range::new(tx, q.from, q.to).await?;
+    let r = Range::new(tx, q.from, q.to, q.days).await?;
     let rows = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT d.code::text AS code, count(*) AS orders, sum(u.amount_minor)::bigint AS discount_minor, \
            sum(o.total_minor)::bigint AS total_minor \

@@ -173,15 +173,15 @@ records. A registered customer and a guest with the same email are two records: 
 
 ### Reports (admin)
 
-`crates/report`. Any role. Days are those of the shop's time zone; `from` and `to` are both included (default: the last 30
-days). An order counts on the day it was placed, with everything refunded on it since; cancelled orders do not count. So
+`crates/report`. Any role. Days are those of the shop's time zone; `from` and `to` are both included (or `days` up to `to`;
+default: the last 30). An order counts on the day it was placed, with everything refunded on it since; cancelled orders do not count. So
 the totals are the sums of the orders behind them, and a refund today changes the day of its order.
 
-- `GET /reports/sales?from=&to=&by=day|week|month`: a row per period, `total`, `previous` (as many days before), `waiting`
+- `GET /reports/sales?from=&to=&days=&by=day|week|month`: a row per period, `total`, `previous` (as many days before), `waiting`
   (to ship, unpaid, out of stock, now). Up to 3,660 days, 400 by day.
-- `GET /reports/products?from=&to=`: per variant as sold, before order discounts, shipping and tax.
+- `GET /reports/products?from=&to=&days=`: per variant as sold, before order discounts, shipping and tax.
 - `GET /reports/stock?days=30`: units, value at today's price, days left at the pace of the past `days`.
-- `GET /reports/discounts?from=&to=`: per code that still exists.
+- `GET /reports/discounts?from=&to=&days=`: per code that still exists.
 
 ### CSV files (admin)
 

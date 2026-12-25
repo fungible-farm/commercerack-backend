@@ -268,6 +268,12 @@ async fn report_ranges(pool: PgPool) {
         (&r["from"], &r["to"])
     );
 
+    let week = t.get("/reports/sales?to=2026-03-07&days=7").await;
+    assert_eq!(week["from"], "2026-03-01");
+    let own = t.get("/reports/sales?from=2026-03-02&to=2026-03-07&days=7");
+    assert_eq!(own.await["from"], "2026-03-02", "from wins");
+    t.send(BAD, "GET", "/reports/sales?days=0", None).await;
+
     let days = |n: usize, want| {
         let t = &t;
         async move {
