@@ -38,6 +38,8 @@ pub struct AppState {
     pub oidc: Arc<commercerack_auth::oidc::Registry>,
     /// Staff SSO (Microsoft Entra ID); `None` → Entra login off.
     pub entra: Option<Arc<commercerack_auth::entra::Entra>>,
+    /// Refunds and captures; [`app_with`] adds the payment providers.
+    pub desk: commercerack_payments::desk::Desk,
 }
 
 impl AppState {
@@ -48,6 +50,7 @@ impl AppState {
     pub fn new(pool: PgPool, cfg: Config) -> Result<Self, commercerack_media::store::StoreError> {
         let media = commercerack_media::Store::from_url(&cfg.media_store)?;
         Ok(Self {
+            desk: commercerack_payments::desk::Desk::new(pool.clone(), None, None),
             pool,
             limits: Arc::new(limit::Limits::new(&cfg)),
             cfg: Arc::new(cfg),
@@ -169,9 +172,13 @@ pub fn app(state: AppState) -> Router {
 }
 
 /// `app` plus payments (`PAYMENTS_PREFIX` + `/webhooks/{stripe,paypal}`) when `payments` is set.
-pub fn app_with(state: AppState, payments: Option<commercerack_payments::PaymentsState>) -> Router {
+pub fn app_with(
+    mut state: AppState,
+    payments: Option<commercerack_payments::PaymentsState>,
+) -> Router {
     let (mut router, spec) = api();
     if let Some(p) = payments {
+        state.desk = p.desk();
         let p = p.with_oidc(Option::<commercerack_auth::OidcBearer>::from_ref(&state));
         let (pay, _) = commercerack_payments::storefront_routes(p.clone()).split_for_parts();
         router = router

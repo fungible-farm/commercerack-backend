@@ -7,9 +7,11 @@ use commercerack_auth::{Role, Staff, audit, token};
 use commercerack_catalog::{self as catalog, repo};
 use commercerack_core::{Currency, Error, money::parse_currency};
 use commercerack_customer as customer;
-use commercerack_db::DbResultExt;
+use commercerack_db::{DbResultExt, Tx};
 use commercerack_inventory as inventory;
 use commercerack_order as order;
+use commercerack_order::desk::{OrderEmail, OrderPatch, Shipment, StaffOrder, StaffOrderQuery};
+use commercerack_payments::desk::{self as payments, MoneySide, NewRefund};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
@@ -47,7 +49,12 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(list_customers))
         .routes(routes!(get_customer))
         .routes(routes!(list_orders))
-        .routes(routes!(get_order))
+        .routes(routes!(get_order, update_order))
+        .routes(routes!(add_order_note))
+        .routes(routes!(ship_order))
+        .routes(routes!(refund_order))
+        .routes(routes!(capture_order))
+        .routes(routes!(resend_order_email))
         .routes(routes!(cancel_order))
         .routes(routes!(fulfill_order))
         .routes(routes!(record_transaction))
@@ -834,23 +841,154 @@ async fn get_customer(
 
 // ------------------------------------------------------------------ orders
 
-#[utoipa::path(get, path = "/orders", tag = "admin", security(("bearer" = [])), params(order::OrderQuery),
-    responses((status = 200, body = Vec<order::Order>)))]
+#[utoipa::path(get, path = "/orders", tag = "admin", security(("bearer" = [])), params(StaffOrderQuery),
+    responses((status = 200, body = Vec<StaffOrder>)))]
 async fn list_orders(
     State(st): State<AppState>,
     s: Staff,
-    Query(q): Query<order::OrderQuery>,
-) -> R<Vec<order::Order>> {
+    Query(q): Query<StaffOrderQuery>,
+) -> R<Vec<StaffOrder>> {
     let mut t = staff_tx(&st, &s).await?;
-    let o = order::list(&mut t, None, &q).await?;
+    let o = order::desk::search(&mut t, &q).await?;
     commit(t).await?;
     Ok(Json(o))
 }
 
-#[utoipa::path(get, path = "/orders/{id}", tag = "admin", security(("bearer" = [])), responses((status = 200, body = order::Order)))]
-async fn get_order(State(st): State<AppState>, s: Staff, Path(id): Path<Uuid>) -> R<order::Order> {
+/// Everything the order page shows.
+#[derive(Serialize, ToSchema)]
+pub struct OrderPage {
+    #[serde(flatten)]
+    pub order: StaffOrder,
+    #[serde(flatten)]
+    pub money: MoneySide,
+}
+
+/// The page after a change, in the tx of that change.
+async fn order_page(t: &mut Tx, id: Uuid) -> Result<OrderPage, Error> {
+    Ok(OrderPage {
+        order: order::desk::get(t, id).await?,
+        money: payments::money_side(t, id).await?,
+    })
+}
+
+#[utoipa::path(get, path = "/orders/{id}", tag = "admin", security(("bearer" = [])), responses((status = 200, body = OrderPage)))]
+async fn get_order(State(st): State<AppState>, s: Staff, Path(id): Path<Uuid>) -> R<OrderPage> {
     let mut t = staff_tx(&st, &s).await?;
-    let o = order::get(&mut t, id).await?;
+    let o = order_page(&mut t, id).await?;
+    commit(t).await?;
+    Ok(Json(o))
+}
+
+/// Change tags, email or shipping address.
+#[utoipa::path(patch, path = "/orders/{id}", tag = "admin", security(("bearer" = [])), request_body = OrderPatch,
+    responses((status = 200, body = OrderPage), (status = 409, description = "already shipped"), (status = 422)))]
+async fn update_order(
+    State(st): State<AppState>,
+    s: Staff,
+    Path(id): Path<Uuid>,
+    Body(b): Body<OrderPatch>,
+) -> R<OrderPage> {
+    s.require(Role::Staff)?;
+    let mut t = staff_tx(&st, &s).await?;
+    order::desk::patch(&mut t, s.shop_id, id, &b).await?;
+    let o = order_page(&mut t, id).await?;
+    commit(t).await?;
+    Ok(Json(o))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct NewNote {
+    /// 1 to 5000 characters. Never shown to the customer.
+    pub body: String,
+}
+
+#[utoipa::path(post, path = "/orders/{id}/notes", tag = "admin", security(("bearer" = [])), request_body = NewNote,
+    responses((status = 200, body = OrderPage), (status = 422)))]
+async fn add_order_note(
+    State(st): State<AppState>,
+    s: Staff,
+    Path(id): Path<Uuid>,
+    Body(b): Body<NewNote>,
+) -> R<OrderPage> {
+    s.require(Role::Staff)?;
+    let mut t = staff_tx(&st, &s).await?;
+    order::desk::add_note(&mut t, s.shop_id, id, &s.name, &b.body).await?;
+    let o = order_page(&mut t, id).await?;
+    commit(t).await?;
+    Ok(Json(o))
+}
+
+/// Ship some or all lines. Send your own `id`: a repeated request then ships once.
+#[utoipa::path(post, path = "/orders/{id}/fulfillments", tag = "admin", security(("bearer" = [])), request_body = Shipment,
+    responses((status = 200, body = OrderPage), (status = 409, description = "more than is left, or not open"), (status = 422)))]
+async fn ship_order(
+    State(st): State<AppState>,
+    s: Staff,
+    Path(id): Path<Uuid>,
+    Body(b): Body<Shipment>,
+) -> R<OrderPage> {
+    s.require(Role::Staff)?;
+    let mut t = staff_tx(&st, &s).await?;
+    order::desk::ship(&mut t, s.shop_id, id, &b).await?;
+    let o = order_page(&mut t, id).await?;
+    commit(t).await?;
+    Ok(Json(o))
+}
+
+/// Refund part or all of what was paid. The answer lists the refund as `succeeded`, `pending` (the provider
+/// did not confirm; retried automatically) or `failed` with the reason. Repeating the same `id` is safe.
+#[utoipa::path(post, path = "/orders/{id}/refunds", tag = "admin", security(("bearer" = [])), request_body = NewRefund,
+    responses((status = 200, body = OrderPage), (status = 409, description = "more than can be refunded"), (status = 422)))]
+async fn refund_order(
+    State(st): State<AppState>,
+    s: Staff,
+    Path(id): Path<Uuid>,
+    Body(b): Body<NewRefund>,
+) -> R<OrderPage> {
+    s.require(Role::Admin)?;
+    let mut t = staff_tx(&st, &s).await?;
+    payments::begin(&mut t, s.shop_id, id, &s.name, &b).await?;
+    commit(t).await?; // the pending row must survive whatever the provider call does
+    st.desk.finish(s.shop_id, b.id).await?;
+    let mut t = tx(&st, s.shop_id).await?;
+    let o = order_page(&mut t, id).await?;
+    commit(t).await?;
+    Ok(Json(o))
+}
+
+/// Take the money of an authorized card payment.
+#[utoipa::path(post, path = "/orders/{id}/capture", tag = "admin", security(("bearer" = [])),
+    responses((status = 200, body = OrderPage), (status = 409)))]
+async fn capture_order(State(st): State<AppState>, s: Staff, Path(id): Path<Uuid>) -> R<OrderPage> {
+    s.require(Role::Admin)?;
+    let mut t = staff_tx(&st, &s).await?;
+    order::get(&mut t, id).await?; // 404 before 409
+    commit(t).await?;
+    st.desk.capture(s.shop_id, id).await?;
+    let mut t = tx(&st, s.shop_id).await?;
+    let o = order_page(&mut t, id).await?;
+    commit(t).await?;
+    Ok(Json(o))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct ResendEmail {
+    pub email: OrderEmail,
+}
+
+/// Send the customer an email again.
+#[utoipa::path(post, path = "/orders/{id}/emails", tag = "admin", security(("bearer" = [])), request_body = ResendEmail,
+    responses((status = 200, body = OrderPage), (status = 409)))]
+async fn resend_order_email(
+    State(st): State<AppState>,
+    s: Staff,
+    Path(id): Path<Uuid>,
+    Body(b): Body<ResendEmail>,
+) -> R<OrderPage> {
+    s.require(Role::Staff)?;
+    let mut t = staff_tx(&st, &s).await?;
+    order::desk::resend(&mut t, s.shop_id, id, b.email).await?;
+    let o = order_page(&mut t, id).await?;
     commit(t).await?;
     Ok(Json(o))
 }
@@ -881,6 +1019,7 @@ pub struct FulfillOrder {
     pub tracking: Option<String>,
 }
 
+/// Ship everything that is left; `/fulfillments` ships single lines.
 #[utoipa::path(post, path = "/orders/{id}/fulfill", tag = "admin", security(("bearer" = [])), request_body = FulfillOrder,
     responses((status = 200, body = order::Order), (status = 409)))]
 async fn fulfill_order(
@@ -891,7 +1030,11 @@ async fn fulfill_order(
 ) -> R<order::Order> {
     s.require(Role::Staff)?;
     let mut t = staff_tx(&st, &s).await?;
-    let o = order::fulfill(&mut t, s.shop_id, id, b.tracking.as_deref()).await?;
+    let all = Shipment {
+        tracking: b.tracking,
+        ..Shipment::default()
+    };
+    let o = order::desk::ship(&mut t, s.shop_id, id, &all).await?;
     commit(t).await?;
     Ok(Json(o))
 }

@@ -119,6 +119,30 @@ A failed Stripe call is logged and retried on the next sweep. Tests: `cancelled_
 `capture_on_cancelled_or_paid_order_is_refunded`, `sweep_reconciles_open_intent_with_stripe`,
 `sweep_rechecks_open_intents_sparingly` (wiremock).
 
+### Refunds and captures by staff (order desk)
+
+`POST /admin/api/v1/orders/{id}/refunds {id, method, amount_minor, reason?, restock?}` (admin role):
+
+| `method` | money goes to | limit (`refundable` on the order) |
+|---|---|---|
+| `original` | the card (Stripe) or PayPal account that paid | captured by that payment − already returned − pending |
+| `gift_card` | the gift cards that paid | debited − credited |
+| `manual` | returned outside the system; recorded only | paid − refunded − pending |
+
+1. With the order row locked: check the limit (409) and commit a `pending` row in `refunds` under the caller's `id`.
+2. Call the provider with the idempotency key `crk-staff-refund-<id>`, outside any tx.
+3. `ledger::apply_event` moves the order; the provider's webhook for the same refund then finds nothing new. The row
+   becomes `succeeded` and `restock` (shipped items only) goes to the default location, once.
+
+A refusal makes the row `failed` with the provider's message. No clear answer (network, 5xx, PayPal `PENDING`) leaves
+it `pending`: it keeps holding its money, and the sweep repeats steps 2 and 3 with the same key. After 23 hours the
+row fails instead of being repeated, because Stripe forgets idempotency keys after 24 hours: check the provider's
+dashboard before refunding again. ⚠️ A refund that the bank bounces *after* Stripe accepted it is not reversed here.
+
+`POST /admin/api/v1/orders/{id}/capture` captures the authorized Stripe intent in full (key `crk-capture-<pi>`).
+Tests: `card_refund_reaches_stripe_once_and_never_exceeds_what_was_paid`,
+`unclear_refund_is_finished_later_and_a_refusal_is_shown`, `staff_refund_through_paypal`.
+
 **Unparseable events.** An event whose signature verifies but that the SDK cannot parse (API-version drift) is
 stored verbatim in `stripe_unparsed_events` (`attempts`, `error`, raw `payload`). If its type is one the ledger
 consumes (`payment_intent.*`, `charge.refunded`, `charge.dispute.*`) the webhook answers 500, so Stripe retries

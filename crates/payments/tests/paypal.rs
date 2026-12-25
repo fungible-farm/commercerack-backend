@@ -812,3 +812,90 @@ async fn each_provider_works_without_the_other(pool: PgPool) {
     assert_eq!(t.capture().await.0, StatusCode::NOT_FOUND);
     assert_eq!(t.hook("{}".into()).await.0, StatusCode::NOT_FOUND);
 }
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn staff_refund_through_paypal(pool: PgPool) {
+    use commercerack_payments::desk::{self, NewRefund, RefundMethod, RefundStatus};
+    let t = setup(pool).await;
+    t.create().await;
+    t.verified().await;
+    t.hook(event(
+        "WH-1",
+        "PAYMENT.CAPTURE.COMPLETED",
+        &capture(&t, "COMPLETED"),
+    ))
+    .await;
+    let n = NewRefund {
+        id: new_id(),
+        method: RefundMethod::Original,
+        amount_minor: 500,
+        reason: String::new(),
+        restock: vec![],
+    };
+    let route = format!("/v2/payments/captures/{CAP}/refund");
+    let mut waiting = refund("REF1", "5.00");
+    waiting["status"] = json!("PENDING");
+    // no answer, then "pending", then done: always the same request id
+    for res in [
+        ResponseTemplate::new(503),
+        ResponseTemplate::new(201).set_body_json(waiting),
+        ResponseTemplate::new(200).set_body_json(refund("REF1", "5.00")),
+    ] {
+        Mock::given(method("POST"))
+            .and(path(route.clone()))
+            .and(header(
+                "paypal-request-id",
+                format!("crk-staff-refund-{}", n.id),
+            ))
+            .and(body_partial_json(
+                json!({ "amount": { "currency_code": "AUD", "value": "5.00" } }),
+            ))
+            .respond_with(res)
+            .up_to_n_times(1)
+            .mount(&t.pp)
+            .await;
+    }
+    let desk = PaymentsState::new(t.pool.clone(), t.cfg.clone())
+        .expect("state")
+        .desk();
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        let mut tx = commercerack_db::tenant_tx(&t.pool, t.shop)
+            .await
+            .expect("tx");
+        desk::begin(&mut tx, t.shop, t.order, "ada", &n)
+            .await
+            .expect("begin");
+        tx.commit().await.expect("commit");
+        desk.finish(t.shop, n.id).await.expect("finish");
+        let mut tx = commercerack_db::tenant_tx(&t.pool, t.shop)
+            .await
+            .expect("tx");
+        let m = desk::money_side(&mut tx, t.order).await.expect("money");
+        assert_eq!(m.refunds.len(), 1);
+        assert_eq!(m.refundable.original.amount_minor, 1500, "held or gone");
+        seen.push((m.refunds[0].status, t.fin().await.2));
+    }
+    assert_eq!(
+        seen,
+        [
+            (RefundStatus::Pending, 0),
+            (RefundStatus::Pending, 0),
+            (RefundStatus::Succeeded, 500)
+        ]
+    );
+    // PayPal's webhook for the same refund changes nothing
+    t.stub_get(
+        format!("/v2/payments/captures/{CAP}"),
+        ResponseTemplate::new(200).set_body_json(capture(&t, "PARTIALLY_REFUNDED")),
+    )
+    .await;
+    t.hook(event(
+        "WH-2",
+        "PAYMENT.CAPTURE.REFUNDED",
+        &refund("REF1", "5.00"),
+    ))
+    .await;
+    assert_eq!(t.fin().await, ("partially_refunded".into(), 2000, 500));
+}

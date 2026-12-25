@@ -353,6 +353,35 @@ pub async fn fulfill(
     give_back(tx, shop_id, lines, reference, 0, Reason::Fulfilled).await
 }
 
+/// Returned goods: back to available at the default location.
+pub async fn restock(
+    tx: &mut Tx,
+    shop_id: Uuid,
+    lines: &[(Uuid, i32)],
+    reference: &str,
+) -> Result<(), Error> {
+    let stocked = stocked(tx, lines).await?;
+    if stocked.is_empty() {
+        return Ok(());
+    }
+    let loc = default_location(tx).await?;
+    for (_, item, qty) in stocked {
+        ensure_level(tx, shop_id, item, loc).await?;
+        adjust(
+            tx,
+            shop_id,
+            item,
+            loc,
+            qty,
+            0,
+            Reason::Restock,
+            Some(reference),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// `(variant, item, qty)` for lines whose variant has an inventory item, sorted by variant id.
 async fn stocked(tx: &mut Tx, lines: &[(Uuid, i32)]) -> Result<Vec<(Uuid, Uuid, i32)>, Error> {
     let mut sorted = lines.to_vec();

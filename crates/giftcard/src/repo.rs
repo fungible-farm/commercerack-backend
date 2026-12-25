@@ -286,6 +286,29 @@ pub async fn redeem(
 
 /// Credit back every gift card debit of an order not yet refunded; returns the total credited.
 pub async fn refund_order(tx: &mut Tx, shop_id: Uuid, order_id: Uuid) -> Result<i64, Error> {
+    refund_up_to(tx, shop_id, order_id, i64::MAX, "order cancelled").await
+}
+
+/// Gift card money of an order that has not gone back to a card.
+pub async fn refundable(tx: &mut Tx, order_id: Uuid) -> Result<i64, Error> {
+    sqlx::query_scalar(
+        "SELECT GREATEST(0, COALESCE(-sum(amount_minor), 0))::bigint FROM gift_card_transactions \
+         WHERE order_id = $1 AND kind IN ('redeem', 'refund')",
+    )
+    .bind(order_id)
+    .fetch_one(&mut **tx)
+    .await
+    .db()
+}
+
+/// Credit back at most `limit` of the order's gift card debits; returns the total credited.
+pub async fn refund_up_to(
+    tx: &mut Tx,
+    shop_id: Uuid,
+    order_id: Uuid,
+    limit: i64,
+    note: &str,
+) -> Result<i64, Error> {
     let net: Vec<(Uuid, i64)> = sqlx::query_as(
         "SELECT gift_card_id, -sum(amount_minor)::bigint FROM gift_card_transactions \
          WHERE order_id = $1 AND kind IN ('redeem', 'refund') GROUP BY gift_card_id HAVING sum(amount_minor) < 0 \
@@ -297,17 +320,12 @@ pub async fn refund_order(tx: &mut Tx, shop_id: Uuid, order_id: Uuid) -> Result<
     .db()?;
     let mut total = 0i64;
     for (card_id, owed) in net {
+        let owed = owed.min(limit - total);
+        if owed == 0 {
+            break;
+        }
         row(tx, card_id, true).await?;
-        ledger(
-            tx,
-            shop_id,
-            card_id,
-            "refund",
-            owed,
-            Some(order_id),
-            "order cancelled",
-        )
-        .await?;
+        ledger(tx, shop_id, card_id, "refund", owed, Some(order_id), note).await?;
         total = total.saturating_add(owed);
     }
     Ok(total)

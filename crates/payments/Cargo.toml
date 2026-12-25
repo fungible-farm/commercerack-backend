@@ -11,6 +11,9 @@ commercerack-core = { workspace = true, features = ["http"] }
 commercerack-db.workspace = true
 commercerack-auth.workspace = true
 commercerack-order.workspace = true
+commercerack-giftcard.workspace = true
+commercerack-inventory.workspace = true
+chrono.workspace = true
 commercerack-events.workspace = true
 async-stripe = { version = "1.0.0-rc.10", default-features = false, features = ["rustls-tls-native", "rustls-ring"] }
 async-stripe-core = { version = "1.0.0-rc.10", features = ["payment_intent", "refund"] }

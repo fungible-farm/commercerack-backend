@@ -11,6 +11,8 @@
 //!   `ledger::apply_event`) is refunded, once (idempotency key per intent + amount due), less what a
 //!   lost dispute already returned (`dispute_unapplied_minor`, review round 3 R3-1).
 //!
+//! Refunds staff started that got no answer are finished here too (`desk::Desk::finish_pending`).
+//!
 //! PayPal orders (`payment_intents.provider = 'paypal'`) go through the same three steps. One difference:
 //! an uncaptured PayPal order holds no money and has no cancel call, so it is only closed here (the capture
 //! route refuses it from then on, because the order is cancelled).
@@ -23,6 +25,7 @@
 //! `auto_refunded_minor` and never reach the order (`ledger::apply_event`, review round 2 F1).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use commercerack_core::Error;
 use commercerack_db::{DbResultExt, tenant_tx};
@@ -35,6 +38,7 @@ use stripe_core::refund::CreateRefund;
 use uuid::Uuid;
 
 use crate::Config;
+use crate::desk::Desk;
 use crate::ledger::Provider;
 use crate::paypal::{self, Amount, ApiError};
 use crate::status::{IntentStatus, Transition};
@@ -46,6 +50,8 @@ pub struct SweepReport {
     pub cancelled: usize,
     /// Refunds created.
     pub refunded: usize,
+    /// Refunds started by staff that were still without an answer and tried again.
+    pub staff_refunds: usize,
     /// Open intents checked with their provider (missed-webhook reconciliation).
     pub reconciled: usize,
 }
@@ -53,7 +59,8 @@ pub struct SweepReport {
 pub struct Sweeper {
     pool: PgPool,
     stripe: Option<Client>,
-    paypal: Option<paypal::Client>,
+    paypal: Option<Arc<paypal::Client>>,
+    desk: Desk,
 }
 
 struct Owed {
@@ -77,10 +84,13 @@ impl Sweeper {
     /// # Errors
     /// Invalid client configuration.
     pub fn new(pool: PgPool, cfg: &Config) -> Result<Self, Error> {
+        let stripe = crate::stripe_client(cfg)?;
+        let paypal = crate::paypal_client(cfg)?.map(Arc::new);
         Ok(Self {
+            desk: Desk::new(pool.clone(), stripe.clone(), paypal.clone()),
             pool,
-            stripe: crate::stripe_client(cfg)?,
-            paypal: crate::paypal_client(cfg)?,
+            stripe,
+            paypal,
         })
     }
 
@@ -96,6 +106,7 @@ impl Sweeper {
         let mut r = SweepReport::default();
         for shop in shops {
             r.reconciled += self.reconcile(shop).await?;
+            r.staff_refunds += self.desk.finish_pending(shop).await?;
             let mut tx = tenant_tx(&self.pool, shop).await.db()?;
             let open: Vec<(Uuid, String, Provider)> = sqlx::query_as(
                 "SELECT p.id, p.stripe_intent_id, p.provider FROM payment_intents p JOIN orders o ON o.id = p.order_id \

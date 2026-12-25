@@ -1,1 +1,1 @@
-{% extends "layout.html" %}{% block body %}<p>Order <b>#{{ order.number }}</b> is on its way.</p>{% if tracking %}<p>Tracking: <code>{{ tracking }}</code></p>{% endif %}{% endblock %}
+{% extends "layout.html" %}{% block body %}<p>{% if order.fulfillment_status == "partially_fulfilled" %}Part of order{% else %}Order{% endif %} <b>#{{ order.number }}</b> is on its way.{% if order.fulfillment_status == "partially_fulfilled" %} The rest follows separately.{% endif %}</p>{% if tracking %}<p>Tracking: <code>{{ tracking }}</code></p>{% endif %}{% endblock %}

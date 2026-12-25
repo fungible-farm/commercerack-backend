@@ -177,6 +177,23 @@ Financial states: `pending → authorized → partially_paid → paid → partia
 (`crates/rules/src/order.rs`, cases in `tests/fixtures/financial_transitions.json`). A capture that would make
 `paid > total` is rejected. Verification layers (proptest, mutants): `docs/verification.md`.
 
+### Order desk (admin)
+
+| call | role | does |
+|---|---|---|
+| `GET /orders?q=&tag=&status=&financial_status=&fulfillment_status=&before=&limit=` | any | newest first. `q` = whole order number (`#1001`), or part of an email, recipient or SKU |
+| `GET /orders/{id}` | any | order + `tags`, `notes`, `fulfillments`, `refunds`, `refundable`, `capturable` |
+| `PATCH /orders/{id}` | staff | `tags` (replaces), `email`, `shipping_address` (until something ships; shipping and tax are not recalculated) |
+| `POST /orders/{id}/notes {body}` | staff | note with the author's name |
+| `POST /orders/{id}/fulfillments {id?, lines?, tracking?, carrier?}` | staff | ships `lines` (`[{line_id, quantity}]`), or everything left. One shipped email per parcel |
+| `POST /orders/{id}/refunds {id, method, amount_minor, reason?, restock?}` | admin | see `docs/payments.md` |
+| `POST /orders/{id}/capture` | admin | takes the money of an authorized card |
+| `POST /orders/{id}/emails {email}` | staff | sends `confirmation` or `shipped` again |
+
+- `id` of a shipment or refund is chosen by the caller (UUID): repeating the request changes nothing.
+- Tags, notes and refund reasons are staff-only: the storefront serves `Order`, which has none of them. The
+  timeline (`events`) **is** in `Order`, so nothing private may be written there.
+
 ### Product media
 
 - `POST /admin/api/v1/products/{id}/media` (admin, `multipart/form-data`: `file` + optional `alt`) → 201 `Media`;

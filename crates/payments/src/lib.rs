@@ -11,6 +11,7 @@
 
 pub mod amount;
 pub mod config;
+pub mod desk;
 pub mod http;
 pub mod ledger;
 pub mod paypal;

@@ -40,6 +40,7 @@ hashlink.workspace = true
 
 [dev-dependencies]
 commercerack-jobs.workspace = true
+form_urlencoded.workspace = true
 wiremock.workspace = true
 jsonwebtoken.workspace = true
 ring.workspace = true

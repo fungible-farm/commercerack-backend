@@ -45,6 +45,20 @@ fn shipped_without_tracking_omits_line() {
 }
 
 #[test]
+fn a_partial_shipment_says_so() {
+    let mut o = order();
+    o["fulfillment_status"] = "partially_fulfilled".into();
+    let e = render(Topic::OrderFulfilled, "S", &o)
+        .expect("r")
+        .expect("some");
+    assert_eq!(e.subject, "S: part of order #1001 has shipped");
+    for body in [&e.text, &e.html] {
+        assert!(body.contains("Part of order"), "{body}");
+        assert!(body.contains("The rest follows separately."), "{body}");
+    }
+}
+
+#[test]
 fn missing_email_is_an_error() {
     let mut o = order();
     o["email"] = Value::Null;

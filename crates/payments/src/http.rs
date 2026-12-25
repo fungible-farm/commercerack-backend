@@ -71,6 +71,13 @@ impl PaymentsState {
         Self(Arc::new(Inner { oidc, ..i }))
     }
 
+    /// Refunds and captures from the admin, with the same provider clients.
+    #[must_use]
+    pub fn desk(&self) -> crate::desk::Desk {
+        let i = &self.0;
+        crate::desk::Desk::new(i.pool.clone(), i.stripe.clone(), i.paypal.clone())
+    }
+
     pub(crate) fn inner(&self) -> &Inner {
         &self.0
     }
