@@ -127,20 +127,20 @@ impl T {
         }
     }
 
-    /// The same file, read one product, variant, customer or order at a time.
-    async fn export_by_one(&self, dataset: Dataset) -> String {
+    /// The number of pages and the same file, read one product, variant, customer or order at a time.
+    async fn export_by_one(&self, dataset: Dataset) -> (i64, String) {
         let mut tx = commercerack_db::tenant_tx(&self.pool, self.shop)
             .await
             .expect("tx");
         let (mut csv, mut after) = (String::new(), None);
-        for _ in 0..50 {
+        for pages in 1..50 {
             let page = export::page(&mut tx, dataset, after, 1)
                 .await
                 .expect("page");
             csv.push_str(&page.csv);
             after = page.next;
             if after.is_none() {
-                return csv;
+                return (pages, csv);
             }
         }
         panic!("the export does not end");
@@ -611,11 +611,12 @@ async fn an_export_imported_again_changes_nothing(pool: PgPool) {
         (Dataset::Customers, 1),
         (Dataset::Orders, 2),
     ] {
-        let paged = t.export_by_one(dataset).await;
+        let (pages, paged) = t.export_by_one(dataset).await;
         let name = json!(dataset);
         let dataset = name.as_str().expect("name");
         let csv = t.export(dataset).await;
         assert_eq!(paged, csv);
+        assert!(pages >= units, "{dataset}: {pages} pages");
         let i = t.import(dataset, &csv).await;
         assert_eq!(problems(&i), [] as [&str; 0], "{csv}");
         assert_eq!(counts(&i), [0, units, 0], "{csv}");
