@@ -3756,6 +3756,9 @@ async fn notes_and_tags_stay_with_staff(pool: PgPool) {
         let (s, _) = t.desk(&a, "POST", &o, "/notes", Some(body)).await;
         assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
     }
+    let longest = json!({"body": "x".repeat(5000)});
+    let (s, _) = t.desk(&a, "POST", &o, "/notes", Some(longest)).await;
+    assert_eq!(s, StatusCode::OK);
     // the shopper's view of the same order
     let uri = format!("/storefront/api/v1/carts/{cart}/order");
     let (s, shopper) = t.call("GET", &uri, Some("a.test"), None, None).await;
@@ -3861,6 +3864,13 @@ async fn ships_part_then_the_rest(pool: PgPool) {
         )
         .await;
     assert_eq!(s, StatusCode::CONFLICT, "nothing has shipped");
+    let again = json!({"email": "shipped"});
+    let (s, r) = t.desk(&a, "POST", &o, "/emails", Some(again)).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(
+        t.outbox(id).await.last().map(String::as_str),
+        Some("order.fulfilled")
+    );
     let (s, r) = t
         .desk(
             &a,
@@ -4058,6 +4068,10 @@ async fn card_refund_reaches_stripe_once_and_never_exceeds_what_was_paid(pool: P
             StatusCode::CONFLICT,
         ),
         (
+            json!({"id": uuid(), "method": "manual", "amount_minor": 1, "reason": "x".repeat(501)}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
             json!({"id": uuid(), "method": "original", "amount_minor": 0}),
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
@@ -4211,7 +4225,8 @@ async fn offline_payment_is_refunded_by_hand(pool: PgPool) {
     let card = json!({"id": uuid(), "method": "original", "amount_minor": 1});
     let (s, _) = t.desk(&a, "POST", &o, "/refunds", Some(card)).await;
     assert_eq!(s, StatusCode::CONFLICT, "no card paid");
-    let hand = json!({"id": uuid(), "method": "manual", "amount_minor": 1000});
+    let hand =
+        json!({"id": uuid(), "method": "manual", "amount_minor": 1000, "reason": "x".repeat(500)});
     for _ in 0..2 {
         let (s, r) = t.desk(&a, "POST", &o, "/refunds", Some(hand.clone())).await;
         assert_eq!(s, StatusCode::OK, "{r}");
