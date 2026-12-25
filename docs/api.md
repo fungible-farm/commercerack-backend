@@ -194,7 +194,32 @@ Financial states: `pending → authorized → partially_paid → paid → partia
 - Tags, notes and refund reasons are staff-only: the storefront serves `Order`, which has none of them. The
   timeline (`events`) **is** in `Order`, so nothing private may be written there.
 
+### Product desk (admin)
+
+- `GET /products`: `q` (words, or part of a title or SKU), `status`, `vendor`, `product_type`, `tag`, `sort`
+  (`newest`, `oldest`, `title`); answers `{items, next, total}`. `GET /products/facets`: values in use.
+- `PUT /products/{id}/options`: options and variants in one step. A row with `id` changes that variant; one
+  without is new; a variant not named is deleted with its stock. SKUs may swap between rows.
+- `POST /products/{id}/duplicate`: a draft copy without SKUs, barcodes, stock or images.
+- `POST /products/bulk`: status, tags and prices of up to 250 products, all or nothing. Each price names the
+  price the person saw (`from_minor`); 409 if one changed since, so a double press changes it once.
+- `GET|PATCH|DELETE /collections/{id}`, `GET /collections/{id}/products`.
+- Variant combinations, titles and price changes are in `commercerack-rules`; the browser runs the same code.
+
+### Stock (admin)
+
+- `GET /inventory`: variants with their stock per location; filters by text, location and low stock.
+- `PUT /variants/{id}/inventory` and adjustments take a `note`; the history has who, when, how much and why.
+  "Who" comes from the session: the audit entry sets `crk.actor`, the adjustments table defaults to it.
+- `PATCH|DELETE /locations/{id}`: a location with stock cannot be deleted (409): move the stock or close the location.
+
 ### Product media
+
+- Large files: `POST /products/{id}/media/uploads` answers a signed URL (15 min, content type signed). The
+  browser `PUT`s the file there and calls `POST …/uploads/{upload_id}`, which runs all the checks below and
+  stores it. `null` = this server keeps files itself; use the multipart upload. AWS Lambda refuses requests
+  above 6 MB, so this is the only way for a large photo there.
+- `PUT /products/{id}/media`: order (the first is the main image) and alt texts.
 
 - `POST /admin/api/v1/products/{id}/media` (admin, `multipart/form-data`: `file` + optional `alt`) → 201 `Media`;
   `DELETE /admin/api/v1/products/{id}/media/{media_id}` → 204. Deleting a product removes its objects too.
@@ -202,7 +227,7 @@ Financial states: `pending → authorized → partially_paid → paid → partia
   ≤ `CRK_MEDIA_MAX_BYTES` (default 10 MiB, streamed; 422), ≤ 12000 px per side, decoder allocation capped.
   Request bodies over 64 MiB → 413. Cases: `crates/media/tests/fixtures/check_cases.json`.
 - Product JSON (admin + storefront) gains additive `media: [{id, url, alt, width, height, thumbnail_url}]`
-  in upload order; thumbnails fit a `CRK_MEDIA_THUMB_PX` (400) box, PNG if alpha else JPEG.
+  in display order; thumbnails fit a `CRK_MEDIA_THUMB_PX` (400) box, PNG if alpha else JPEG.
 - Storage `CRK_MEDIA_STORE`: `file://<dir>` (default `./var/media`, served at `GET /media/{key}`, immutable cache
   headers, `nosniff`), `s3://bucket[/prefix]` (AWS_* env; MinIO: `docker compose --profile s3 up`), `memory:`.
   URLs are `CRK_MEDIA_PUBLIC_URL` + key, stored at upload time (changing the CDN base needs a backfill).

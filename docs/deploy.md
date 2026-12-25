@@ -108,6 +108,8 @@ binary can be the bundle's `bootstrap`) answers two kinds of invocation:
   session purge. Unpaid orders are therefore released at `CRK_ORDER_PENDING_TTL` **plus** up to one schedule period.
 - A timer that fires every minute keeps a scale-to-zero Postgres awake all month. Schedule passes hourly and invoke
   one after a checkout or webhook.
+- Large photos go from the browser straight to the bucket: allow `PUT` with `Content-Type` from the admin's
+  origin in the bucket's CORS rules, and expire keys under `uploads/` after a day (abandoned uploads).
 - Set `CRK_DB_MAX_CONNECTIONS` to 1–2 and `CRK_MEDIA_STORE` to `s3://…` (the file system is not kept).
 - 🚩 `CRK_EDGE_SECRET` (**required**, ≥ 32 characters): every request must carry it in `x-crk-edge`, else 403. The API
   Gateway address is public; without this a caller could skip the edge proxy and forge `X-Forwarded-For`.
