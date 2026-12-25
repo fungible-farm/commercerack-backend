@@ -8,6 +8,7 @@
 //! `GET /openapi.json` serves the generated spec; `GET /docs` serves Scalar.
 
 pub mod admin;
+pub mod admin_customers;
 pub mod admin_media;
 pub mod admin_promo;
 pub mod admin_settings;
@@ -151,7 +152,8 @@ pub fn api() -> (Router<AppState>, utoipa::openapi::OpenApi) {
                 .merge(admin_shipping::routes())
                 .merge(admin_media::routes())
                 .merge(admin_promo::routes())
-                .merge(admin_settings::routes()),
+                .merge(admin_settings::routes())
+                .merge(admin_customers::routes()),
         )
         .nest("/storefront/api/v1", storefront::routes())
         .split_for_parts();

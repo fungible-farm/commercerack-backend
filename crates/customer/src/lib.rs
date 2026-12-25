@@ -1,5 +1,8 @@
 //! commercerack-customer: customer accounts (guest or registered) and saved addresses.
 
+pub mod desk;
+pub mod erase;
+
 use chrono::{DateTime, Utc};
 use commercerack_auth::oidc::Identity;
 use commercerack_auth::password;
@@ -222,24 +225,6 @@ pub async fn update(tx: &mut Tx, id: Uuid, p: ProfilePatch) -> Result<CustomerPr
     .ok_or(Error::NotFound)
 }
 
-/// Admin list, newest first, keyset on id.
-pub async fn list(
-    tx: &mut Tx,
-    after: Option<Uuid>,
-    limit: i64,
-    email: Option<&str>,
-) -> Result<Vec<CustomerProfile>, Error> {
-    sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {COLS} FROM customers WHERE ($1::uuid IS NULL OR id < $1) AND ($2::text IS NULL OR email = $2::citext) ORDER BY id DESC LIMIT $3"
-    )))
-    .bind(after)
-    .bind(email)
-    .bind(limit.clamp(1, 250))
-    .fetch_all(&mut **tx)
-    .await
-    .db()
-}
-
 #[derive(sqlx::FromRow)]
 struct AddrRow {
     id: Uuid,
@@ -307,11 +292,7 @@ pub async fn add_address(
     .db()?;
     let is_default = make_default || !has_any;
     if is_default {
-        sqlx::query("UPDATE customer_addresses SET is_default = false WHERE customer_id = $1 AND is_default")
-            .bind(customer_id)
-            .execute(&mut **tx)
-            .await
-            .db()?;
+        clear_default(tx, customer_id).await?;
     }
     let row: AddrRow = sqlx::query_as(
         "INSERT INTO customer_addresses (id, shop_id, customer_id, is_default, first_name, last_name, company, line1, line2, city, region, postal_code, country, phone) \
@@ -336,6 +317,54 @@ pub async fn add_address(
     .await
     .db()?;
     Ok(row.into())
+}
+
+async fn clear_default(tx: &mut Tx, customer_id: Uuid) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE customer_addresses SET is_default = false WHERE customer_id = $1 AND is_default",
+    )
+    .bind(customer_id)
+    .execute(&mut **tx)
+    .await
+    .db()?;
+    Ok(())
+}
+
+/// Replace an address. `make_default` demotes the previous default; `false` leaves the default as it is.
+pub async fn update_address(
+    tx: &mut Tx,
+    customer_id: Uuid,
+    id: Uuid,
+    a: Address,
+    make_default: bool,
+) -> Result<SavedAddress, Error> {
+    a.validate().map_err(|e| invalid(&e))?;
+    if make_default {
+        clear_default(tx, customer_id).await?;
+    }
+    let row: Option<AddrRow> = sqlx::query_as(
+        "UPDATE customer_addresses SET is_default = is_default OR $3, first_name = $4, last_name = $5, company = $6, \
+           line1 = $7, line2 = $8, city = $9, region = $10, postal_code = $11, country = upper($12), phone = $13 \
+         WHERE id = $1 AND customer_id = $2 \
+         RETURNING id, is_default, first_name, last_name, company, line1, line2, city, region, postal_code, country, phone",
+    )
+    .bind(id)
+    .bind(customer_id)
+    .bind(make_default)
+    .bind(a.first_name)
+    .bind(a.last_name)
+    .bind(a.company)
+    .bind(a.line1)
+    .bind(a.line2)
+    .bind(a.city)
+    .bind(a.region)
+    .bind(a.postal_code)
+    .bind(a.country)
+    .bind(a.phone)
+    .fetch_optional(&mut **tx)
+    .await
+    .db()?;
+    row.map(Into::into).ok_or(Error::NotFound)
 }
 
 pub async fn delete_address(tx: &mut Tx, customer_id: Uuid, id: Uuid) -> Result<(), Error> {

@@ -2,7 +2,7 @@
 //! serves [`Order`] itself.
 
 use chrono::{DateTime, Utc};
-use commercerack_core::{Address, Error, new_id};
+use commercerack_core::{Address, Error, new_id, normalize_tags};
 use commercerack_db::{DbResultExt, Tx};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -195,20 +195,6 @@ pub struct OrderPatch {
     pub email: Option<String>,
     /// Only while nothing has shipped. Shipping and tax are not recalculated.
     pub shipping_address: Option<Address>,
-}
-
-/// Trimmed, lower case, sorted, no duplicates.
-///
-/// # Errors
-/// More than 20 tags, or one that is empty or longer than 40 characters.
-pub fn normalize_tags(tags: &[String]) -> Result<Vec<String>, Error> {
-    let mut out: Vec<String> = tags.iter().map(|t| t.trim().to_lowercase()).collect();
-    out.sort_unstable();
-    out.dedup();
-    if out.len() > 20 || out.iter().any(|t| t.is_empty() || t.chars().count() > 40) {
-        return Err(Error::invalid("up to 20 tags of 1 to 40 characters each"));
-    }
-    Ok(out)
 }
 
 pub async fn patch(
@@ -415,6 +401,15 @@ pub async fn resend(
     if status == "cancelled" {
         return Err(Error::conflict("the order is cancelled"));
     }
+    let erased: bool = sqlx::query_scalar("SELECT email = $2::citext FROM orders WHERE id = $1")
+        .bind(id)
+        .bind(commercerack_customer::erase::ERASED_EMAIL)
+        .fetch_one(&mut **tx)
+        .await
+        .db()?;
+    if erased {
+        return Err(Error::conflict("this customer's data was erased"));
+    }
     let topic = match email {
         OrderEmail::Confirmation => Topic::OrderCreated,
         OrderEmail::Shipped if fulfillment == "unfulfilled" => {
@@ -436,7 +431,7 @@ pub async fn resend(
 
 #[cfg(test)]
 mod tests {
-    use super::{ShippedLine, label, normalize_tags, pick};
+    use super::{ShippedLine, label, pick};
     use uuid::Uuid;
 
     #[test]
@@ -471,23 +466,5 @@ mod tests {
         assert_eq!(label(Some(" ")).expect("ok"), None);
         assert!(label(Some(&"x".repeat(200))).is_ok());
         assert!(label(Some(&"x".repeat(201))).is_err());
-    }
-
-    fn tags(l: &[&str]) -> Vec<String> {
-        l.iter().map(|s| (*s).to_owned()).collect()
-    }
-
-    #[test]
-    fn tags_are_clean_and_bounded() {
-        assert_eq!(
-            normalize_tags(&tags(&[" Rush", "gift", "RUSH"])).expect("ok"),
-            tags(&["gift", "rush"])
-        );
-        let n = |n: usize| (0..n).map(|i| format!("t{i}")).collect::<Vec<_>>();
-        assert!(normalize_tags(&n(20)).is_ok());
-        assert!(normalize_tags(&n(21)).is_err());
-        assert!(normalize_tags(&["x".repeat(40)]).is_ok());
-        assert!(normalize_tags(&["x".repeat(41)]).is_err());
-        assert!(normalize_tags(&tags(&[" "])).is_err());
     }
 }
