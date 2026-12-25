@@ -4477,6 +4477,8 @@ async fn stock_is_listed_and_corrections_name_who_and_why(pool: PgPool) {
         }
     }
     assert_eq!(paged, want);
+    let full = get(format!("/inventory?limit={}", want.len())).await;
+    assert_eq!(full["next"], Value::Null, "a full last page is the last");
     let row = &all["items"][0];
     assert_eq!(
         (
