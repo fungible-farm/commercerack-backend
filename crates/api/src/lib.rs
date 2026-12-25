@@ -11,8 +11,10 @@ pub mod admin;
 pub mod admin_customers;
 pub mod admin_media;
 pub mod admin_promo;
+pub mod admin_reports;
 pub mod admin_settings;
 pub mod admin_shipping;
+pub mod admin_transfer;
 pub mod bootstrap;
 pub mod extract;
 pub mod limit;
@@ -153,7 +155,9 @@ pub fn api() -> (Router<AppState>, utoipa::openapi::OpenApi) {
                 .merge(admin_media::routes())
                 .merge(admin_promo::routes())
                 .merge(admin_settings::routes())
-                .merge(admin_customers::routes()),
+                .merge(admin_customers::routes())
+                .merge(admin_reports::routes())
+                .merge(admin_transfer::routes()),
         )
         .nest("/storefront/api/v1", storefront::routes())
         .split_for_parts();

@@ -68,6 +68,15 @@ pub async fn erase(tx: &mut Tx, shop_id: Uuid, id: Uuid) -> Result<(), Error> {
     .execute(&mut **tx)
     .await
     .db()?;
+    // files uploaded but not applied yet would bring them back
+    sqlx::query(
+        "DELETE FROM import_rows WHERE data->>'kind' = 'customer' \
+           AND (data->>'email')::citext = (SELECT email FROM customers WHERE id = $1)",
+    )
+    .bind(id)
+    .execute(&mut **tx)
+    .await
+    .db()?;
     // addresses, login links and notes cascade; orders and carts keep no customer
     sqlx::query("DELETE FROM customers WHERE id = $1")
         .bind(id)

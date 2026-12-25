@@ -195,6 +195,7 @@ pub async fn run(
     setup(&pool).await?;
     let relay = tokio::spawn(relay_loop(pool.clone(), idle));
     let sessions = tokio::spawn(purge_sessions_loop(pool.clone(), PURGE_SESSIONS_EVERY));
+    let imports = tokio::spawn(imports_loop(pool.clone(), idle.max(SHOPS_SWEEP_MIN)));
     let expiry = sweeps
         .pending_ttl
         .filter(|t| !t.is_zero())
@@ -203,7 +204,7 @@ pub async fn run(
         Some(cfg) => {
             let s = Sweeper::new(pool.clone(), cfg)
                 .map_err(|e| JobsError::Worker(format!("payments client: {e}")))?;
-            Some(tokio::spawn(payments_loop(s, idle.max(PAYMENTS_SWEEP_MIN))))
+            Some(tokio::spawn(payments_loop(s, idle.max(SHOPS_SWEEP_MIN))))
         }
         None => None,
     };
@@ -229,14 +230,15 @@ pub async fn run(
         .map_err(|e| JobsError::Worker(e.to_string()));
     relay.abort();
     sessions.abort();
+    imports.abort();
     for h in [expiry, payments].into_iter().flatten() {
         h.abort();
     }
     res
 }
 
-/// Shortest period between payments sweeps (each sweep reads every shop).
-const PAYMENTS_SWEEP_MIN: Duration = Duration::from_secs(5);
+/// Shortest period between sweeps that read every shop (payments, imports).
+const SHOPS_SWEEP_MIN: Duration = Duration::from_secs(5);
 
 /// Reconcile stale open intents with Stripe, cancel intents of cancelled orders and refund captures the
 /// order did not take, forever.
@@ -341,6 +343,27 @@ pub async fn expire_loop(pool: PgPool, ttl: Duration, every: Duration) {
 const PURGE_BATCH: i64 = 1000;
 /// How often the worker purges expired sessions.
 pub const PURGE_SESSIONS_EVERY: Duration = Duration::from_mins(15);
+
+/// Go on with confirmed CSV imports for up to `budget`; the browser that started one normally drives it.
+/// Returns the number of batches applied.
+///
+/// # Errors
+/// Database failure (batches already applied stay).
+pub async fn imports(pool: &PgPool, budget: Duration) -> Result<usize, JobsError> {
+    commercerack_transfer::run_due(pool, budget, commercerack_transfer::BATCH)
+        .await
+        .map_err(|e| JobsError::Worker(format!("imports: {e}")))
+}
+
+/// Run `imports` every `every` until aborted.
+async fn imports_loop(pool: PgPool, every: Duration) {
+    loop {
+        if let Err(e) = imports(&pool, Duration::from_mins(1)).await {
+            tracing::error!(error = %e, "imports");
+        }
+        tokio::time::sleep(every).await;
+    }
+}
 
 /// Delete expired sessions (`lookup_session` already ignores them; this bounds table growth).
 /// Runs as the login role: `sessions` is not tenant data and crk_app has no grant on it.

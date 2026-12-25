@@ -61,6 +61,48 @@ async fn relay_enqueues_each_mail_event_once(pool: PgPool) {
     assert_eq!(keys, want);
 }
 
+/// A confirmed import of one customer.
+async fn running_import(pool: &PgPool, shop: Uuid) {
+    sqlx::query(
+        "WITH i AS (INSERT INTO imports (id, shop_id, dataset, file_name, author, status, rows, units) \
+           VALUES (gen_random_uuid(), $1, 'customers', 'a.csv', 'owner', 'running', 1, 1) RETURNING id) \
+         INSERT INTO import_rows (shop_id, import_id, n, line, data) \
+           SELECT $1, id, 1, 2, '{\"kind\": \"customer\", \"email\": \"ada@x.test\"}' FROM i",
+    )
+    .bind(shop)
+    .execute(pool)
+    .await
+    .expect("import");
+}
+
+/// An import nobody drives from a browser is finished by the worker.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn worker_finishes_imports(pool: PgPool) {
+    let (shop, _) = shop_with_events(&pool, &[]).await;
+    running_import(&pool, shop).await;
+    let worker = tokio::spawn(run(
+        pool.clone(),
+        Mailer::stub("orders@shop.test").expect("mailer"),
+        Duration::from_millis(50),
+        commercerack_jobs::Sweeps::default(),
+        std::future::pending(),
+    ));
+    let mut status = String::new();
+    for _ in 0..200 {
+        status = sqlx::query_scalar("SELECT status FROM imports")
+            .fetch_one(&pool)
+            .await
+            .expect("status");
+        if status == "done" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    worker.abort();
+    assert_eq!(status, "done");
+}
+
 #[sqlx::test(migrator = "MIGRATOR")]
 #[ignore = "needs DATABASE_URL"]
 async fn worker_sends_emails(pool: PgPool) {

@@ -12,7 +12,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::{
-    Deps, JobsError, NOTIFY_QUEUE, Notify, Sweeps, deliver, expire_pending, payments_tick,
+    Deps, JobsError, NOTIFY_QUEUE, Notify, Sweeps, deliver, expire_pending, imports, payments_tick,
     purge_sessions, relay_once, setup,
 };
 
@@ -24,6 +24,9 @@ pub const MAIL_BATCH: usize = 50;
 /// A job claimed by a pass that died is released once that pass was silent this long. Above lettre's
 /// SMTP timeout (60 s): one slow send must not look dead.
 const DEAD_AFTER: Duration = Duration::from_mins(5);
+
+/// Time for CSV imports in one pass: with the other steps it must fit a 29 s Lambda.
+const IMPORTS_PER_PASS: Duration = Duration::from_secs(10);
 
 /// What one pass did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -37,6 +40,8 @@ pub struct PassReport {
     pub mail: MailReport,
     /// Expired sessions deleted.
     pub sessions: u64,
+    /// Batches of CSV imports applied.
+    pub imports: usize,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -46,7 +51,7 @@ pub struct MailReport {
     pub failed: usize,
 }
 
-/// Run every sweep once: payments, unpaid-order expiry, outbox relay, emails, session purge.
+/// Run every sweep once: payments, unpaid-order expiry, outbox relay, emails, session purge, CSV imports.
 /// Payments go first, so an order whose webhook was missed is paid instead of expired.
 /// Passes may overlap: rows are claimed with `SKIP LOCKED` and each job is locked to one pass.
 ///
@@ -74,6 +79,8 @@ pub async fn run_once(
     report.relayed = failed.keep("relay", relay_once(pool, RELAY_BATCH).await);
     report.mail = failed.keep("mail", send_due(pool, mailer).await);
     report.sessions = failed.keep("sessions", purge_sessions(pool).await);
+    // last: it takes all the time it gets, and goes on in the next pass
+    report.imports = failed.keep("imports", imports(pool, IMPORTS_PER_PASS).await);
     failed.into_result().map(|()| report)
 }
 
