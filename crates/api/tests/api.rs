@@ -6312,3 +6312,60 @@ async fn staff_edit_customers_but_only_admins_erase(pool: PgPool) {
     t.adm(&owner, StatusCode::NO_CONTENT, "DELETE", &page, None)
         .await;
 }
+
+/// qwen4 review + mutants: `amount_due` = total − paid, and fails closed on an unreadable currency.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn amount_due_after_partial_capture(pool: PgPool) {
+    let t = T::new(pool).await;
+    let tok = t.admin("shop-a").await;
+    let p = t.product(&tok).await;
+    let small = p["variants"][0]["id"].as_str().expect("v").to_owned();
+    let cart = t.cart("a.test", None, &small, 2).await;
+    let (s, o) = t
+        .call(
+            "POST",
+            &format!("/storefront/api/v1/carts/{cart}/checkout"),
+            Some("a.test"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{o}");
+    let oid: uuid::Uuid = o["id"].as_str().expect("id").parse().expect("uuid");
+    let total = o["total"]["amount_minor"].as_i64().expect("total");
+    let (s, v) = t
+        .call(
+            "POST",
+            &format!("/admin/api/v1/orders/{oid}/transactions"),
+            None,
+            Some(&tok),
+            Some(json!({"event": {"type": "captured", "amount_minor": 2000}, "reference": "part"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let shop: uuid::Uuid = sqlx::query_scalar("SELECT id FROM shops WHERE handle = 'shop-a'")
+        .fetch_one(&t.pool)
+        .await
+        .expect("shop");
+    let mut tx = commercerack_db::tenant_tx(&t.pool, shop).await.expect("tx");
+    let due = commercerack_order::amount_due(&mut tx, oid)
+        .await
+        .expect("due")
+        .expect("payable");
+    assert_eq!(
+        (due.amount_minor, due.currency),
+        (total - 2000, Currency::USD)
+    );
+    drop(tx);
+    sqlx::query("UPDATE orders SET currency = 'ZZZ' WHERE id = $1")
+        .bind(oid)
+        .execute(&t.pool)
+        .await
+        .expect("corrupt");
+    let mut tx = commercerack_db::tenant_tx(&t.pool, shop).await.expect("tx");
+    assert!(
+        commercerack_order::amount_due(&mut tx, oid).await.is_err(),
+        "unreadable currency must not default to USD"
+    );
+}
