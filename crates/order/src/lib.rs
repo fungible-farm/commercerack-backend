@@ -688,8 +688,9 @@ pub async fn amount_due(tx: &mut Tx, id: Uuid) -> Result<Option<Money>, Error> {
     let (status, fin, cur, total, paid) = r.ok_or(Error::NotFound)?;
     let payable =
         status == "open" && matches!(fin.as_str(), "pending" | "authorized" | "partially_paid");
+    let currency = parse_currency(&cur)?;
     Ok(payable
-        .then(|| Money::new(total - paid, parse_currency(&cur).unwrap_or(Currency::USD)))
+        .then(|| Money::new(total - paid, currency))
         .filter(|m| m.amount_minor > 0))
 }
 
