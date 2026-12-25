@@ -4555,6 +4555,8 @@ async fn locations_are_renamed_closed_and_deleted_when_empty(pool: PgPool) {
         patch(&uuid(), json!({"name": "x"})).await.0,
         StatusCode::NOT_FOUND
     );
+    let (_, all) = send("GET", "/locations".into(), None).await;
+    assert_eq!(all[0]["is_default"], true, "still the first one: {all}");
 
     // stock at a closed location is not for sale, but still counted there
     let (s, _) = send(
@@ -4710,6 +4712,11 @@ async fn products_are_filtered_sorted_and_counted(pool: PgPool) {
                 )
                 .await;
             assert_eq!(l["total"], 4);
+            assert_eq!(
+                l["items"].as_array().map(Vec::len),
+                Some(1),
+                "no empty page"
+            );
             seen.extend(each(&l["items"], "title"));
             let Some(n) = l["next"].as_str() else { break };
             after = format!("&after={n}");
