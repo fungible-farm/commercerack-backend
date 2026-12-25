@@ -461,11 +461,21 @@ async fn bad_rows_are_listed_and_nothing_changes_until_confirmed(pool: PgPool) {
     assert_eq!(done.expect("pass"), 0);
     assert_eq!(t.get("/customers").await, json!([]));
 
+    let audited = || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT action FROM audit_log WHERE action LIKE '%import%' ORDER BY id",
+        )
+        .fetch_all(&t.pool)
+        .await
+        .expect("audit")
+    };
+    let both = ["POST /imports", "POST /imports/{id}/run"];
     let done = t.run(&i).await;
     assert_eq!(
         (&done["status"], counts(&done)),
         (&json!("done"), [2, 0, 0])
     );
+    assert_eq!(audited().await, both, "who confirmed it");
     assert!(done["finished_at"].is_string());
     assert_eq!(t.get("/customers").await.as_array().expect("c").len(), 2);
     // again: nothing
@@ -481,12 +491,7 @@ async fn bad_rows_are_listed_and_nothing_changes_until_confirmed(pool: PgPool) {
     t.send(StatusCode::NOT_FOUND, "GET", &gone, None).await;
     t.send(StatusCode::NOT_FOUND, "POST", &format!("{gone}/run"), None)
         .await;
-    let entries: Vec<String> =
-        sqlx::query_scalar("SELECT action FROM audit_log WHERE action LIKE '%import%' ORDER BY id")
-            .fetch_all(&t.pool)
-            .await
-            .expect("audit");
-    assert_eq!(entries, ["POST /imports", "POST /imports/{id}/run"]);
+    assert_eq!(audited().await, both, "one entry, however often it runs");
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
