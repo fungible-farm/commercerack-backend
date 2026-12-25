@@ -598,6 +598,17 @@ async fn refunds_and_reversals_reach_the_order(pool: PgPool) {
     ))
     .await;
     assert_eq!(t.fin().await, ("refunded".into(), 2000, 2000));
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT stripe_object_id, kind::text FROM payment_transactions WHERE kind <> 'sale' ORDER BY 1",
+    )
+    .fetch_all(&t.pool)
+    .await
+    .expect("rows");
+    let rows: Vec<_> = rows.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    assert_eq!(
+        rows,
+        [("REF1", "refund"), ("REF2", "refund"), ("REV1", "dispute")]
+    );
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

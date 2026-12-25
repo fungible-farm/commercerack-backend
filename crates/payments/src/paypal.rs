@@ -347,7 +347,7 @@ impl Client {
         }
         let mut cached = self.token.lock().await; // held across the call: one login at a time
         if let Some((t, until)) = &*cached
-            && Instant::now() < *until
+            && !until.saturating_duration_since(Instant::now()).is_zero()
         {
             return Ok(t.clone());
         }
@@ -703,5 +703,12 @@ mod tests {
         ] {
             assert_eq!(issue(&body), want);
         }
+        let e = ApiError::Status {
+            status: 422,
+            issue: "INSTRUMENT_DECLINED".into(),
+        };
+        assert_eq!(e.to_string(), "paypal 422 INSTRUMENT_DECLINED");
+        let e = ApiError::Transport("timed out".into());
+        assert_eq!(e.to_string(), "paypal: timed out");
     }
 }

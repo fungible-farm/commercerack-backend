@@ -714,6 +714,21 @@ async fn authorized_intent_blocks_a_second_intent(pool: PgPool) {
     assert_eq!(code, StatusCode::CONFLICT, "{body}");
 }
 
+/// A Stripe payment still `processing` does not lock the shopper out of the card form: Stripe replays the
+/// same intent (idempotency key), it does not start a second payment.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn processing_stripe_intent_is_replayed(pool: PgPool) {
+    let stripe = stripe_stub().await;
+    let t = setup_with(pool, cfg_at(&stripe.uri())).await;
+    sqlx::query("UPDATE payment_intents SET status = 'processing'")
+        .execute(&t.pool)
+        .await
+        .expect("status");
+    let (code, body) = send(&t.app, intent_req(&t, t.order)).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+}
+
 /// Stripe re-sends the same state under a new event id (e.g. `amount_capturable_updated` after
 /// `succeeded`): new money only comes from cumulative kinds, so a repeated capture is stale.
 #[sqlx::test(migrator = "MIGRATOR")]
