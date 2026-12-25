@@ -202,7 +202,7 @@ fn worker_parts(
         .context("CRK_ORDER_PENDING_TTL")?;
     let sweeps = commercerack_jobs::Sweeps {
         pending_ttl: Some(ttl),
-        stripe: payments_config()?,
+        payments: payments_config()?,
     };
     Ok((mailer, sweeps))
 }
@@ -218,24 +218,28 @@ async fn pass(
     Ok(())
 }
 
-/// Stripe settings when `STRIPE_SECRET_KEY` is set (payments are optional).
+/// Payment settings when Stripe (`STRIPE_SECRET_KEY`) or PayPal (`PAYPAL_CLIENT_ID` + secret) is set; both
+/// are optional and work without the other.
 fn payments_config() -> anyhow::Result<Option<commercerack_payments::Config>> {
     let cfg = commercerack_payments::Config::from_env().context("payments config")?;
-    if cfg.stripe_secret_key.is_empty() {
+    if !cfg.stripe_enabled() {
         tracing::warn!("STRIPE_SECRET_KEY unset: Stripe payments disabled");
-        return Ok(None);
     }
-    Ok(Some(cfg))
+    if !cfg.paypal_enabled() {
+        tracing::warn!("PAYPAL_CLIENT_ID unset: PayPal payments disabled");
+    }
+    Ok((cfg.stripe_enabled() || cfg.paypal_enabled()).then_some(cfg))
 }
 
-/// Stripe payments are optional: without `STRIPE_SECRET_KEY` the server runs without them.
+/// Payment routes, when a provider is configured.
 fn payments(pool: &sqlx::PgPool) -> anyhow::Result<Option<commercerack_payments::PaymentsState>> {
+    commercerack_payments::Config::from_env()
+        .context("payments config")?
+        .validate()
+        .map_err(anyhow::Error::msg)?;
     let Some(cfg) = payments_config()? else {
         return Ok(None);
     };
-    if cfg.stripe_webhook_secret.is_empty() {
-        anyhow::bail!("STRIPE_WEBHOOK_SECRET is required when STRIPE_SECRET_KEY is set");
-    }
     Ok(Some(commercerack_payments::PaymentsState::new(
         pool.clone(),
         cfg,

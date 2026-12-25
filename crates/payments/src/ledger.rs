@@ -1,3 +1,4 @@
+//! `stripe_*` names hold the provider's ids: Stripe's, or a PayPal order / capture / refund id.
 //! Postgres persistence for intents, the transaction ledger and webhook idempotency.
 //! Tenant tables are read/written inside `commercerack_db::tenant_tx` (RLS on shop_id).
 
@@ -11,11 +12,20 @@ use utoipa::ToSchema;
 
 use crate::status::{IntentStatus, Transition, Txn, TxnKind, TxnStatus, order_event};
 
+/// Who holds the money; `payment_intents.provider`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[sqlx(type_name = "text", rename_all = "lowercase")]
+pub enum Provider {
+    Stripe,
+    Paypal,
+}
+
 #[derive(Debug, Clone)]
 pub struct NewIntent {
     pub id: Id,
     pub shop_id: Id,
     pub order_id: Id,
+    pub provider: Provider,
     pub stripe_intent_id: String,
     pub amount_minor: i64,
     /// ISO 4217, uppercase.
@@ -63,21 +73,42 @@ impl EventResult {
     }
 }
 
-/// Statuses of the intents already created for `order_id` (tenant tx).
-pub async fn order_intents(tx: &mut Tx, order_id: Id) -> Result<Vec<IntentStatus>, Error> {
-    sqlx::query_scalar("SELECT status FROM payment_intents WHERE order_id = $1")
-        .bind(order_id)
-        .fetch_all(&mut **tx)
-        .await
-        .db()
+/// Refuse a new payment through `with` when an earlier one already holds the money, or is about to.
+/// A Stripe intent still `processing` is replayed by Stripe itself (idempotency key), so it only blocks PayPal.
+///
+/// # Errors
+/// `Conflict` when the order is paid, authorized or being paid.
+pub async fn check_unpaid(tx: &mut Tx, order_id: Id, with: Provider) -> Result<(), Error> {
+    let intents: Vec<(Provider, IntentStatus)> =
+        sqlx::query_as("SELECT provider, status FROM payment_intents WHERE order_id = $1")
+            .bind(order_id)
+            .fetch_all(&mut **tx)
+            .await
+            .db()?;
+    for (provider, status) in intents {
+        match status {
+            IntentStatus::Succeeded | IntentStatus::RequiresCapture => {
+                return Err(Error::conflict("order already paid or authorized"));
+            }
+            IntentStatus::Processing
+                if (provider, with) != (Provider::Stripe, Provider::Stripe) =>
+            {
+                return Err(Error::conflict(
+                    "a payment for this order is being processed",
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Insert the intent; no-op on Stripe idempotent replay.
 pub async fn insert_intent(pool: &PgPool, i: &NewIntent) -> Result<(), Error> {
     let mut tx = tenant_tx(pool, i.shop_id).await.db()?;
     sqlx::query(
-        "INSERT INTO payment_intents (id, shop_id, order_id, stripe_intent_id, amount_minor, currency, livemode) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (stripe_intent_id) DO NOTHING",
+        "INSERT INTO payment_intents (id, shop_id, order_id, stripe_intent_id, amount_minor, currency, livemode, provider) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (stripe_intent_id) DO NOTHING",
     )
     .bind(i.id)
     .bind(i.shop_id)
@@ -86,6 +117,7 @@ pub async fn insert_intent(pool: &PgPool, i: &NewIntent) -> Result<(), Error> {
     .bind(i.amount_minor)
     .bind(&i.currency)
     .bind(i.livemode)
+    .bind(i.provider)
     .execute(&mut *tx)
     .await
     .db()?;

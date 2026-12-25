@@ -168,7 +168,7 @@ pub fn app(state: AppState) -> Router {
     app_with(state, None)
 }
 
-/// `app` plus Stripe payments (`PAYMENTS_PREFIX` + `/webhooks/stripe`) when `payments` is set.
+/// `app` plus payments (`PAYMENTS_PREFIX` + `/webhooks/{stripe,paypal}`) when `payments` is set.
 pub fn app_with(state: AppState, payments: Option<commercerack_payments::PaymentsState>) -> Router {
     let (mut router, spec) = api();
     if let Some(p) = payments {

@@ -25,7 +25,7 @@ fn cfg_at(base: &str) -> Config {
         stripe_publishable_key: "pk_test_123".into(),
         stripe_webhook_secret: "whsec_test".into(),
         stripe_api_base: Some(base.into()),
-        payments_capture: None,
+        ..Config::default()
     }
 }
 
@@ -135,7 +135,7 @@ async fn worker_expires_pending_orders(pool: PgPool) {
 
     let zero = Sweeps {
         pending_ttl: Some(Duration::ZERO),
-        stripe: None,
+        payments: None,
     };
     let mut polls = 0;
     let ran = with_worker(&pool, zero, || {
@@ -154,7 +154,7 @@ async fn worker_expires_pending_orders(pool: PgPool) {
 
     let ttl = Sweeps {
         pending_ttl: Some(Duration::from_mins(1)),
-        stripe: None,
+        payments: None,
     };
     let expired = with_worker(&pool, ttl, || {
         let pool = pool.clone();
@@ -178,6 +178,7 @@ async fn worker_sweeps_payments(pool: PgPool) {
             id: new_id(),
             shop_id: shop,
             order_id: order,
+            provider: commercerack_payments::ledger::Provider::Stripe,
             stripe_intent_id: PI.into(),
             amount_minor: 1999,
             currency: "USD".into(),
@@ -202,7 +203,7 @@ async fn worker_sweeps_payments(pool: PgPool) {
 
     let sweeps = Sweeps {
         pending_ttl: None,
-        stripe: Some(cfg.clone()),
+        payments: Some(cfg.clone()),
     };
     let swept = with_worker(&pool, sweeps, || {
         let pool = pool.clone();

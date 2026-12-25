@@ -114,7 +114,7 @@ async fn one_pass_does_everything(_: PgPoolOptions, db: PgConnectOptions) {
     emit(&pool, shop, &[Topic::OrderCreated, Topic::OrderPaid]).await;
     let sweeps = Sweeps {
         pending_ttl: Some(Duration::from_mins(30)),
-        stripe: None,
+        payments: None,
     };
     let mailer = stub();
     let report = run_once(&pool, &mailer, &sweeps).await.expect("pass");
@@ -145,7 +145,7 @@ async fn zero_ttl_expires_nothing(pool: PgPool) {
     let order = stale_order(&pool, shop).await;
     let sweeps = Sweeps {
         pending_ttl: Some(Duration::ZERO),
-        stripe: None,
+        payments: None,
     };
     let report = run_once(&pool, &stub(), &sweeps).await.expect("pass");
     assert_eq!(report.expired, 0);
@@ -225,7 +225,7 @@ async fn a_failing_step_does_not_stop_the_rest(pool: PgPool) {
     let mailer = stub();
     let sweeps = Sweeps {
         pending_ttl: Some(Duration::from_mins(30)),
-        stripe: None,
+        payments: None,
     };
     let e = run_once(&pool, &mailer, &sweeps).await.expect_err("fails");
     assert_eq!(e.to_string(), "worker pass: expiry failed (see log)");
@@ -244,6 +244,7 @@ async fn intent(pool: &PgPool, shop: Uuid, order: Uuid, id: &str) {
             id: new_id(),
             shop_id: shop,
             order_id: order,
+            provider: commercerack_payments::ledger::Provider::Stripe,
             stripe_intent_id: id.into(),
             amount_minor: 1999,
             currency: "USD".into(),
@@ -279,7 +280,7 @@ async fn expiry_closes_the_intent_in_the_same_pass(pool: PgPool) {
     intent(&pool, shop, order, "pi_once_1").await;
     let sweeps = Sweeps {
         pending_ttl: Some(Duration::from_mins(30)),
-        stripe: Some(Config {
+        payments: Some(Config {
             stripe_secret_key: "sk_test_123".into(),
             stripe_api_base: Some(server.uri()),
             ..Config::default()

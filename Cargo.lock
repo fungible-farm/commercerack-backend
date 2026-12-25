@@ -1361,6 +1361,8 @@ dependencies = [
  "form_urlencoded",
  "http-body-util",
  "proptest",
+ "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "sqlx",
