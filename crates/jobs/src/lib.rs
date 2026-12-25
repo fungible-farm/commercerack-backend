@@ -28,7 +28,7 @@ use apalis::prelude::{BoxDynError, Data, TaskBuilder, WorkerBuilder};
 use apalis_postgres::{PgTask, PostgresStorage};
 use commercerack_events::{self as events, OutboxEvent, Topic};
 use commercerack_notify::render::template_for;
-use commercerack_notify::{Mailer, RenderError, Wording, render, render_with};
+use commercerack_notify::{Mailer, Wording, render, render_with};
 use commercerack_payments::sweep::{SweepReport, Sweeper};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -145,13 +145,13 @@ pub async fn deliver(deps: &Deps, e: &OutboxEvent) -> Result<bool, JobsError> {
     let own = subject
         .zip(message)
         .map(|(subject, message)| Wording { subject, message });
-    let mail = match render_with(topic, &shop, &e.payload, own.as_ref()) {
-        // the customer gets the built-in wording rather than nothing
-        Err(RenderError::Template(err)) if own.is_some() => {
+    let mail = match own {
+        // if the shop's own wording fails, the customer gets the built-in one rather than nothing
+        Some(own) => render_with(topic, &shop, &e.payload, Some(&own)).or_else(|err| {
             tracing::warn!(shop_id = %e.shop_id, template = name, error = %err, "own email wording failed");
-            render(topic, &shop, &e.payload)?
-        }
-        r => r?,
+            render(topic, &shop, &e.payload)
+        })?,
+        None => render(topic, &shop, &e.payload)?,
     };
     let Some(mut mail) = mail else {
         return Ok(false);
