@@ -117,7 +117,7 @@ impl T {
     async fn export(&self, dataset: &str) -> String {
         let mut csv = String::new();
         let mut path = format!("/exports/{dataset}");
-        loop {
+        for _ in 0..100 {
             let v = self.send(OK, "POST", &path, None).await;
             csv.push_str(v["csv"].as_str().expect("csv"));
             let Some(next) = v["next"].as_str() else {
@@ -125,6 +125,7 @@ impl T {
             };
             path = format!("/exports/{dataset}?after={next}");
         }
+        panic!("the export of {dataset} does not end");
     }
 
     /// The number of pages and the same file, read one product, variant, customer or order at a time.
