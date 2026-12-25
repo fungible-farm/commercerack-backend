@@ -17,7 +17,8 @@ Headless Shopify-alternative backend on Postgres.
 | discount | discount codes: pure `amount` (percentage bps / fixed, min subtotal, window, usage limit) + repo with atomic `redeem` |
 | giftcard | gift cards: hashed codes, ledger + cached balance, row-locked `redeem`, `refund_order` |
 | cart | carts + lines priced server-side; discount → shipping → tax in `totals`, gift card tender in `totals.due` |
-| order | checkout → order snapshot, financial state machine, cancel, fulfill |
+| rules | pure rules shared with the browser (wasm32): order state machine, what may be cancelled / fulfilled |
+| order | checkout → order snapshot, cancel, fulfill |
 | payments | Stripe PaymentIntents (card, Apple Pay, Google Pay), signed webhooks → `order::record_payment` (`docs/payments.md`) |
 | media | upload checks (magic bytes vs declared type, size), bounded thumbnails (`image`), object_store (fs / S3 / memory) |
 | events | transactional outbox (`outbox_events`): `publish` in the state-change tx, relay `drain` (SKIP LOCKED) |
@@ -173,7 +174,7 @@ shops with no rates ship free. Cart JSON adds `weight_g`, `shipping_rate`, `tax_
 
 Checkout is idempotent per cart. Oversell → 409 (row locks in variant-id order; concurrent last-unit test).
 Financial states: `pending → authorized → partially_paid → paid → partially_refunded → refunded`, `voided`
-(`crates/order/src/state.rs`, cases in `tests/fixtures/financial_transitions.json`). A capture that would make
+(`crates/rules/src/order.rs`, cases in `tests/fixtures/financial_transitions.json`). A capture that would make
 `paid > total` is rejected. Verification layers (proptest, mutants): `docs/verification.md`.
 
 ### Product media

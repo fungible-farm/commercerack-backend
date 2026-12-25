@@ -14,7 +14,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::extract::{Body, commit, tx};
+use crate::extract::{Body, commit, staff_tx};
 
 type R<T> = Result<Json<T>, Error>;
 type Created<T> = Result<(StatusCode, Json<T>), Error>;
@@ -33,7 +33,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
 #[utoipa::path(get, path = "/discount_codes", tag = "admin", security(("bearer" = [])),
     responses((status = 200, body = Vec<DiscountCode>)))]
 async fn list_discounts(State(st): State<AppState>, s: Staff) -> R<Vec<DiscountCode>> {
-    let mut t = tx(&st, s.shop_id).await?;
+    let mut t = staff_tx(&st, &s).await?;
     let v = discounts::list(&mut t).await?;
     commit(t).await?;
     Ok(Json(v))
@@ -47,7 +47,7 @@ async fn create_discount(
     Body(b): Body<DiscountInput>,
 ) -> Created<DiscountCode> {
     s.require(Role::Admin)?;
-    let mut t = tx(&st, s.shop_id).await?;
+    let mut t = staff_tx(&st, &s).await?;
     let d = discounts::create(&mut t, s.shop_id, b).await?;
     commit(t).await?;
     Ok((StatusCode::CREATED, Json(d)))
@@ -60,7 +60,7 @@ async fn get_discount(
     s: Staff,
     Path(id): Path<Uuid>,
 ) -> R<DiscountCode> {
-    let mut t = tx(&st, s.shop_id).await?;
+    let mut t = staff_tx(&st, &s).await?;
     let d = discounts::get(&mut t, id).await?;
     commit(t).await?;
     Ok(Json(d))
@@ -76,7 +76,7 @@ async fn update_discount(
     Body(b): Body<DiscountInput>,
 ) -> R<DiscountCode> {
     s.require(Role::Admin)?;
-    let mut t = tx(&st, s.shop_id).await?;
+    let mut t = staff_tx(&st, &s).await?;
     let d = discounts::update(&mut t, id, b).await?;
     commit(t).await?;
     Ok(Json(d))
@@ -90,7 +90,7 @@ async fn delete_discount(
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, Error> {
     s.require(Role::Admin)?;
-    let mut t = tx(&st, s.shop_id).await?;
+    let mut t = staff_tx(&st, &s).await?;
     discounts::delete(&mut t, id).await?;
     commit(t).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -101,7 +101,7 @@ async fn delete_discount(
 #[utoipa::path(get, path = "/gift_cards", tag = "admin", security(("bearer" = [])),
     responses((status = 200, body = Vec<GiftCard>)))]
 async fn list_gift_cards(State(st): State<AppState>, s: Staff) -> R<Vec<GiftCard>> {
-    let mut t = tx(&st, s.shop_id).await?;
+    let mut t = staff_tx(&st, &s).await?;
     let v = cards::list(&mut t).await?;
     commit(t).await?;
     Ok(Json(v))
@@ -121,7 +121,7 @@ async fn issue_gift_card(
         .fetch_one(&st.pool)
         .await
         .map_err(commercerack_db::map_err)?;
-    let mut t = tx(&st, s.shop_id).await?;
+    let mut t = staff_tx(&st, &s).await?;
     let g = cards::issue(&mut t, s.shop_id, parse_currency(&cur)?, b).await?;
     commit(t).await?;
     Ok((StatusCode::CREATED, Json(g)))
@@ -141,7 +141,7 @@ async fn get_gift_card(
     s: Staff,
     Path(id): Path<Uuid>,
 ) -> R<GiftCardDetail> {
-    let mut t = tx(&st, s.shop_id).await?;
+    let mut t = staff_tx(&st, &s).await?;
     let (card, transactions) = cards::get(&mut t, id).await?;
     commit(t).await?;
     Ok(Json(GiftCardDetail { card, transactions }))
@@ -162,7 +162,7 @@ async fn set_gift_card(
     Body(b): Body<GiftCardPatch>,
 ) -> R<GiftCard> {
     s.require(Role::Admin)?;
-    let mut t = tx(&st, s.shop_id).await?;
+    let mut t = staff_tx(&st, &s).await?;
     let g = cards::set_active(&mut t, id, b.active).await?;
     commit(t).await?;
     Ok(Json(g))
@@ -178,7 +178,7 @@ async fn adjust_gift_card(
     Body(b): Body<AdjustInput>,
 ) -> R<GiftCard> {
     s.require(Role::Admin)?;
-    let mut t = tx(&st, s.shop_id).await?;
+    let mut t = staff_tx(&st, &s).await?;
     let g = cards::adjust(&mut t, s.shop_id, id, b).await?;
     commit(t).await?;
     Ok(Json(g))

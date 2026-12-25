@@ -19,7 +19,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::extract::{commit, tx};
+use crate::extract::{commit, staff_tx, tx};
 
 /// Hard ceiling on the request body for these routes (axum → 413). The configured
 /// `media_max_bytes` is enforced while streaming the `file` part (→ 422).
@@ -174,7 +174,7 @@ async fn upload(
         .await
         .map_err(internal)?;
     let saved = async {
-        let mut t = tx(&st, s.shop_id).await?;
+        let mut t = staff_tx(&st, &s).await?;
         let out = repo::add_media(&mut t, s.shop_id, product_id, &m).await?;
         commit(t).await?;
         Ok::<_, Error>(out)
@@ -199,7 +199,7 @@ async fn delete(
     Path((product_id, media_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, Error> {
     s.require(Role::Admin)?;
-    let mut t = tx(&st, s.shop_id).await?;
+    let mut t = staff_tx(&st, &s).await?;
     let (key, thumb) = repo::delete_media(&mut t, product_id, media_id).await?;
     commit(t).await?;
     for k in [key, thumb] {

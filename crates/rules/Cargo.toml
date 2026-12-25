@@ -1,0 +1,23 @@
+[package]
+name = "commercerack-rules"
+description = "Pure business rules shared by the server and the browser (wasm32): no I/O, no database, few dependencies"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+# utoipa schemas for the server's OpenAPI document; browsers leave it off
+openapi = ["dep:utoipa"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+utoipa = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest.workspace = true
+proptest-state-machine.workspace = true
+
+[lints]
+workspace = true

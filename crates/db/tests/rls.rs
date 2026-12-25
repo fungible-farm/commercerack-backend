@@ -122,6 +122,8 @@ async fn crk_app_grants_are_narrow(pool: PgPool) {
             "create shops",
         ),
         ("DELETE FROM stripe_events", "delete stripe_events"),
+        ("UPDATE audit_log SET action = 'x'", "rewrite the audit log"),
+        ("DELETE FROM audit_log", "delete the audit log"),
         (
             "SELECT count(*) FROM oidc_revocations",
             "read oidc_revocations",

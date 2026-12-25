@@ -91,6 +91,10 @@ pub struct Staff {
     pub actor_id: Id,
     pub role: Role,
     pub via_api_key: bool,
+    /// Sign-in name (email / Entra name) or API key name.
+    pub name: String,
+    /// Set when the request changes something; [`crate::audit::record`] stores it with the change.
+    pub change: Option<crate::audit::Change>,
 }
 
 impl Staff {
@@ -179,7 +183,8 @@ where
 
 /// Every authenticated admin request is an `audit` event (who, which shop, what); joins `admin.login`
 /// (Entra oid / agent client id) on `staff_id`.
-fn audited(parts: &Parts, s: Staff) -> Staff {
+fn audited(parts: &Parts, mut s: Staff) -> Staff {
+    s.change = crate::audit::Change::of(parts);
     tracing::info!(target: "audit", event = "admin.request", method = %parts.method, path = parts.uri.path(),
         shop_id = %s.shop_id, staff_id = %s.actor_id, role = s.role.as_str(), api_key = s.via_api_key);
     s
@@ -199,17 +204,15 @@ where
             // role read live so demotions take effect immediately. staff_users has forced RLS: read it in
             // the session's tenant tx, or a non-superuser login sees no rows (review B2).
             let mut tx = commercerack_db::tenant_tx(&pool, shop_id).await.db()?;
-            let role: Option<String> =
-                sqlx::query_scalar("SELECT role FROM staff_users WHERE id = $1")
+            let row: Option<(String, String)> =
+                sqlx::query_as("SELECT role, email::text FROM staff_users WHERE id = $1")
                     .bind(uid)
                     .fetch_optional(&mut *tx)
                     .await
                     .db()?;
             tx.commit().await.db()?;
-            let role = role
-                .as_deref()
-                .and_then(Role::parse)
-                .ok_or(Error::Unauthorized)?;
+            let (role, name) = row.ok_or(Error::Unauthorized)?;
+            let role = Role::parse(&role).ok_or(Error::Unauthorized)?;
             return Ok(audited(
                 parts,
                 Staff {
@@ -217,10 +220,12 @@ where
                     actor_id: uid,
                     role,
                     via_api_key: false,
+                    name,
+                    change: None,
                 },
             ));
         }
-        let (shop_id, key_id, role) = token::lookup_api_key(&pool, t)
+        let (shop_id, key_id, role, name) = token::lookup_api_key(&pool, t)
             .await?
             .ok_or(Error::Unauthorized)?;
         Ok(audited(
@@ -230,6 +235,8 @@ where
                 actor_id: key_id,
                 role,
                 via_api_key: true,
+                name,
+                change: None,
             },
         ))
     }

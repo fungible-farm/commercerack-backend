@@ -101,6 +101,18 @@ resource adminsRole 'Microsoft.Graph/appRoleAssignedTo@v1.0' = {
 
 ## Audit log
 
+Two records with different jobs:
+
+- **`audit_log` table** (`commercerack_auth::audit`): successful sign-ins and every change made through
+  `/admin/api/v1`, with actor (`staff:<id>` / `api_key:<id>`), name and role at that time, action
+  (`POST /orders/{id}/fulfill`) and path. Written in the change's own transaction, so an entry exists iff the
+  change committed. Exceptions: `POST /api-keys` commits its entry first; a refused manual transaction keeps
+  its ledger row and therefore its entry. Request code cannot update or delete entries.
+  Read it with `GET /admin/api/v1/audit-log` (admin and owner; `limit` ≤ 250, `before=<id>`), or in the admin UI.
+- **`audit` log events**, below: every request, reads and refusals included, for shipping to a SIEM.
+
+### Log events
+
 Every event is a `tracing` event with target `audit`. Run with JSON logs (`RUST_LOG=info,audit=info`) and ship
 them to Log Analytics, where they can be joined with Entra sign-in logs and agent logs on `entra_oid`, `azp` and
 time.

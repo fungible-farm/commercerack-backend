@@ -3,7 +3,7 @@
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use commercerack_auth::{Role, Staff, token};
+use commercerack_auth::{Role, Staff, audit, token};
 use commercerack_catalog::{self as catalog, repo};
 use commercerack_core::{Currency, Error, money::parse_currency};
 use commercerack_customer as customer;
@@ -16,7 +16,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::extract::{Body, commit, tx};
+use crate::extract::{Body, commit, staff_tx, tx};
 
 type R<T> = Result<Json<T>, Error>;
 
@@ -27,6 +27,8 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(entra_link))
         .routes(routes!(logout))
         .routes(routes!(shop))
+        .routes(routes!(me))
+        .routes(routes!(audit_log))
         .routes(routes!(
             get_identity_provider,
             put_identity_provider,
@@ -75,7 +77,7 @@ pub struct IdentityProvider {
     responses((status = 200, body = IdentityProvider), (status = 404)))]
 async fn get_identity_provider(State(st): State<AppState>, s: Staff) -> R<IdentityProvider> {
     s.require(Role::Admin)?;
-    let mut t = tx(&st, s.shop_id).await?;
+    let mut t = staff_tx(&st, &s).await?;
     let row: Option<(String, Vec<String>)> =
         sqlx::query_as("SELECT issuer, audiences FROM shop_identity_providers")
             .fetch_optional(&mut *t)
@@ -107,7 +109,7 @@ async fn put_identity_provider(
         issuer: b.issuer.clone(),
         audiences: audiences.clone(),
     })?;
-    let mut t = tx(&st, s.shop_id).await?;
+    let mut t = staff_tx(&st, &s).await?;
     sqlx::query(
         "INSERT INTO shop_identity_providers (shop_id, issuer, audiences) VALUES ($1, $2, $3) \
          ON CONFLICT (shop_id) DO UPDATE SET issuer = excluded.issuer, audiences = excluded.audiences",
@@ -135,7 +137,7 @@ async fn delete_identity_provider(
     s: Staff,
 ) -> Result<StatusCode, Error> {
     s.require(Role::Owner)?;
-    let mut t = tx(&st, s.shop_id).await?;
+    let mut t = staff_tx(&st, &s).await?;
     sqlx::query("DELETE FROM shop_identity_providers")
         .execute(&mut *t)
         .await
@@ -195,6 +197,9 @@ async fn login(
             shop_id = %shop_id, ip = %ip.0);
         return Err(Error::Unauthorized);
     };
+    let mut t = tx(&st, shop_id).await?;
+    audit::record_sign_in(&mut t, shop_id, uid, "password").await?;
+    commit(t).await?;
     let token = token::create_session(
         &st.pool,
         shop_id,
@@ -276,6 +281,7 @@ async fn entra_login(
         audit_denied("link_required");
         return Err(Error::Forbidden);
     };
+    audit::record_sign_in(&mut db, shop_id, uid, "entra").await?;
     commit(db).await?;
     let token = token::create_session(
         &st.pool,
@@ -318,7 +324,7 @@ async fn entra_link(
     st.limits.sso(&ip)?;
     let c: EntraClaims = entra.verifier.verify_claims(&b.access_token).await?;
     let issuer = &entra.verifier.config().issuer;
-    let mut db = tx(&st, s.shop_id).await?;
+    let mut db = staff_tx(&st, &s).await?;
     let linked = commercerack_auth::entra::link_staff(
         &mut db,
         s.shop_id,
@@ -410,14 +416,62 @@ pub struct ShopInfo {
 
 #[utoipa::path(get, path = "/shop", tag = "admin", security(("bearer" = [])), responses((status = 200, body = ShopInfo)))]
 async fn shop(State(st): State<AppState>, s: Staff) -> R<ShopInfo> {
-    let i = sqlx::query_as(
-        "SELECT id, handle::text AS handle, name, currency FROM shops WHERE id = $1",
-    )
-    .bind(s.shop_id)
-    .fetch_one(&st.pool)
-    .await
-    .db()?;
-    Ok(Json(i))
+    shop_info(&st, s.shop_id).await.map(Json)
+}
+
+async fn shop_info(st: &AppState, id: Uuid) -> Result<ShopInfo, Error> {
+    sqlx::query_as("SELECT id, handle::text AS handle, name, currency FROM shops WHERE id = $1")
+        .bind(id)
+        .fetch_one(&st.pool)
+        .await
+        .db()
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct Me {
+    /// Staff user id, or API key id.
+    pub id: Uuid,
+    /// Sign-in name, or API key name.
+    pub name: String,
+    pub role: Role,
+    pub via_api_key: bool,
+    pub shop: ShopInfo,
+}
+
+/// Who this token belongs to and what it may do; the admin UI builds its menu from `role`.
+#[utoipa::path(get, path = "/me", tag = "admin", security(("bearer" = [])), responses((status = 200, body = Me), (status = 401)))]
+async fn me(State(st): State<AppState>, s: Staff) -> R<Me> {
+    let shop = shop_info(&st, s.shop_id).await?;
+    Ok(Json(Me {
+        id: s.actor_id,
+        name: s.name,
+        role: s.role,
+        via_api_key: s.via_api_key,
+        shop,
+    }))
+}
+
+#[derive(Deserialize, IntoParams)]
+pub struct AuditQuery {
+    /// 1 to 250, default 50.
+    pub limit: Option<i64>,
+    /// Last id of the previous page.
+    pub before: Option<Uuid>,
+}
+
+/// Sign-ins and changes made through the admin, newest first. Admin only.
+#[utoipa::path(get, path = "/audit-log", tag = "admin", security(("bearer" = [])), params(AuditQuery),
+    responses((status = 200, body = Vec<audit::AuditEntry>), (status = 403)))]
+async fn audit_log(
+    State(st): State<AppState>,
+    s: Staff,
+    Query(q): Query<AuditQuery>,
+) -> R<Vec<audit::AuditEntry>> {
+    s.require(Role::Admin)?;
+    let mut t = staff_tx(&st, &s).await?;
+    let l = audit::list(&mut t, q.before, q.limit.unwrap_or(50)).await?;
+    commit(t).await?;
+    Ok(Json(l))
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -444,6 +498,9 @@ async fn create_api_key(
     if s.via_api_key || b.role > s.role {
         return Err(Error::Forbidden); // keys cannot mint keys; no privilege escalation
     }
+    // `api_keys` is out of reach of the tenant tx, so the entry is committed first: a key never exists
+    // unrecorded. One connection at a time (Lambda pools hold 1-2).
+    commit(staff_tx(&st, &s).await?).await?;
     let (id, token) = token::create_api_key(&st.pool, s.shop_id, &b.name, b.role).await?;
     Ok((StatusCode::CREATED, Json(ApiKeyCreated { id, token })))
 }
@@ -458,7 +515,7 @@ async fn list_products(
     Query(q): Query<catalog::ProductQuery>,
 ) -> R<catalog::Page<catalog::Product>> {
     let cur = currency(&st, s.shop_id).await?;
-    let mut t = tx(&st, s.shop_id).await?;
+    let mut t = staff_tx(&st, &s).await?;
     let p = repo::list_products(&mut t, cur, &q, false).await?;
     commit(t).await?;
     Ok(Json(p))
@@ -473,7 +530,7 @@ async fn create_product(
 ) -> Result<(StatusCode, Json<catalog::Product>), Error> {
     s.require(Role::Admin)?;
     let cur = currency(&st, s.shop_id).await?;
-    let mut t = tx(&st, s.shop_id).await?;
+    let mut t = staff_tx(&st, &s).await?;
     let p = repo::create_product(&mut t, s.shop_id, cur, b).await?;
     commit(t).await?;
     Ok((StatusCode::CREATED, Json(p)))
@@ -486,7 +543,7 @@ async fn get_product(
     Path(id): Path<Uuid>,
 ) -> R<catalog::Product> {
     let cur = currency(&st, s.shop_id).await?;
-    let mut t = tx(&st, s.shop_id).await?;
+    let mut t = staff_tx(&st, &s).await?;
     let p = repo::get_product(&mut t, cur, id).await?;
     commit(t).await?;
     Ok(Json(p))
@@ -502,7 +559,7 @@ async fn update_product(
 ) -> R<catalog::Product> {
     s.require(Role::Admin)?;
     let cur = currency(&st, s.shop_id).await?;
-    let mut t = tx(&st, s.shop_id).await?;
+    let mut t = staff_tx(&st, &s).await?;
     let p = repo::update_product(&mut t, cur, id, b).await?;
     commit(t).await?;
     Ok(Json(p))
@@ -515,7 +572,7 @@ async fn delete_product(
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, Error> {
     s.require(Role::Admin)?;
-    let mut t = tx(&st, s.shop_id).await?;
+    let mut t = staff_tx(&st, &s).await?;
     let keys = repo::media_keys(&mut t, id).await?;
     repo::delete_product(&mut t, id).await?;
     commit(t).await?;
@@ -537,7 +594,7 @@ async fn add_variant(
 ) -> Result<(StatusCode, Json<catalog::Product>), Error> {
     s.require(Role::Admin)?;
     let cur = currency(&st, s.shop_id).await?;
-    let mut t = tx(&st, s.shop_id).await?;
+    let mut t = staff_tx(&st, &s).await?;
     let p = repo::add_variant(&mut t, s.shop_id, cur, id, b).await?;
     commit(t).await?;
     Ok((StatusCode::CREATED, Json(p)))
@@ -553,7 +610,7 @@ async fn update_variant(
 ) -> R<catalog::Product> {
     s.require(Role::Admin)?;
     let cur = currency(&st, s.shop_id).await?;
-    let mut t = tx(&st, s.shop_id).await?;
+    let mut t = staff_tx(&st, &s).await?;
     let p = repo::update_variant(&mut t, cur, id, b).await?;
     commit(t).await?;
     Ok(Json(p))
@@ -566,7 +623,7 @@ async fn delete_variant(
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, Error> {
     s.require(Role::Admin)?;
-    let mut t = tx(&st, s.shop_id).await?;
+    let mut t = staff_tx(&st, &s).await?;
     repo::delete_variant(&mut t, id).await?;
     commit(t).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -574,7 +631,7 @@ async fn delete_variant(
 
 #[utoipa::path(get, path = "/collections", tag = "admin", security(("bearer" = [])), responses((status = 200, body = Vec<catalog::Collection>)))]
 async fn list_collections(State(st): State<AppState>, s: Staff) -> R<Vec<catalog::Collection>> {
-    let mut t = tx(&st, s.shop_id).await?;
+    let mut t = staff_tx(&st, &s).await?;
     let c = repo::list_collections(&mut t, false).await?;
     commit(t).await?;
     Ok(Json(c))
@@ -588,7 +645,7 @@ async fn create_collection(
     Body(b): Body<catalog::CollectionInput>,
 ) -> Result<(StatusCode, Json<catalog::Collection>), Error> {
     s.require(Role::Admin)?;
-    let mut t = tx(&st, s.shop_id).await?;
+    let mut t = staff_tx(&st, &s).await?;
     let c = repo::create_collection(&mut t, s.shop_id, b).await?;
     commit(t).await?;
     Ok((StatusCode::CREATED, Json(c)))
@@ -609,7 +666,7 @@ async fn set_collection_products(
     Body(b): Body<CollectionProducts>,
 ) -> Result<StatusCode, Error> {
     s.require(Role::Admin)?;
-    let mut t = tx(&st, s.shop_id).await?;
+    let mut t = staff_tx(&st, &s).await?;
     repo::set_collection_products(&mut t, s.shop_id, id, &b.product_ids).await?;
     commit(t).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -619,7 +676,7 @@ async fn set_collection_products(
 
 #[utoipa::path(get, path = "/locations", tag = "admin", security(("bearer" = [])), responses((status = 200, body = Vec<inventory::Location>)))]
 async fn list_locations(State(st): State<AppState>, s: Staff) -> R<Vec<inventory::Location>> {
-    let mut t = tx(&st, s.shop_id).await?;
+    let mut t = staff_tx(&st, &s).await?;
     let l = inventory::list_locations(&mut t).await?;
     commit(t).await?;
     Ok(Json(l))
@@ -638,7 +695,7 @@ async fn create_location(
     Body(b): Body<NewLocation>,
 ) -> Result<(StatusCode, Json<inventory::Location>), Error> {
     s.require(Role::Admin)?;
-    let mut t = tx(&st, s.shop_id).await?;
+    let mut t = staff_tx(&st, &s).await?;
     let l = inventory::create_location(&mut t, s.shop_id, &b.name, false).await?;
     commit(t).await?;
     Ok((StatusCode::CREATED, Json(l)))
@@ -657,7 +714,7 @@ async fn get_inventory(
     s: Staff,
     Path(id): Path<Uuid>,
 ) -> R<InventoryView> {
-    let mut t = tx(&st, s.shop_id).await?;
+    let mut t = staff_tx(&st, &s).await?;
     let levels = inventory::levels_for_variant(&mut t, id).await?;
     if levels.is_empty() {
         return Err(Error::NotFound);
@@ -683,7 +740,7 @@ async fn set_inventory(
     Body(b): Body<SetInventory>,
 ) -> R<inventory::Level> {
     s.require(Role::Staff)?;
-    let mut t = tx(&st, s.shop_id).await?;
+    let mut t = staff_tx(&st, &s).await?;
     let loc = match b.location_id {
         Some(l) => l,
         None => inventory::default_location(&mut t).await?,
@@ -719,7 +776,7 @@ async fn adjust_inventory(
     ) {
         return Err(Error::invalid("order reasons are system-managed"));
     }
-    let mut t = tx(&st, s.shop_id).await?;
+    let mut t = staff_tx(&st, &s).await?;
     let loc = match b.location_id {
         Some(l) => l,
         None => inventory::default_location(&mut t).await?,
@@ -757,7 +814,7 @@ async fn list_customers(
     s: Staff,
     Query(q): Query<CustomerQuery>,
 ) -> R<Vec<customer::CustomerProfile>> {
-    let mut t = tx(&st, s.shop_id).await?;
+    let mut t = staff_tx(&st, &s).await?;
     let c = customer::list(&mut t, q.before, q.limit.unwrap_or(50), q.email.as_deref()).await?;
     commit(t).await?;
     Ok(Json(c))
@@ -769,7 +826,7 @@ async fn get_customer(
     s: Staff,
     Path(id): Path<Uuid>,
 ) -> R<customer::CustomerProfile> {
-    let mut t = tx(&st, s.shop_id).await?;
+    let mut t = staff_tx(&st, &s).await?;
     let c = customer::get(&mut t, id).await?;
     commit(t).await?;
     Ok(Json(c))
@@ -784,7 +841,7 @@ async fn list_orders(
     s: Staff,
     Query(q): Query<order::OrderQuery>,
 ) -> R<Vec<order::Order>> {
-    let mut t = tx(&st, s.shop_id).await?;
+    let mut t = staff_tx(&st, &s).await?;
     let o = order::list(&mut t, None, &q).await?;
     commit(t).await?;
     Ok(Json(o))
@@ -792,7 +849,7 @@ async fn list_orders(
 
 #[utoipa::path(get, path = "/orders/{id}", tag = "admin", security(("bearer" = [])), responses((status = 200, body = order::Order)))]
 async fn get_order(State(st): State<AppState>, s: Staff, Path(id): Path<Uuid>) -> R<order::Order> {
-    let mut t = tx(&st, s.shop_id).await?;
+    let mut t = staff_tx(&st, &s).await?;
     let o = order::get(&mut t, id).await?;
     commit(t).await?;
     Ok(Json(o))
@@ -813,7 +870,7 @@ async fn cancel_order(
     Body(b): Body<CancelOrder>,
 ) -> R<order::Order> {
     s.require(Role::Admin)?;
-    let mut t = tx(&st, s.shop_id).await?;
+    let mut t = staff_tx(&st, &s).await?;
     let o = order::cancel(&mut t, s.shop_id, id, &b.reason).await?;
     commit(t).await?;
     Ok(Json(o))
@@ -833,7 +890,7 @@ async fn fulfill_order(
     Body(b): Body<FulfillOrder>,
 ) -> R<order::Order> {
     s.require(Role::Staff)?;
-    let mut t = tx(&st, s.shop_id).await?;
+    let mut t = staff_tx(&st, &s).await?;
     let o = order::fulfill(&mut t, s.shop_id, id, b.tracking.as_deref()).await?;
     commit(t).await?;
     Ok(Json(o))
@@ -856,7 +913,7 @@ async fn record_transaction(
     Body(b): Body<ManualTransaction>,
 ) -> R<order::Order> {
     s.require(Role::Admin)?;
-    let mut t = tx(&st, s.shop_id).await?;
+    let mut t = staff_tx(&st, &s).await?;
     let out = order::record_payment(
         &mut t,
         s.shop_id,

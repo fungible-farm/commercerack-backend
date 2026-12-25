@@ -197,6 +197,29 @@ async fn app_role_from_managed_group_controls_access(pool: PgPool) {
         StatusCode::OK
     );
     assert_eq!(t.can_write(&tok).await, StatusCode::CREATED);
+    // the admin UI's identity, and the sign-in + change recorded under her name
+    let (_, me) = t.call("GET", "/admin/api/v1/me", Some(&tok), None).await;
+    assert_eq!(
+        (&me["name"], &me["role"]),
+        (&json!("alice@corp.test"), &json!("admin"))
+    );
+    let (_, log) = t
+        .call("GET", "/admin/api/v1/audit-log", Some(&tok), None)
+        .await;
+    let got: Vec<_> = log
+        .as_array()
+        .expect("list")
+        .iter()
+        .map(|e| (&e["actor_name"], &e["action"], &e["subject"]))
+        .collect();
+    let alice = json!("alice@corp.test");
+    assert_eq!(
+        got,
+        [
+            (&alice, &json!("POST /locations"), &json!("/locations")),
+            (&alice, &json!("sign_in"), &json!("entra")),
+        ]
+    );
     let first = t.staff("alice@corp.test").await;
     assert_eq!(first.len(), 1);
     assert_eq!(first[0].1, "admin");

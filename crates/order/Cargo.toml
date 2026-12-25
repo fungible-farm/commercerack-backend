@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 commercerack-core.workspace = true
+commercerack-rules = { workspace = true, features = ["openapi"] }
 commercerack-db.workspace = true
 commercerack-events.workspace = true
 serde.workspace = true
@@ -26,8 +27,6 @@ commercerack-discount.workspace = true
 commercerack-giftcard.workspace = true
 
 [dev-dependencies]
-proptest.workspace = true
-proptest-state-machine.workspace = true
 http-body-util.workspace = true
 tower.workspace = true
 serde_json.workspace = true

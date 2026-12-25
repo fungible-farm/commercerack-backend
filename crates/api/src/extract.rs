@@ -1,6 +1,7 @@
 //! JSON body extractor whose rejection uses the API error envelope (axum's default is plain text).
 
 use axum::extract::{FromRequest, Request};
+use commercerack_auth::Staff;
 use commercerack_core::Error;
 use commercerack_db::Tx;
 use serde::de::DeserializeOwned;
@@ -25,6 +26,13 @@ pub async fn tx(st: &AppState, shop_id: Uuid) -> Result<Tx, Error> {
     commercerack_db::tenant_tx(&st.pool, shop_id)
         .await
         .map_err(commercerack_db::map_err)
+}
+
+/// Tenant tx for an admin request; a change is recorded in `audit_log` inside it.
+pub async fn staff_tx(st: &AppState, s: &Staff) -> Result<Tx, Error> {
+    let mut t = tx(st, s.shop_id).await?;
+    commercerack_auth::audit::record(&mut t, s).await?;
+    Ok(t)
 }
 
 pub async fn commit(t: Tx) -> Result<(), Error> {

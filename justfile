@@ -12,6 +12,10 @@ rust-ci:
     cargo clippy --workspace --all-targets -- -D warnings
     cargo test --workspace
 
+# the shared rules must build for the browser (anycommerce wasm-api depends on them)
+rules-wasm:
+    cargo clippy -p commercerack-rules --target wasm32-unknown-unknown -- -D warnings
+
 # CI policy for the review workflow (dispatch-only on the default branch, pins, least privilege, key
 # never meets PR code or PR agent config, read-only agent, leak check) + tests of its scripts; needs python3 + PyYAML
 workflow-policy:
@@ -52,7 +56,7 @@ test-db:
     @echo 'export DATABASE_URL=postgres://postgres@127.0.0.1:55432/postgres'
 
 # pure (no-I/O) sources under mutation test; DB code is proven by api-test instead
-mutants_files := "-f crates/core/src/money.rs -f crates/core/src/duration.rs -f crates/core/src/address.rs -f crates/core/src/email.rs -f crates/shipping/src/lib.rs -f crates/tax/src/lib.rs -f crates/order/src/state.rs -f crates/catalog/src/variants.rs -f crates/cart/src/pricing.rs -f crates/discount/src/lib.rs -f crates/giftcard/src/lib.rs -f crates/media/src/sniff.rs -f crates/media/src/image_ops.rs -f crates/notify/src/format.rs -f crates/notify/src/render.rs -f crates/payments/src/amount.rs -f crates/inventory/src/alloc.rs"
+mutants_files := "-f crates/core/src/money.rs -f crates/core/src/duration.rs -f crates/core/src/address.rs -f crates/core/src/email.rs -f crates/shipping/src/lib.rs -f crates/tax/src/lib.rs -f crates/rules/src/order.rs -f crates/catalog/src/variants.rs -f crates/cart/src/pricing.rs -f crates/discount/src/lib.rs -f crates/giftcard/src/lib.rs -f crates/media/src/sniff.rs -f crates/media/src/image_ops.rs -f crates/notify/src/format.rs -f crates/notify/src/render.rs -f crates/payments/src/amount.rs -f crates/inventory/src/alloc.rs"
 
 # mutation testing (cargo-mutants) of the pure crates; report in mutants.out/
 mutants *args:
