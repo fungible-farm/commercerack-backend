@@ -6222,9 +6222,11 @@ async fn customer_addresses_and_notes(pool: PgPool) {
     let notes = format!("{page}/notes");
     let say = |n: usize| Some(json!({"body": "é".repeat(n)}));
     t.adm(&tok, NEW, "POST", &notes, say(5000)).await;
-    t.adm(&tok, BAD, "POST", &notes, say(5001)).await;
-    t.adm(&tok, BAD, "POST", &notes, Some(json!({"body": " "})))
-        .await;
+    for wrong in [say(5001), Some(json!({"body": " "}))] {
+        let v = t.adm(&tok, BAD, "POST", &notes, wrong).await;
+        // the reason, not only the refusal: the table's own CHECK refuses too
+        assert!(v.to_string().contains("1 to 5000 characters"), "{v}");
+    }
     t.adm(&tok, NONE, "POST", &format!("{nobody}/notes"), say(1))
         .await;
     let v = t
