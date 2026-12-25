@@ -881,10 +881,12 @@ async fn an_import_survives_passes_that_stop(pool: PgPool) {
 
     // out of time at once, then a pass that finishes
     let pass = |budget| run_due(&t.pool, budget, 100);
+    // far more than it takes, and still an end if a pass never gets done
+    let ample = Duration::from_secs(30 + rows.unsigned_abs() / 50);
     assert_eq!(pass(Duration::ZERO).await.expect("pass"), 0);
     let batches = usize::try_from((rows - 100) / 100).expect("n");
-    assert_eq!(pass(Duration::from_mins(5)).await.expect("pass"), batches);
-    assert_eq!(pass(Duration::from_mins(5)).await.expect("pass"), 0);
+    assert_eq!(pass(ample).await.expect("pass"), batches);
+    assert_eq!(pass(ample).await.expect("pass"), 0);
 
     let done = t.run(&i).await;
     assert_eq!(
