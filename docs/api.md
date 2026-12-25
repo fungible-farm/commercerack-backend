@@ -153,6 +153,24 @@ shops with no rates ship free. Cart JSON adds `weight_g`, `shipping_rate`, `tax_
   gives the discount use back (redemption deleted, `usage_count − 1`, once-per-customer slot freed).
   Code attempts are rate-limited per IP (see HTTP).
 
+### Customers (admin)
+
+| call | role | does |
+|---|---|---|
+| `GET /customers?q=&email=&tag=&accepts_marketing=&before=&limit=` | any | newest first, with `orders`, `spent_minor`, `last_order_at`. `q` = part of a name, email or phone |
+| `POST /customers` | staff | adds a customer without a login; 409 when the email is in use |
+| `GET /customers/{id}` | any | + `addresses`, `notes`. Their orders: `GET /orders?customer_id=` |
+| `PATCH /customers/{id}` | staff | name, phone, `tags`, marketing consent; `email` only while they have no login |
+| `POST /customers/{id}/addresses`, `PUT\|DELETE .../{address_id}` | staff | saved addresses; the first is the default |
+| `POST /customers/{id}/notes` | staff | staff only, like tags: the storefront serves neither |
+| `DELETE /customers/{id}` | admin | erases their personal data; 409 while an order is open and not fully shipped |
+
+Erasing (`crates/customer/src/erase.rs`) keeps each order's number, lines, amounts, dates, country and region. It removes
+the account, sessions, addresses, notes, carts, once-per-customer discount keys, and the copies in the outbox and the mail
+queue. ⚠️ It cannot reach database backups, emails already sent, logs, unparsed Stripe events or the payment provider's own
+records. A registered customer and a guest with the same email are two records: erase both. The API's login role needs
+`USAGE` on schema `apalis` and `SELECT, DELETE` on `apalis.jobs` (it has them when it also runs the worker).
+
 ### Settings (admin)
 
 Reads and writes need admin; domains, owner.

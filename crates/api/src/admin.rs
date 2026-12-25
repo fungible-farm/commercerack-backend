@@ -7,7 +7,6 @@ use commercerack_auth::{Role, Staff, audit, token};
 use commercerack_catalog::desk as catalog_desk;
 use commercerack_catalog::{self as catalog, NewMedia, repo};
 use commercerack_core::{Currency, Error, money::parse_currency, new_id};
-use commercerack_customer as customer;
 use commercerack_db::{DbResultExt, Tx};
 use commercerack_inventory as inventory;
 use commercerack_order as order;
@@ -59,8 +58,6 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(list_stock))
         .routes(routes!(get_inventory, set_inventory))
         .routes(routes!(adjust_inventory))
-        .routes(routes!(list_customers))
-        .routes(routes!(get_customer))
         .routes(routes!(list_orders))
         .routes(routes!(get_order, update_order))
         .routes(routes!(add_order_note))
@@ -1082,40 +1079,6 @@ async fn adjust_inventory(
     .await?;
     commit(t).await?;
     Ok(Json(l))
-}
-
-// ------------------------------------------------------------------ customers
-
-#[derive(Deserialize, IntoParams)]
-pub struct CustomerQuery {
-    pub limit: Option<i64>,
-    pub before: Option<Uuid>,
-    pub email: Option<String>,
-}
-
-#[utoipa::path(get, path = "/customers", tag = "admin", security(("bearer" = [])), params(CustomerQuery),
-    responses((status = 200, body = Vec<customer::CustomerProfile>)))]
-async fn list_customers(
-    State(st): State<AppState>,
-    s: Staff,
-    Query(q): Query<CustomerQuery>,
-) -> R<Vec<customer::CustomerProfile>> {
-    let mut t = staff_tx(&st, &s).await?;
-    let c = customer::list(&mut t, q.before, q.limit.unwrap_or(50), q.email.as_deref()).await?;
-    commit(t).await?;
-    Ok(Json(c))
-}
-
-#[utoipa::path(get, path = "/customers/{id}", tag = "admin", security(("bearer" = [])), responses((status = 200, body = customer::CustomerProfile)))]
-async fn get_customer(
-    State(st): State<AppState>,
-    s: Staff,
-    Path(id): Path<Uuid>,
-) -> R<customer::CustomerProfile> {
-    let mut t = staff_tx(&st, &s).await?;
-    let c = customer::get(&mut t, id).await?;
-    commit(t).await?;
-    Ok(Json(c))
 }
 
 // ------------------------------------------------------------------ orders

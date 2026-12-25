@@ -88,7 +88,7 @@ Config = defaults ← `CRK_*` env (figment). Stripe and PayPal vars are **unpref
   CREATE ROLE commercerack LOGIN PASSWORD '…' CREATEROLE;   -- CREATEROLE: first migration only, then ALTER … NOCREATEROLE
   CREATE DATABASE commercerack OWNER commercerack;
   -- after the first migrate:
-  GRANT crk_app, crk_relay TO commercerack;
+  GRANT crk_app, crk_relay, crk_platform TO commercerack;
   ```
 - The worker creates schema `apalis` itself (its own migrations).
 - Managed PG (RDS/Cloud SQL/Neon): fine; connections = `CRK_DB_MAX_CONNECTIONS` × (api replicas + workers) + headroom.

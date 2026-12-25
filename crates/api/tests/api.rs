@@ -1988,7 +1988,8 @@ async fn non_superuser_login_role_serves_admin_and_checkout(pool: PgPool) {
         .await;
     assert_eq!(s, StatusCode::CREATED, "{o}");
     settings_are_edited(&t, &tok).await;
-    let _ = su;
+    let tok = t.admin("shop-a").await; // the settings signed everyone out
+    customer_is_erased(&t, &su.pool, &tok, &small).await;
 }
 
 /// Payments under the production role split (crk_app + crk_relay + crk_platform, non-superuser): a guest
@@ -5758,4 +5759,509 @@ async fn payment_setup_is_shown_without_keys(pool: PgPool) {
         json!({"provider": "stripe", "enabled": true, "live": false, "webhook": true, "capture_later": false})
     );
     assert!(!pay.to_string().contains("sk_"), "{pay}");
+}
+
+// ------------------------------------------------------------------ customers (admin plan, phase 4)
+
+/// Tables with a row that names Ada, in every schema (superuser pool: bypasses RLS).
+async fn rows_naming_ada(su: &PgPool) -> Vec<String> {
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT format('%I.%I', schemaname, tablename) FROM pg_tables \
+         WHERE schemaname NOT IN ('pg_catalog', 'information_schema') ORDER BY 1",
+    )
+    .fetch_all(su)
+    .await
+    .expect("tables");
+    let mut found = vec![];
+    for t in tables {
+        // the queue keeps its payload as bytes
+        let row = if t == "apalis.jobs" {
+            "convert_from(x.job, 'UTF8')"
+        } else {
+            "x::text"
+        };
+        let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT count(*) FROM {t} x WHERE {row} ~* 'ada@x|lovelace|analytical|adaptable'"
+        )))
+        .fetch_one(su)
+        .await
+        .expect("scan");
+        if n > 0 {
+            found.push(t);
+        }
+    }
+    found
+}
+
+/// Ada: two orders, a login, addresses, notes, a once-only discount. Also run under the production role split.
+#[allow(clippy::too_many_lines)] // one story: buy, refuse, ship, erase, look everywhere
+async fn customer_is_erased(t: &T, su: &PgPool, tok: &str, variant: &str) {
+    const OK: StatusCode = StatusCode::OK;
+    const NEW: StatusCode = StatusCode::CREATED;
+    commercerack_jobs::setup(su).await.expect("queue");
+    // in production one login role runs both the worker and the API
+    for sql in [
+        "GRANT USAGE ON SCHEMA apalis TO PUBLIC",
+        "GRANT SELECT, DELETE ON apalis.jobs TO PUBLIC",
+    ] {
+        sqlx::query(sql).execute(su).await.expect("grant");
+    }
+    let login = json!({"email": "ada@x.test", "password": "ada-password-123", "first_name": "Ada", "last_name": "Lovelace"});
+    let (s, v) = t
+        .call(
+            "POST",
+            "/storefront/api/v1/customers",
+            Some("a.test"),
+            None,
+            Some(login),
+        )
+        .await;
+    assert_eq!(s, NEW, "{v}");
+    let (ada, bearer) = (id(&v["customer"]), v["token"].as_str().expect("t"));
+    let code = json!({"code": "ONCE", "kind": "percentage", "value": 1000, "once_per_customer": true, "once_per_address": true});
+    t.adm(tok, NEW, "POST", "/discount_codes", Some(code)).await;
+
+    let cart = t.cart("a.test", Some(bearer), variant, 1).await;
+    let (s, v) = t
+        .call(
+            "POST",
+            &format!("/storefront/api/v1/carts/{cart}/discount_codes"),
+            Some("a.test"),
+            Some(bearer),
+            Some(json!({"code": "ONCE"})),
+        )
+        .await;
+    assert_eq!(s, OK, "{v}");
+    let (s, order) = t
+        .call(
+            "POST",
+            &format!("/storefront/api/v1/carts/{cart}/checkout"),
+            Some("a.test"),
+            Some(bearer),
+            None,
+        )
+        .await;
+    assert_eq!(s, NEW, "{order}");
+    t.cart("a.test", Some(bearer), variant, 1).await; // left behind
+    t.cart("a.test", None, variant, 1).await; // as a guest, left behind
+    let page = format!("/customers/{ada}");
+    let addr: Value = serde_json::from_str(include_str!("fixtures/address.json")).expect("addr");
+    let note = || Some(json!({"body": "Lovelace is adaptable"}));
+    t.adm(tok, NEW, "POST", &format!("{page}/addresses"), Some(addr))
+        .await;
+    t.adm(tok, NEW, "POST", &format!("{page}/notes"), note())
+        .await;
+    let at = format!("/orders/{}", id(&order));
+    t.adm(tok, OK, "POST", &format!("{at}/notes"), note()).await;
+    let total = order["total"]["amount_minor"].as_i64().expect("total");
+    let paid = json!({"event": {"type": "captured", "amount_minor": total}, "reference": "cash"});
+    t.adm(tok, OK, "POST", &format!("{at}/transactions"), Some(paid))
+        .await;
+    let refund = json!({"id": uuid(), "method": "manual", "amount_minor": 100, "reason": "Ms Lovelace called"});
+    let refunded = t
+        .call(
+            "POST",
+            &format!("/admin/api/v1{at}/refunds"),
+            None,
+            Some(tok),
+            Some(refund),
+        )
+        .await;
+    assert!(refunded.0.is_success(), "{}", refunded.1);
+    let seen = t.adm(tok, OK, "GET", &page, None).await;
+    assert_eq!(
+        (&seen["orders"], &seen["spent_minor"]),
+        (&json!(1), &json!(total - 100))
+    );
+
+    // the address is still needed
+    let why = t
+        .adm(tok, StatusCode::CONFLICT, "DELETE", &page, None)
+        .await;
+    assert!(why.to_string().contains("open orders first: 1"), "{why}");
+    commercerack_jobs::relay_once(su, 100).await.expect("relay"); // some copies sit in the mail queue …
+    t.adm(tok, OK, "POST", &format!("{at}/fulfill"), Some(json!({})))
+        .await; // … and some in the outbox
+    let before = rows_naming_ada(su).await;
+    for table in [
+        "apalis.jobs",
+        "public.carts",
+        "public.customer_addresses",
+        "public.customer_notes",
+        "public.customers",
+        "public.discount_redemptions",
+        "public.order_addresses",
+        "public.order_notes",
+        "public.orders",
+        "public.outbox_events",
+        "public.refunds",
+    ] {
+        assert!(before.iter().any(|t| t == table), "{table} in {before:?}");
+    }
+    let count = async |sql: &'static str| -> i64 {
+        sqlx::query_scalar(sql).fetch_one(su).await.expect("count")
+    };
+    let others = "SELECT count(*) FROM orders WHERE customer_id IS NOT NULL";
+    let orders = count("SELECT count(*) FROM orders").await;
+    let (kept, totals) = (
+        count(others).await,
+        count("SELECT sum(total_minor + refunded_minor)::bigint FROM orders").await,
+    );
+
+    t.adm(tok, StatusCode::NO_CONTENT, "DELETE", &page, None)
+        .await;
+    let left = rows_naming_ada(su).await;
+    let guest_orders: Vec<String> = [
+        "public.orders",
+        "public.order_addresses",
+        "public.outbox_events",
+        "public.carts",
+        "public.customers",
+        "apalis.jobs",
+    ]
+    .map(str::to_owned)
+    .into();
+    // guest orders under the same email belong to another record: nobody proved they are hers
+    assert!(kept > 1 || left.is_empty(), "{left:?}");
+    assert!(left.iter().all(|t| guest_orders.contains(t)), "{left:?}");
+    assert_eq!(count("SELECT count(*) FROM orders").await, orders);
+    assert_eq!(count(others).await, kept - 1);
+    assert_eq!(
+        count("SELECT sum(total_minor + refunded_minor)::bigint FROM orders").await,
+        totals
+    );
+
+    let o = t.adm(tok, OK, "GET", &at, None).await;
+    assert_eq!(o["email"], "erased@erased.invalid");
+    assert_eq!(
+        o["shipping_address"]["country"], "GB",
+        "tax returns need it"
+    );
+    assert_eq!(o["shipping_address"]["last_name"], "");
+    assert_eq!(o["total"], order["total"]);
+    let again = Some(json!({"email": "confirmation"}));
+    t.adm(
+        tok,
+        StatusCode::CONFLICT,
+        "POST",
+        &format!("{at}/emails"),
+        again,
+    )
+    .await;
+    t.adm(tok, StatusCode::NOT_FOUND, "GET", &page, None).await;
+    t.adm(tok, StatusCode::NOT_FOUND, "DELETE", &page, None)
+        .await;
+    let me = "/storefront/api/v1/customers/me";
+    let (s, _) = t.call("GET", me, Some("a.test"), Some(bearer), None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "signed out everywhere");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn erasing_a_customer_keeps_their_order_totals(pool: PgPool) {
+    let t = T::new(pool).await;
+    let tok = t.admin("shop-a").await;
+    let variant = id(&t.product(&tok).await["variants"][0]);
+    customer_is_erased(&t, &t.pool, &tok, &variant).await;
+    assert_eq!(rows_naming_ada(&t.pool).await, Vec::<String>::new());
+
+    // no orders and no mail queue: still erased
+    sqlx::query("DROP SCHEMA apalis CASCADE")
+        .execute(&t.pool)
+        .await
+        .expect("drop");
+    let bo = Some(json!({"email": "bo@x.test"}));
+    let bo = t
+        .adm(&tok, StatusCode::CREATED, "POST", "/customers", bo)
+        .await;
+    let page = format!("/customers/{}", id(&bo));
+    t.adm(&tok, StatusCode::NO_CONTENT, "DELETE", &page, None)
+        .await;
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn customers_are_found_and_edited(pool: PgPool) {
+    const OK: StatusCode = StatusCode::OK;
+    const NEW: StatusCode = StatusCode::CREATED;
+    const TAKEN: StatusCode = StatusCode::CONFLICT;
+    let t = T::new(pool).await;
+    let tok = t.admin("shop-a").await;
+    let other = t.admin("shop-b").await;
+    let variant = id(&t.product(&tok).await["variants"][0]);
+    let add = async |body: Value| t.adm(&tok, NEW, "POST", "/customers", Some(body)).await;
+    let grace = add(json!({"email": " Grace@X.test ", "first_name": " Grace ", "last_name": "Hopper", "phone": " +61 400 ", "accepts_marketing": true})).await;
+    assert_eq!(grace["email"], "grace@x.test");
+    assert_eq!(
+        (&grace["first_name"], &grace["phone"]),
+        (&json!("Grace"), &json!("+61 400"))
+    );
+    assert_eq!(
+        (
+            &grace["orders"],
+            &grace["spent_minor"],
+            &grace["last_order_at"]
+        ),
+        (&json!(0), &json!(0), &Value::Null)
+    );
+    let mary = add(json!({"email": "mary@x.test", "last_name": "Hopkins", "phone": " "})).await;
+    assert_eq!(mary["phone"], Value::Null);
+    let (_, bob) = t
+        .call(
+            "POST",
+            "/storefront/api/v1/customers",
+            Some("a.test"),
+            None,
+            Some(json!({"email": "bob@x.test", "password": "bob-password-123"})),
+        )
+        .await;
+    let bob = &bob["customer"];
+    for taken in ["GRACE@x.test", "bob@x.test"] {
+        t.adm(
+            &tok,
+            TAKEN,
+            "POST",
+            "/customers",
+            Some(json!({"email": taken})),
+        )
+        .await;
+    }
+    let long = "x".repeat(201);
+    for bad in [
+        json!({"email": "x"}),
+        json!({"email": "a@x.test", "first_name": long}),
+        json!({"email": "a@x.test", "phone": "1".repeat(51)}),
+    ] {
+        t.adm(&tok, BAD, "POST", "/customers", Some(bad)).await;
+    }
+
+    // Ada buys twice; the cancelled order does not count
+    let kept = t.order(&tok, &variant, 1).await;
+    let gone = t.order(&tok, &variant, 1).await;
+    let (s, v) = t
+        .desk(&tok, "POST", &gone, "/cancel", Some(json!({})))
+        .await;
+    assert_eq!(s, OK, "{v}");
+    let total = kept["total"]["amount_minor"].as_i64().expect("total");
+    let paid =
+        Some(json!({"event": {"type": "captured", "amount_minor": total}, "reference": "cash"}));
+    let (s, v) = t.desk(&tok, "POST", &kept, "/transactions", paid).await;
+    assert_eq!(s, OK, "{v}");
+
+    let find = async |q: &str| {
+        each(
+            &t.adm(&tok, OK, "GET", &format!("/customers?{q}"), None)
+                .await,
+            "email",
+        )
+    };
+    assert_eq!(
+        find("").await,
+        ["ada@x.test", "bob@x.test", "mary@x.test", "grace@x.test"]
+    );
+    assert_eq!(find("q=hop").await, ["mary@x.test", "grace@x.test"]);
+    assert_eq!(find("q=grace%20HOP").await, ["grace@x.test"]);
+    assert_eq!(find("q=%2B61").await, ["grace@x.test"]);
+    assert_eq!(find("q=%25").await, [""; 0]);
+    assert_eq!(find("q=%20&limit=1").await, ["ada@x.test"]);
+    assert_eq!(find("email=MARY@x.test").await, ["mary@x.test"]);
+    assert_eq!(find("accepts_marketing=true").await, ["grace@x.test"]);
+    assert_eq!(
+        find(&format!("before={}&limit=1", id(bob))).await,
+        ["mary@x.test"]
+    );
+    let ada = &t
+        .adm(&tok, OK, "GET", "/customers?email=ada@x.test", None)
+        .await[0];
+    assert_eq!(
+        (&ada["orders"], &ada["spent_minor"]),
+        (&json!(1), &json!(total))
+    );
+    assert!(ada["last_order_at"].is_string());
+    let theirs = t
+        .adm(
+            &tok,
+            OK,
+            "GET",
+            &format!("/orders?customer_id={}", id(ada)),
+            None,
+        )
+        .await;
+    assert_eq!(theirs.as_array().expect("orders").len(), 2);
+
+    let page = format!("/customers/{}", id(&grace));
+    let set = async |want, body: Value| t.adm(&tok, want, "PATCH", &page, Some(body)).await;
+    let v = set(
+        OK,
+        json!({"tags": ["VIP", " vip "], "last_name": " Murray ", "phone": ""}),
+    )
+    .await;
+    assert_eq!(
+        (&v["tags"], &v["last_name"], &v["phone"]),
+        (&json!(["vip"]), &json!("Murray"), &Value::Null)
+    );
+    assert_eq!(
+        (&v["first_name"], &v["accepts_marketing"]),
+        (&json!("Grace"), &json!(true)),
+        "unchanged"
+    );
+    assert_eq!(find("tag=vip").await, ["grace@x.test"]);
+    set(TAKEN, json!({"email": "BOB@x.test"})).await;
+    set(BAD, json!({"email": "x"})).await;
+    set(BAD, json!({"tags": [""]})).await;
+    let v = set(
+        OK,
+        json!({"email": "gh@x.test", "accepts_marketing": false}),
+    )
+    .await;
+    assert_eq!(
+        (&v["email"], &v["accepts_marketing"], &v["tags"]),
+        (&json!("gh@x.test"), &json!(false), &json!(["vip"]))
+    );
+    let bobs = format!("/customers/{}", id(bob));
+    t.adm(
+        &tok,
+        TAKEN,
+        "PATCH",
+        &bobs,
+        Some(json!({"email": "b2@x.test"})),
+    )
+    .await;
+    t.adm(
+        &tok,
+        OK,
+        "PATCH",
+        &bobs,
+        Some(json!({"email": "bob@x.test", "first_name": "Bob"})),
+    )
+    .await;
+
+    // another shop sees none of it
+    t.adm(&other, StatusCode::NOT_FOUND, "GET", &page, None)
+        .await;
+    t.adm(
+        &other,
+        StatusCode::NOT_FOUND,
+        "PATCH",
+        &page,
+        Some(json!({})),
+    )
+    .await;
+    t.adm(&other, StatusCode::NOT_FOUND, "DELETE", &page, None)
+        .await;
+    assert_eq!(
+        t.adm(&other, OK, "GET", "/customers", None).await,
+        json!([])
+    );
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn customer_addresses_and_notes(pool: PgPool) {
+    const OK: StatusCode = StatusCode::OK;
+    const NEW: StatusCode = StatusCode::CREATED;
+    const NONE: StatusCode = StatusCode::NOT_FOUND;
+    let t = T::new(pool).await;
+    let tok = t.admin("shop-a").await;
+    let body = Some(json!({"email": "ada@x.test"}));
+    let page = format!(
+        "/customers/{}",
+        id(&t.adm(&tok, NEW, "POST", "/customers", body).await)
+    );
+    let nobody = format!("/customers/{}", uuid());
+    let addr = |line1: &str, default: bool| {
+        let mut a: Value =
+            serde_json::from_str(include_str!("fixtures/address.json")).expect("addr");
+        a["line1"] = json!(line1);
+        a["is_default"] = json!(default);
+        Some(a)
+    };
+    let list = format!("{page}/addresses");
+    let home = t.adm(&tok, NEW, "POST", &list, addr("Home", false)).await;
+    assert_eq!(home["addresses"][0]["is_default"], true, "the first one");
+    let v = t.adm(&tok, NEW, "POST", &list, addr("Work", false)).await;
+    let shown = |v: &Value| {
+        (
+            each(&v["addresses"], "line1"),
+            each(&v["addresses"], "is_default"),
+        )
+    };
+    let want = |l: [&str; 2]| {
+        (
+            l.map(str::to_owned).to_vec(),
+            vec!["true".to_owned(), "false".to_owned()],
+        )
+    };
+    assert_eq!(shown(&v), want(["Home", "Work"]));
+    let work = format!("{list}/{}", id(&v["addresses"][1]));
+    let v = t.adm(&tok, OK, "PUT", &work, addr("Office", false)).await;
+    assert_eq!(shown(&v), want(["Home", "Office"]));
+    let v = t.adm(&tok, OK, "PUT", &work, addr("Office", true)).await;
+    assert_eq!(shown(&v), want(["Office", "Home"]));
+    let v = t.adm(&tok, OK, "PUT", &work, addr("Office 2", false)).await;
+    assert_eq!(shown(&v), want(["Office 2", "Home"]), "stays the default");
+    t.adm(&tok, BAD, "PUT", &work, addr("", false)).await;
+    t.adm(
+        &tok,
+        NONE,
+        "PUT",
+        &format!("{list}/{}", uuid()),
+        addr("x", false),
+    )
+    .await;
+    t.adm(
+        &tok,
+        NONE,
+        "POST",
+        &format!("{nobody}/addresses"),
+        addr("x", false),
+    )
+    .await;
+    let v = t.adm(&tok, OK, "DELETE", &work, None).await;
+    assert_eq!(each(&v["addresses"], "line1"), ["Home"]);
+    t.adm(&tok, NONE, "DELETE", &work, None).await;
+
+    let notes = format!("{page}/notes");
+    let say = |n: usize| Some(json!({"body": "é".repeat(n)}));
+    t.adm(&tok, NEW, "POST", &notes, say(5000)).await;
+    for wrong in [say(5001), Some(json!({"body": " "}))] {
+        let v = t.adm(&tok, BAD, "POST", &notes, wrong).await;
+        // the reason, not only the refusal: the table's own CHECK refuses too
+        assert!(v.to_string().contains("1 to 5000 characters"), "{v}");
+    }
+    t.adm(&tok, NONE, "POST", &format!("{nobody}/notes"), say(1))
+        .await;
+    let v = t
+        .adm(
+            &tok,
+            NEW,
+            "POST",
+            &notes,
+            Some(json!({"body": " Call first "})),
+        )
+        .await;
+    assert_eq!(v["notes"][1]["body"], "Call first");
+    assert_eq!(v["notes"][1]["author"], "owner@x.test");
+    assert_eq!(v["notes"].as_array().expect("notes").len(), 2);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn staff_edit_customers_but_only_admins_erase(pool: PgPool) {
+    let t = T::new(pool).await;
+    let owner = t.admin("shop-a").await;
+    let key = json!({"name": "staff", "role": "staff"});
+    let key = t
+        .adm(&owner, StatusCode::CREATED, "POST", "/api-keys", Some(key))
+        .await;
+    let staff = key["token"].as_str().expect("t");
+    let body = Some(json!({"email": "ada@x.test"}));
+    let c = t
+        .adm(staff, StatusCode::CREATED, "POST", "/customers", body)
+        .await;
+    let page = format!("/customers/{}", id(&c));
+    t.adm(staff, StatusCode::FORBIDDEN, "DELETE", &page, None)
+        .await;
+    t.adm(&owner, StatusCode::NO_CONTENT, "DELETE", &page, None)
+        .await;
 }
