@@ -10,7 +10,8 @@ use commercerack_api::{AppState, app};
 use commercerack_core::Currency;
 use commercerack_core::config::Config;
 use commercerack_db::MIGRATOR;
-use commercerack_transfer::run_due;
+use commercerack_rules::sheet::Dataset;
+use commercerack_transfer::{export, run_due};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -98,11 +99,13 @@ impl T {
     /// Check a file, run it to the end.
     async fn import(&self, dataset: &str, csv: &str) -> Value {
         let i = self.check(dataset, csv).await;
-        let mut page = self.run(&i).await;
-        while page["status"] != "done" {
-            page = self.run(&i).await;
+        for _ in 0..50 {
+            let page = self.run(&i).await;
+            if page["status"] == "done" {
+                return page;
+            }
         }
-        page
+        panic!("the import does not get done: {i}");
     }
 
     async fn run(&self, import: &Value) -> Value {
@@ -122,6 +125,25 @@ impl T {
             };
             path = format!("/exports/{dataset}?after={next}");
         }
+    }
+
+    /// The same file, read one product, variant, customer or order at a time.
+    async fn export_by_one(&self, dataset: Dataset) -> String {
+        let mut tx = commercerack_db::tenant_tx(&self.pool, self.shop)
+            .await
+            .expect("tx");
+        let (mut csv, mut after) = (String::new(), None);
+        for _ in 0..50 {
+            let page = export::page(&mut tx, dataset, after, 1)
+                .await
+                .expect("page");
+            csv.push_str(&page.csv);
+            after = page.next;
+            if after.is_none() {
+                return csv;
+            }
+        }
+        panic!("the export does not end");
     }
 
     /// An order placed at `at` (UTC): `quantity` × 10.00 tees, with the given amounts.
@@ -579,12 +601,16 @@ async fn an_export_imported_again_changes_nothing(pool: PgPool) {
     };
     let before = state().await;
     for (dataset, units) in [
-        ("products", 3),
-        ("stock", 4),
-        ("customers", 1),
-        ("orders", 2),
+        (Dataset::Products, 3),
+        (Dataset::Stock, 4),
+        (Dataset::Customers, 1),
+        (Dataset::Orders, 2),
     ] {
+        let paged = t.export_by_one(dataset).await;
+        let name = json!(dataset);
+        let dataset = name.as_str().expect("name");
         let csv = t.export(dataset).await;
+        assert_eq!(paged, csv);
         let i = t.import(dataset, &csv).await;
         assert_eq!(problems(&i), [] as [&str; 0], "{csv}");
         assert_eq!(counts(&i), [0, units, 0], "{csv}");
