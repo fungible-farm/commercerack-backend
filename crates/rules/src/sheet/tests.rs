@@ -282,6 +282,22 @@ fn rows_of_a_product_are_one_unit() {
     assert_eq!((large.compare_at_minor, large.weight_g), (Some(0), Some(0)));
     assert_eq!((p[1].status.as_deref(), p[1].variants.len()), (None, 1));
 
+    let p = products(
+        "handle,description,vendor,product_type,seo_title,seo_description\nred-tea-2, D ,V,T,ST,SD\n",
+    );
+    let text = |s: &Option<String>| s.clone().unwrap_or_default();
+    assert_eq!(
+        [
+            &p[0].description,
+            &p[0].vendor,
+            &p[0].product_type,
+            &p[0].seo_title,
+            &p[0].seo_description
+        ]
+        .map(text),
+        [" D ", "V", "T", "ST", "SD"]
+    );
+
     // only what the file has
     let p = products("handle\ntea\n");
     assert_eq!(
