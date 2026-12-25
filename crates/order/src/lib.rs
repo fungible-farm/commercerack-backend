@@ -2,6 +2,7 @@
 //! cancellation, fulfillment and payment recording via the financial state machine.
 
 /// Financial state machine and status rules: shared with the browser, see `commercerack-rules`.
+pub mod desk;
 pub use commercerack_rules::order as state;
 
 use chrono::{DateTime, Utc};
@@ -628,41 +629,6 @@ pub async fn cancel(tx: &mut Tx, shop_id: Uuid, id: Uuid, reason: &str) -> Resul
     )
     .await?;
     emit(tx, shop_id, Topic::OrderCancelled, id).await
-}
-
-/// Fulfill every remaining line (single shipment). Partial fulfillments come with the fulfillments table.
-pub async fn fulfill(
-    tx: &mut Tx,
-    shop_id: Uuid,
-    id: Uuid,
-    tracking: Option<&str>,
-) -> Result<Order, Error> {
-    let (status, fstatus, _) = lock(tx, id).await?;
-    if status == "open" && fstatus == "fulfilled" {
-        return get(tx, id).await; // repeated request
-    }
-    state::check_fulfill(&status, &fstatus).map_err(Error::conflict)?;
-    let qty = open_qty(tx, id).await?;
-    inventory::fulfill(tx, shop_id, &qty, &format!("order:{id}")).await?;
-    sqlx::query("UPDATE order_lines SET fulfilled_qty = quantity WHERE order_id = $1")
-        .bind(id)
-        .execute(&mut **tx)
-        .await
-        .db()?;
-    sqlx::query("UPDATE orders SET fulfillment_status = 'fulfilled' WHERE id = $1")
-        .bind(id)
-        .execute(&mut **tx)
-        .await
-        .db()?;
-    event(
-        tx,
-        shop_id,
-        id,
-        "fulfilled",
-        serde_json::json!({ "tracking": tracking }),
-    )
-    .await?;
-    emit(tx, shop_id, Topic::OrderFulfilled, id).await
 }
 
 /// Storefront payer check (payments gap 3): may this caller pay order `id`?

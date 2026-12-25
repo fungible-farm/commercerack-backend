@@ -13,11 +13,22 @@ use utoipa::ToSchema;
 use crate::status::{IntentStatus, Transition, Txn, TxnKind, TxnStatus, order_event};
 
 /// Who holds the money; `payment_intents.provider`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema, sqlx::Type)]
+#[serde(rename_all = "lowercase")]
 #[sqlx(type_name = "text", rename_all = "lowercase")]
 pub enum Provider {
     Stripe,
     Paypal,
+}
+
+impl Provider {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stripe => "stripe",
+            Self::Paypal => "paypal",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

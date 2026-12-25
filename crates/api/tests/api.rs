@@ -53,6 +53,55 @@ impl T {
         T { app, pool }
     }
 
+    /// Like `new`, with Stripe at `stripe_api` (a wiremock server).
+    async fn with_stripe(pool: PgPool, stripe_api: String) -> Self {
+        let t = Self::new(pool).await;
+        let cfg = commercerack_payments::Config {
+            stripe_secret_key: "sk_test_x".into(),
+            stripe_webhook_secret: "whsec_x".into(),
+            stripe_api_base: Some(stripe_api),
+            ..commercerack_payments::Config::default()
+        };
+        let pay = commercerack_payments::PaymentsState::new(t.pool.clone(), cfg).expect("pay");
+        let st = AppState::new(t.pool.clone(), mem_cfg()).expect("state");
+        T {
+            app: commercerack_api::app_with(st, Some(pay)),
+            pool: t.pool,
+        }
+    }
+
+    /// Order of `qty` tees in shop-a, placed by a guest; returns the staff view.
+    async fn order(&self, tok: &str, variant: &str, qty: i64) -> Value {
+        let cart = self.cart("a.test", None, variant, qty).await;
+        let (s, o) = self
+            .call(
+                "POST",
+                &format!("/storefront/api/v1/carts/{cart}/checkout"),
+                Some("a.test"),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(s, StatusCode::CREATED, "{o}");
+        let (s, o) = self.desk(tok, "GET", &o, "", None).await;
+        assert_eq!(s, StatusCode::OK, "{o}");
+        o
+    }
+
+    /// `/orders/{id}{path}` as staff.
+    async fn desk(
+        &self,
+        tok: &str,
+        method: &str,
+        order: &Value,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let id = order["id"].as_str().expect("order id");
+        let uri = format!("/admin/api/v1/orders/{id}{path}");
+        self.call(method, &uri, None, Some(tok), body).await
+    }
+
     async fn call(
         &self,
         method: &str,
@@ -3585,4 +3634,743 @@ async fn me_and_audit_log(pool: PgPool) {
     let (_, other) = get("/admin/api/v1/audit-log", Some(&b)).await;
     assert_eq!(other.as_array().map(Vec::len), Some(1), "{other}");
     t.pool.close().await;
+}
+
+// ------------------------------------------------------------------ order desk (admin plan, phase 1)
+
+fn uuid() -> String {
+    uuid::Uuid::now_v7().to_string()
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn orders_are_found_by_number_email_name_sku_tag_and_status(pool: PgPool) {
+    let t = T::new(pool).await;
+    let a = t.admin("shop-a").await;
+    let p = t.product(&a).await;
+    let (small, medium) = (
+        p["variants"][0]["id"].as_str().expect("v"),
+        p["variants"][1]["id"].as_str().expect("v"),
+    );
+    let first = t.order(&a, small, 1).await;
+    let second = t.order(&a, medium, 1).await;
+    let (s, o) = t
+        .desk(
+            &a,
+            "PATCH",
+            &second,
+            "",
+            Some(json!({"email": "Grace@X.test", "tags": ["Rush", "gift"]})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{o}");
+    assert_eq!(
+        (&o["email"], &o["tags"]),
+        (&json!("grace@x.test"), &json!(["gift", "rush"]))
+    );
+
+    let numbers = async |query: &str| -> Vec<i64> {
+        let uri = format!("/admin/api/v1/orders?{query}");
+        let (s, l) = t.call("GET", &uri, None, Some(&a), None).await;
+        assert_eq!(s, StatusCode::OK, "{l}");
+        l.as_array()
+            .expect("list")
+            .iter()
+            .map(|o| o["number"].as_i64().expect("number"))
+            .collect()
+    };
+    for (query, want) in [
+        ("", vec![1002, 1001]),
+        ("q=1001", vec![1001]),
+        ("q=%231002", vec![1002]),
+        ("q=100", vec![]), // a number matches whole
+        ("q=GRACE%40", vec![1002]),
+        ("q=tee-m", vec![1002]),
+        ("q=TEE", vec![1002, 1001]),
+        ("q=ada%20love", vec![1002, 1001]), // recipient
+        ("q=%25", vec![]),                  // no wildcards
+        ("q=%20", vec![1002, 1001]),
+        ("tag=rush", vec![1002]),
+        ("tag=rus", vec![]),
+        ("fulfillment_status=unfulfilled", vec![1002, 1001]),
+        ("fulfillment_status=fulfilled", vec![]),
+        ("status=cancelled", vec![]),
+        ("financial_status=pending&q=tee-s", vec![1001]),
+        ("limit=1", vec![1002]),
+        ("from=2020-01-01T00:00:00Z", vec![1002, 1001]),
+        ("from=2100-01-01T00:00:00Z", vec![]),
+        ("to=2020-01-01T00:00:00Z", vec![]),
+        ("customer_id=00000000-0000-0000-0000-000000000000", vec![]),
+    ] {
+        assert_eq!(numbers(query).await, want, "{query}");
+    }
+    assert_eq!(
+        numbers(&format!("before={}", second["id"].as_str().expect("id"))).await,
+        [1001]
+    );
+    // other tenants see and find nothing
+    let b = t.admin("shop-b").await;
+    let (_, l) = t
+        .call("GET", "/admin/api/v1/orders?q=tee", None, Some(&b), None)
+        .await;
+    assert_eq!(l, json!([]));
+    assert_eq!(
+        t.desk(&b, "GET", &first, "", None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        t.desk(&b, "POST", &first, "/notes", Some(json!({"body": "x"})))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn notes_and_tags_stay_with_staff(pool: PgPool) {
+    let t = T::new(pool).await;
+    let a = t.admin("shop-a").await;
+    let p = t.product(&a).await;
+    let v = p["variants"][0]["id"].as_str().expect("v");
+    let cart = t.cart("a.test", None, v, 1).await;
+    let checkout = format!("/storefront/api/v1/carts/{cart}/checkout");
+    let (_, o) = t.call("POST", &checkout, Some("a.test"), None, None).await;
+    let (s, seen) = t
+        .desk(
+            &a,
+            "POST",
+            &o,
+            "/notes",
+            Some(json!({"body": " difficult customer "})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{seen}");
+    assert_eq!(seen["notes"][0]["body"], "difficult customer");
+    assert_eq!(seen["notes"][0]["author"], "owner@x.test");
+    let (s, _) = t
+        .desk(&a, "PATCH", &o, "", Some(json!({"tags": ["secret-tag"]})))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    for body in [json!({"body": " "}), json!({"body": "x".repeat(5001)})] {
+        let (s, r) = t.desk(&a, "POST", &o, "/notes", Some(body)).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(r.to_string().contains("1 to 5000 characters"), "{r}");
+    }
+    let longest = json!({"body": "x".repeat(5000)});
+    let (s, _) = t.desk(&a, "POST", &o, "/notes", Some(longest)).await;
+    assert_eq!(s, StatusCode::OK);
+    // the shopper's view of the same order
+    let uri = format!("/storefront/api/v1/carts/{cart}/order");
+    let (s, shopper) = t.call("GET", &uri, Some("a.test"), None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    let text = shopper.to_string();
+    for secret in ["difficult", "secret-tag", "notes", "\"tags\"", "refunds"] {
+        assert!(!text.contains(secret), "{secret} leaks: {text}");
+    }
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn ships_part_then_the_rest(pool: PgPool) {
+    let t = T::new(pool).await;
+    let a = t.admin("shop-a").await;
+    let p = t.product(&a).await;
+    let v = p["variants"][0]["id"].as_str().expect("v");
+    let o = t.order(&a, v, 3).await;
+    let line = &o["lines"][0]["id"];
+    assert_eq!(t.available(&a, v).await, (2, 3));
+    let ship = async |body: Value| t.desk(&a, "POST", &o, "/fulfillments", Some(body)).await;
+
+    let addr: Value = serde_json::from_str(include_str!("fixtures/address.json")).expect("addr");
+    let mut moved = addr.clone();
+    moved["city"] = json!("Perth");
+    let (s, r) = t
+        .desk(
+            &a,
+            "PATCH",
+            &o,
+            "",
+            Some(json!({"shipping_address": moved})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r["shipping_address"]["city"], "Perth");
+
+    let first = json!({"id": uuid(), "lines": [{"line_id": line, "quantity": 1}], "tracking": " 1Z ", "carrier": "AusPost"});
+    for _ in 0..2 {
+        // the second press changes nothing
+        let (s, r) = ship(first.clone()).await;
+        assert_eq!(s, StatusCode::OK, "{r}");
+        assert_eq!(r["fulfillment_status"], "partially_fulfilled");
+        assert_eq!(r["lines"][0]["fulfilled_quantity"], 1);
+        assert_eq!(r["fulfillments"].as_array().expect("f").len(), 1);
+        assert_eq!(r["fulfillments"][0]["tracking"], "1Z");
+        assert_eq!(
+            r["fulfillments"][0]["lines"],
+            json!([{"line_id": line, "quantity": 1}])
+        );
+    }
+    assert_eq!(
+        t.available(&a, v).await,
+        (2, 2),
+        "only one unit left the building"
+    );
+    for (body, want) in [
+        (
+            json!({"lines": [{"line_id": line, "quantity": 3}]}),
+            StatusCode::CONFLICT,
+        ),
+        (json!({"lines": []}), StatusCode::UNPROCESSABLE_ENTITY),
+        (
+            json!({"lines": [{"line_id": uuid(), "quantity": 1}]}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        assert_eq!(ship(body.clone()).await.0, want, "{body}");
+    }
+    let (s, _) = t
+        .desk(&a, "PATCH", &o, "", Some(json!({"shipping_address": addr})))
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT, "part of it is on its way");
+    let (s, _) = t.desk(&a, "POST", &o, "/cancel", Some(json!({}))).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+
+    let (s, r) = ship(json!({"id": uuid(), "tracking": "1Z2"})).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r["fulfillment_status"], "fulfilled");
+    assert_eq!(r["fulfillments"][1]["lines"][0]["quantity"], 2);
+    assert_eq!(t.available(&a, v).await, (2, 0));
+    let (s, _) = ship(json!({"id": uuid()})).await;
+    assert_eq!(s, StatusCode::CONFLICT, "nothing left");
+    let id = o["id"].as_str().expect("id");
+    assert_eq!(
+        t.outbox(id).await,
+        ["order.created", "order.fulfilled", "order.fulfilled"],
+        "one email per parcel"
+    );
+    // a shipment id is not reusable on another order
+    let other = t.order(&a, v, 1).await;
+    let (s, _) = t
+        .desk(&a, "POST", &other, "/fulfillments", Some(first))
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (s, _) = t
+        .desk(
+            &a,
+            "POST",
+            &other,
+            "/emails",
+            Some(json!({"email": "shipped"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT, "nothing has shipped");
+    let again = json!({"email": "shipped"});
+    let (s, r) = t.desk(&a, "POST", &o, "/emails", Some(again)).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(
+        t.outbox(id).await.last().map(String::as_str),
+        Some("order.fulfilled")
+    );
+    let (s, r) = t
+        .desk(
+            &a,
+            "POST",
+            &o,
+            "/emails",
+            Some(json!({"email": "confirmation"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(
+        t.outbox(id).await.last().map(String::as_str),
+        Some("order.created")
+    );
+}
+
+/// Mark an order paid by the card intent `pi`, as the Stripe webhook does.
+async fn pay_by_card(t: &T, order: &Value, pi: &str) {
+    use commercerack_payments::ledger::{NewIntent, Provider, apply_event, insert_intent};
+    use commercerack_payments::status::{IntentStatus, Transition, Txn, TxnKind, TxnStatus};
+    let order_id: uuid::Uuid = order["id"].as_str().expect("id").parse().expect("uuid");
+    let shop_id: uuid::Uuid = sqlx::query_scalar("SELECT shop_id FROM orders WHERE id = $1")
+        .bind(order_id)
+        .fetch_one(&t.pool)
+        .await
+        .expect("shop");
+    let amount_minor = order["total"]["amount_minor"].as_i64().expect("total");
+    insert_intent(
+        &t.pool,
+        &NewIntent {
+            id: uuid::Uuid::now_v7(),
+            shop_id,
+            order_id,
+            provider: Provider::Stripe,
+            stripe_intent_id: pi.into(),
+            amount_minor,
+            currency: "USD".into(),
+            livemode: false,
+        },
+    )
+    .await
+    .expect("intent");
+    let paid = Transition {
+        stripe_intent_id: pi.into(),
+        shop_id: Some(shop_id),
+        status: Some(IntentStatus::Succeeded),
+        txn: Some(Txn {
+            kind: TxnKind::Sale,
+            status: TxnStatus::Success,
+            amount_minor,
+            currency: "USD".into(),
+            stripe_object_id: pi.into(),
+            failure_code: None,
+        }),
+    };
+    apply_event(
+        &t.pool,
+        shop_id,
+        &format!("evt_{pi}"),
+        "payment_intent.succeeded",
+        &paid,
+    )
+    .await
+    .expect("paid");
+}
+
+/// Stripe that refunds like the real one: one refund per idempotency key, a running total per charge.
+async fn refunding_stripe() -> wiremock::MockServer {
+    use wiremock::matchers::{method, path};
+    let refund: Value = serde_json::from_str(include_str!(
+        "../../payments/tests/fixtures/objects/refund.json"
+    ))
+    .expect("fixture");
+    let charge: Value = serde_json::from_str(include_str!(
+        "../../payments/tests/fixtures/objects/charge.json"
+    ))
+    .expect("fixture");
+    let seen = std::sync::Mutex::new(Vec::<(String, Value)>::new());
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(method("POST"))
+        .and(path("/v1/refunds"))
+        .respond_with(move |req: &wiremock::Request| {
+            let key = req.headers["idempotency-key"]
+                .to_str()
+                .expect("key")
+                .to_owned();
+            let form: std::collections::HashMap<String, String> =
+                form_urlencoded::parse(&req.body).into_owned().collect();
+            let mut seen = seen.lock().expect("lock");
+            if let Some((_, r)) = seen.iter().find(|(k, _)| *k == key) {
+                return wiremock::ResponseTemplate::new(200).set_body_json(r);
+            }
+            let amount: i64 = form["amount"].parse().expect("amount");
+            let before: i64 = seen
+                .iter()
+                .map(|(_, r)| r["amount"].as_i64().unwrap_or(0))
+                .sum();
+            let mut r = refund.clone();
+            r["id"] = json!(format!("re_{}", seen.len() + 1));
+            r["amount"] = json!(amount);
+            r["charge"] = charge.clone();
+            r["charge"]["id"] = json!("ch_1");
+            r["charge"]["amount_refunded"] = json!(before + amount);
+            seen.push((key, r.clone()));
+            wiremock::ResponseTemplate::new(200).set_body_json(r)
+        })
+        .mount(&server)
+        .await;
+    server
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn card_refund_reaches_stripe_once_and_never_exceeds_what_was_paid(pool: PgPool) {
+    let stripe = refunding_stripe().await;
+    let t = T::with_stripe(pool, stripe.uri()).await;
+    let a = t.admin("shop-a").await;
+    let p = t.product(&a).await;
+    let v = p["variants"][0]["id"].as_str().expect("v");
+    let o = t.order(&a, v, 2).await;
+    assert_eq!(o["total"]["amount_minor"], 5000);
+    let refund = async |body: &Value| t.desk(&a, "POST", &o, "/refunds", Some(body.clone())).await;
+    let line = &o["lines"][0]["id"];
+    let half = json!({"id": uuid(), "method": "original", "amount_minor": 2500, "reason": "torn",
+        "restock": [{"line_id": line, "quantity": 1}]});
+    assert_eq!(
+        refund(&half).await.0,
+        StatusCode::CONFLICT,
+        "nothing paid yet"
+    );
+    pay_by_card(&t, &o, "pi_1").await;
+    assert_eq!(
+        refund(&half).await.0,
+        StatusCode::CONFLICT,
+        "nothing shipped to restock"
+    );
+    t.desk(&a, "POST", &o, "/fulfillments", Some(json!({})))
+        .await;
+    assert_eq!(t.available(&a, v).await, (3, 0));
+
+    // pressed twice, at the same time
+    let (one, two) = tokio::join!(refund(&half), refund(&half));
+    for (s, r) in [one, two, refund(&half).await] {
+        assert_eq!(s, StatusCode::OK, "{r}");
+        assert_eq!(r["refunds"].as_array().expect("refunds").len(), 1);
+    }
+    let (_, r) = t.desk(&a, "GET", &o, "", None).await;
+    assert_eq!(r["financial_status"], "partially_refunded");
+    assert_eq!(r["refunded"]["amount_minor"], 2500);
+    let got = &r["refunds"][0];
+    assert_eq!(
+        (&got["status"], &got["reason"], &got["actor"], &got["error"]),
+        (
+            &json!("succeeded"),
+            &json!("torn"),
+            &json!("owner@x.test"),
+            &Value::Null
+        )
+    );
+    assert_eq!(r["refundable"]["original"]["amount_minor"], 2500);
+    assert_eq!(r["refundable"]["provider"], "stripe");
+    assert_eq!(t.available(&a, v).await, (4, 0), "restocked once");
+    let keys: std::collections::HashSet<String> = stripe
+        .received_requests()
+        .await
+        .expect("requests")
+        .iter()
+        .map(|r| {
+            r.headers["idempotency-key"]
+                .to_str()
+                .expect("key")
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(keys.len(), 1, "one refund at Stripe: {keys:?}");
+
+    let mut again = half.clone();
+    again["amount_minor"] = json!(100);
+    assert_eq!(
+        refund(&again).await.0,
+        StatusCode::CONFLICT,
+        "same id, other amount"
+    );
+    for (body, want) in [
+        (
+            json!({"id": uuid(), "method": "original", "amount_minor": 2501}),
+            StatusCode::CONFLICT,
+        ),
+        (
+            json!({"id": uuid(), "method": "manual", "amount_minor": 2501}),
+            StatusCode::CONFLICT,
+        ),
+        (
+            json!({"id": uuid(), "method": "gift_card", "amount_minor": 1}),
+            StatusCode::CONFLICT,
+        ),
+        (
+            json!({"id": uuid(), "method": "manual", "amount_minor": 1, "reason": "x".repeat(501)}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({"id": uuid(), "method": "original", "amount_minor": 0}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({"id": uuid(), "method": "original", "amount_minor": 1,
+            "restock": [{"line_id": line, "quantity": 2}]}),
+            StatusCode::CONFLICT,
+        ),
+        // one shipped item cannot come back twice in one refund, and "none" is not a restock
+        (
+            json!({"id": uuid(), "method": "original", "amount_minor": 1,
+            "restock": [{"line_id": line, "quantity": 1}, {"line_id": line, "quantity": 1}]}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({"id": uuid(), "method": "original", "amount_minor": 1,
+            "restock": [{"line_id": line, "quantity": 0}]}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        assert_eq!(refund(&body).await.0, want, "{body}");
+    }
+    // the rest of the money, and the last of the two shipped items
+    let rest = json!({"id": uuid(), "method": "original", "amount_minor": 2500,
+        "restock": [{"line_id": line, "quantity": 1}]});
+    let (s, r) = refund(&rest).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(t.available(&a, v).await, (5, 0));
+    assert_eq!(r["financial_status"], "refunded");
+    assert_eq!(r["refundable"]["total"]["amount_minor"], 0);
+
+    // staff may ship and annotate, not refund
+    let (_, k) = t
+        .call(
+            "POST",
+            "/admin/api/v1/api-keys",
+            None,
+            Some(&a),
+            Some(json!({"name": "k", "role": "staff"})),
+        )
+        .await;
+    let key = k["token"].as_str().expect("key");
+    let (s, _) = t.desk(key, "POST", &o, "/refunds", Some(half)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!(
+        t.desk(key, "POST", &o, "/capture", None).await.0,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn unclear_refund_is_finished_later_and_a_refusal_is_shown(pool: PgPool) {
+    use wiremock::matchers::method;
+    let down = wiremock::MockServer::start().await;
+    let refusal =
+        json!({"error": {"type": "invalid_request_error", "message": "Charge ch_1 is disputed."}});
+    for (code, body) in [
+        (500, json!({"error": {"type": "api_error"}})),
+        (400, refusal),
+    ] {
+        // Stripe's client may retry a 500 by itself: answer it until the mock is replaced
+        wiremock::Mock::given(method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(code).set_body_json(body))
+            .with_priority(if code == 500 { 1 } else { 2 })
+            .up_to_n_times(if code == 500 { 1 } else { 100 })
+            .mount(&down)
+            .await;
+    }
+    let t = T::with_stripe(pool, down.uri()).await;
+    let a = t.admin("shop-a").await;
+    let p = t.product(&a).await;
+    let v = p["variants"][0]["id"].as_str().expect("v");
+    let o = t.order(&a, v, 1).await;
+    pay_by_card(&t, &o, "pi_1").await;
+    let body = json!({"id": uuid(), "method": "original", "amount_minor": 2500});
+    let (s, r) = t.desk(&a, "POST", &o, "/refunds", Some(body.clone())).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r["refunds"][0]["status"], "pending", "{r}");
+    assert_eq!(r["refunded"]["amount_minor"], 0);
+    assert_eq!(
+        r["refundable"]["total"]["amount_minor"], 0,
+        "a pending refund holds its money"
+    );
+
+    // the worker picks it up once Stripe answers
+    let stripe = refunding_stripe().await;
+    let cfg = commercerack_payments::Config {
+        stripe_secret_key: "sk_test_x".into(),
+        stripe_api_base: Some(stripe.uri()),
+        ..commercerack_payments::Config::default()
+    };
+    let sweep =
+        |cfg| commercerack_payments::sweep::Sweeper::new(t.pool.clone(), cfg).expect("sweeper");
+    assert_eq!(
+        sweep(&cfg).run_once().await.expect("sweep").staff_refunds,
+        0,
+        "too fresh"
+    );
+    sqlx::query("UPDATE refunds SET created_at = now() - interval '2 minutes'")
+        .execute(&t.pool)
+        .await
+        .expect("age");
+    let off = commercerack_payments::Config::default();
+    assert_eq!(
+        sweep(&off).run_once().await.expect("sweep").staff_refunds,
+        0,
+        "not set up here"
+    );
+    assert_eq!(
+        sweep(&cfg).run_once().await.expect("sweep").staff_refunds,
+        1
+    );
+    assert_eq!(
+        sweep(&cfg).run_once().await.expect("sweep").staff_refunds,
+        0
+    );
+    let (_, r) = t.desk(&a, "GET", &o, "", None).await;
+    assert_eq!(r["refunds"][0]["status"], "succeeded");
+    assert_eq!(r["financial_status"], "refunded");
+
+    // a refusal frees the money again and says why
+    let o = t.order(&a, v, 1).await;
+    pay_by_card(&t, &o, "pi_2").await;
+    let body = json!({"id": uuid(), "method": "original", "amount_minor": 2500});
+    let (_, r) = t.desk(&a, "POST", &o, "/refunds", Some(body)).await;
+    assert_eq!(r["refunds"][0]["status"], "failed", "{r}");
+    assert_eq!(r["refunds"][0]["error"], "Charge ch_1 is disputed.");
+    assert_eq!(r["refundable"]["original"]["amount_minor"], 2500);
+
+    // Stripe forgets keys after a day: no blind repeat
+    let o = t.order(&a, v, 1).await;
+    pay_by_card(&t, &o, "pi_3").await;
+    sqlx::query(
+        "INSERT INTO refunds (id, shop_id, order_id, method, payment_intent_id, amount_minor, actor, created_at) \
+         SELECT gen_random_uuid(), shop_id, order_id, 'original', id, 100, 'x', now() - interval '24 hours' \
+         FROM payment_intents WHERE stripe_intent_id = 'pi_3'",
+    )
+    .execute(&t.pool)
+    .await
+    .expect("old");
+    let before = stripe.received_requests().await.expect("requests").len();
+    assert_eq!(
+        sweep(&cfg).run_once().await.expect("sweep").staff_refunds,
+        1
+    );
+    assert_eq!(
+        stripe.received_requests().await.expect("requests").len(),
+        before
+    );
+    let (_, r) = t.desk(&a, "GET", &o, "", None).await;
+    assert_eq!(r["refunds"][0]["status"], "failed");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn offline_payment_is_refunded_by_hand(pool: PgPool) {
+    let t = T::new(pool).await;
+    let a = t.admin("shop-a").await;
+    let p = t.product(&a).await;
+    let v = p["variants"][0]["id"].as_str().expect("v");
+    let o = t.order(&a, v, 1).await;
+    let pay = json!({"event": {"type": "captured", "amount_minor": 2500}, "reference": "bank"});
+    let (s, _) = t.desk(&a, "POST", &o, "/transactions", Some(pay)).await;
+    assert_eq!(s, StatusCode::OK);
+    let card = json!({"id": uuid(), "method": "original", "amount_minor": 1});
+    let (s, _) = t.desk(&a, "POST", &o, "/refunds", Some(card)).await;
+    assert_eq!(s, StatusCode::CONFLICT, "no card paid");
+    let hand =
+        json!({"id": uuid(), "method": "manual", "amount_minor": 1000, "reason": "x".repeat(500)});
+    for _ in 0..2 {
+        let (s, r) = t.desk(&a, "POST", &o, "/refunds", Some(hand.clone())).await;
+        assert_eq!(s, StatusCode::OK, "{r}");
+        assert_eq!(r["refunded"]["amount_minor"], 1000);
+        assert_eq!(r["refundable"]["total"]["amount_minor"], 1500);
+        assert_eq!(r["refunds"][0]["status"], "succeeded");
+    }
+    assert_eq!(
+        t.desk(&a, "POST", &o, "/capture", None).await.0,
+        StatusCode::CONFLICT
+    );
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn authorized_card_is_captured_from_the_desk(pool: PgPool) {
+    use commercerack_payments::ledger::{NewIntent, Provider, insert_intent};
+    use wiremock::matchers::{header, method, path};
+    let stripe = wiremock::MockServer::start().await;
+    let mut pi: Value = serde_json::from_str(include_str!(
+        "../../payments/tests/fixtures/objects/payment_intent.json"
+    ))
+    .expect("fixture");
+    pi["id"] = json!("pi_1");
+    pi["status"] = json!("succeeded");
+    pi["capture_method"] = json!("manual");
+    pi["amount_received"] = json!(2500);
+    wiremock::Mock::given(method("POST"))
+        .and(path("/v1/payment_intents/pi_1/capture"))
+        .and(header("idempotency-key", "crk-capture-pi_1"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(pi))
+        .expect(1)
+        .mount(&stripe)
+        .await;
+    // the bank says no the first time
+    wiremock::Mock::given(method("POST"))
+        .and(path("/v1/payment_intents/pi_1/capture"))
+        .respond_with(wiremock::ResponseTemplate::new(400).set_body_json(json!({
+            "error": {"type": "invalid_request_error", "message": "The authorization has expired."}
+        })))
+        .with_priority(1)
+        .up_to_n_times(1)
+        .mount(&stripe)
+        .await;
+    let t = T::with_stripe(pool, stripe.uri()).await;
+    let a = t.admin("shop-a").await;
+    let p = t.product(&a).await;
+    let o = t
+        .order(&a, p["variants"][0]["id"].as_str().expect("v"), 1)
+        .await;
+    let order_id: uuid::Uuid = o["id"].as_str().expect("id").parse().expect("uuid");
+    let shop_id = sqlx::query_scalar("SELECT shop_id FROM orders")
+        .fetch_one(&t.pool)
+        .await
+        .expect("shop");
+    insert_intent(
+        &t.pool,
+        &NewIntent {
+            id: uuid::Uuid::now_v7(),
+            shop_id,
+            order_id,
+            provider: Provider::Stripe,
+            stripe_intent_id: "pi_1".into(),
+            amount_minor: 2500,
+            currency: "USD".into(),
+            livemode: false,
+        },
+    )
+    .await
+    .expect("intent");
+    sqlx::query("UPDATE payment_intents SET status = 'requires_capture'")
+        .execute(&t.pool)
+        .await
+        .expect("authorized");
+    assert_eq!(t.desk(&a, "GET", &o, "", None).await.1["capturable"], true);
+    let (s, r) = t.desk(&a, "POST", &o, "/capture", None).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let why = r.to_string();
+    assert!(why.contains("authorization has expired"), "{why}");
+    let (s, r) = t.desk(&a, "POST", &o, "/capture", None).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(
+        (&r["financial_status"], &r["capturable"]),
+        (&json!("paid"), &json!(false))
+    );
+    assert_eq!(
+        t.desk(&a, "POST", &o, "/capture", None).await.0,
+        StatusCode::CONFLICT,
+        "once"
+    );
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn gift_card_money_goes_back_to_the_card(pool: PgPool) {
+    let t = T::new(pool).await;
+    let a = t.admin("shop-a").await;
+    let p = t.product(&a).await;
+    let v = p["variants"][0]["id"].as_str().expect("v");
+    let card = async |method: &str, path: &str, body: Option<Value>| {
+        let uri = format!("/admin/api/v1/gift_cards{path}");
+        t.call(method, &uri, None, Some(&a), body).await.1
+    };
+    let g = card("POST", "", Some(json!({"initial_minor": 4000}))).await;
+    let cart = t.cart("a.test", None, v, 1).await;
+    let shop = async |path: &str, body: Option<Value>| {
+        let uri = format!("/storefront/api/v1/carts/{cart}{path}");
+        t.call("POST", &uri, Some("a.test"), None, body).await
+    };
+    let (s, c) = shop("/gift_cards", Some(json!({"code": g["code"]}))).await;
+    assert_eq!(s, StatusCode::OK, "{c}");
+    let (s, o) = shop("/checkout", None).await;
+    assert_eq!(s, StatusCode::CREATED, "{o}");
+    let (_, r) = t.desk(&a, "GET", &o, "", None).await;
+    assert_eq!(r["refundable"]["gift_card"]["amount_minor"], 2500, "{r}");
+    let part = json!({"id": uuid(), "method": "gift_card", "amount_minor": 1000});
+    for _ in 0..2 {
+        let (s, r) = t.desk(&a, "POST", &o, "/refunds", Some(part.clone())).await;
+        assert_eq!(s, StatusCode::OK, "{r}");
+        assert_eq!(r["refundable"]["gift_card"]["amount_minor"], 1500);
+    }
+    let id = g["gift_card"]["id"]
+        .as_str()
+        .or(g["id"].as_str())
+        .expect("id");
+    let now = card("GET", &format!("/{id}"), None).await;
+    assert!(
+        now.to_string().contains("\"amount_minor\":2500"),
+        "4000 - 2500 + 1000: {now}"
+    );
 }

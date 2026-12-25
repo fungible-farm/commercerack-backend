@@ -1,1 +1,1 @@
-{{ shop.name }}: order #{{ order.number }} has shipped
+{{ shop.name }}: {% if order.fulfillment_status == "partially_fulfilled" %}part of {% endif %}order #{{ order.number }} has shipped

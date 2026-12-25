@@ -233,6 +233,7 @@ async fn worker_sweeps_payments(pool: PgPool) {
         Some(SweepReport {
             cancelled: 1,
             refunded: 0,
+            staff_refunds: 0,
             reconciled: 0
         })
     );
