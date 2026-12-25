@@ -967,6 +967,39 @@ async fn shipping_and_tax_flow_into_checkout(pool: PgPool) {
         ]
     );
 
+    // the admin's preview: the shared rules on the lists as the admin reads them
+    let list = async |path: &str| t.adm(&tok, StatusCode::OK, "GET", path, None).await;
+    let estimates = commercerack_rules::quote::estimate::<String>(
+        &serde_json::from_value(json!(
+            {"subtotal_minor": 5000, "weight_g": 6000, "country": "GB", "province": ""}
+        ))
+        .expect("basket"),
+        &serde_json::from_value::<Vec<_>>(list("/shipping_zones").await).expect("zones"),
+        &serde_json::from_value::<Vec<_>>(list("/shipping_rates").await).expect("rates"),
+        &serde_json::from_value::<Vec<_>>(list("/tax_rates").await).expect("taxes"),
+    )
+    .expect("estimates");
+    let estimates: Vec<_> = estimates
+        .iter()
+        .map(|e| {
+            let q = e.shipping.as_ref().expect("ships");
+            (
+                &*q.name,
+                q.price_minor,
+                e.taxes[0].amount_minor,
+                e.total_minor,
+            )
+        })
+        .collect();
+    assert_eq!(
+        estimates,
+        [
+            ("Standard", 500, 1100, 6600), // = the checkout below
+            ("Express", 1500, 1300, 7800),
+            ("Heavy freight", 3000, 1600, 9600)
+        ]
+    );
+
     let checkout = format!("/storefront/api/v1/carts/{cart}/checkout");
     let (s, e) = t.call("POST", &checkout, Some("a.test"), None, None).await;
     assert_eq!(
@@ -1954,6 +1987,7 @@ async fn non_superuser_login_role_serves_admin_and_checkout(pool: PgPool) {
         )
         .await;
     assert_eq!(s, StatusCode::CREATED, "{o}");
+    settings_are_edited(&t, &tok).await;
     let _ = su;
 }
 
@@ -5406,4 +5440,309 @@ async fn a_server_that_keeps_files_itself_offers_no_direct_upload(pool: PgPool) 
         t.adm(&tok, StatusCode::OK, "POST", &path, ask).await,
         Value::Null
     );
+}
+
+// ------------------------------------------------------------------ settings (admin plan, phase 3)
+
+const BAD: StatusCode = StatusCode::UNPROCESSABLE_ENTITY;
+
+/// Shop details, domains, email wording, keys and sessions; also run under the production role split.
+async fn settings_are_edited(t: &T, tok: &str) {
+    const OK: StatusCode = StatusCode::OK;
+    const GONE: StatusCode = StatusCode::NO_CONTENT;
+    let shop = t
+        .adm(
+            tok,
+            OK,
+            "PATCH",
+            "/shop",
+            Some(json!({"name": " Tea House ", "timezone": "Australia/Sydney", "contact_email": "help@tea.test"})),
+        )
+        .await;
+    let details = |v: &Value| ["name", "timezone", "contact_email"].map(|k| v[k].clone());
+    let tea = [
+        json!("Tea House"),
+        json!("Australia/Sydney"),
+        json!("help@tea.test"),
+    ];
+    assert_eq!(details(&shop), tea);
+
+    let domains = t
+        .adm(
+            tok,
+            StatusCode::CREATED,
+            "POST",
+            "/domains",
+            Some(json!({"domain": "Tea.Example.com"})),
+        )
+        .await;
+    assert_eq!(each(&domains, "domain"), ["a.test", "tea.example.com"]);
+    let (s, _) = t
+        .call(
+            "GET",
+            "/storefront/api/v1/shop",
+            Some("tea.example.com"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(s, OK, "answers there at once");
+    t.adm(tok, GONE, "DELETE", "/domains/tea.example.com", None)
+        .await;
+
+    let own = json!({"subject": "Hi {{ order.number }}", "message": "Thanks!"});
+    let mail = t
+        .adm(tok, OK, "PUT", "/email-templates/shipped", Some(own))
+        .await;
+    assert_eq!(mail["custom"], true);
+    let mail = t
+        .adm(tok, OK, "DELETE", "/email-templates/shipped", None)
+        .await;
+    assert_eq!(mail["custom"], false);
+
+    let k = t
+        .adm(
+            tok,
+            StatusCode::CREATED,
+            "POST",
+            "/api-keys",
+            Some(json!({"name": "till", "role": "staff"})),
+        )
+        .await;
+    let key = k["token"].as_str().expect("key");
+    t.adm(key, OK, "GET", "/me", None).await;
+    let path = format!("/api-keys/{}", id(&k));
+    t.adm(tok, GONE, "DELETE", &path, None).await;
+    t.adm(key, StatusCode::UNAUTHORIZED, "GET", "/me", None)
+        .await;
+
+    let staff = t.adm(tok, OK, "GET", "/staff", None).await;
+    assert_eq!(staff[0]["sessions"], 1, "{staff}");
+    let path = format!("/staff/{}/sessions", id(&staff[0]));
+    t.adm(tok, GONE, "DELETE", &path, None).await;
+    t.adm(tok, StatusCode::UNAUTHORIZED, "GET", "/me", None)
+        .await;
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn shop_details_are_checked(pool: PgPool) {
+    let t = T::new(pool).await;
+    let tok = t.admin("shop-a").await;
+    let send =
+        async |want: StatusCode, body: Value| t.adm(&tok, want, "PATCH", "/shop", Some(body)).await;
+    send(BAD, json!({"name": " "})).await;
+    send(BAD, json!({"name": "é".repeat(201)})).await;
+    send(BAD, json!({"timezone": "Mars/Olympus"})).await;
+    send(BAD, json!({"contact_email": "nobody"})).await;
+    let long = "é".repeat(200);
+    let v = send(StatusCode::OK, json!({"name": long})).await;
+    assert_eq!(
+        (&v["name"], &v["timezone"], &v["contact_email"]),
+        (&json!(long), &json!("UTC"), &Value::Null)
+    );
+    send(StatusCode::OK, json!({"contact_email": "a@x.test"})).await;
+    let v = send(StatusCode::OK, json!({"name": "Tea"})).await;
+    assert_eq!(v["contact_email"], "a@x.test", "left out = kept");
+    let v = send(StatusCode::OK, json!({"contact_email": ""})).await;
+    assert_eq!(v["contact_email"], Value::Null);
+    // the other shop is untouched
+    let b = t.admin("shop-b").await;
+    let v = t.adm(&b, StatusCode::OK, "GET", "/shop", None).await;
+    assert_eq!(v["name"], "shop-b");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn domains_belong_to_one_shop(pool: PgPool) {
+    let t = T::new(pool).await;
+    let (a, b) = (t.admin("shop-a").await, t.admin("shop-b").await);
+    let add = async |tok: &str, want: StatusCode, domain: &str| {
+        let body = Some(json!({"domain": domain}));
+        t.adm(tok, want, "POST", "/domains", body).await
+    };
+    add(&a, StatusCode::UNPROCESSABLE_ENTITY, "https://x.test").await;
+    let l = add(&a, StatusCode::CREATED, "new.test").await;
+    assert_eq!(
+        (each(&l, "domain"), each(&l, "is_primary")),
+        (
+            vec!["a.test".into(), "new.test".into()],
+            vec!["true".into(), "false".into()]
+        )
+    );
+    for taken in ["new.test", "a.test", "b.test"] {
+        add(&b, StatusCode::CONFLICT, taken).await;
+    }
+    let l = t.adm(&b, StatusCode::OK, "GET", "/domains", None).await;
+    assert_eq!(each(&l, "domain"), ["b.test"], "its own only");
+    let del = async |tok: &str, want: StatusCode, domain: &str| {
+        t.adm(tok, want, "DELETE", &format!("/domains/{domain}"), None)
+            .await
+    };
+    del(&b, StatusCode::NOT_FOUND, "new.test").await;
+    del(&a, StatusCode::CONFLICT, "a.test").await;
+    del(&a, StatusCode::NO_CONTENT, "new.test").await;
+    del(&a, StatusCode::NOT_FOUND, "new.test").await;
+    add(&b, StatusCode::CREATED, "new.test").await;
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn email_wording_is_checked_and_previewed(pool: PgPool) {
+    let t = T::new(pool).await;
+    let tok = t.admin("shop-a").await;
+    let base = "/email-templates";
+    let l = t.adm(&tok, StatusCode::OK, "GET", base, None).await;
+    assert_eq!(
+        each(&l, "name"),
+        ["order_confirmation", "payment_received", "shipped"]
+    );
+    let send = async |want: StatusCode, method: &str, path: &str, subject: &str, message: &str| {
+        let body = Some(json!({"subject": subject, "message": message}));
+        t.adm(&tok, want, method, &format!("{base}/{path}"), body)
+            .await
+    };
+    let p = send(
+        StatusCode::OK,
+        "POST",
+        "shipped/preview",
+        "{{ shop.name }} #{{ order.number }}",
+        "Track it: {{ tracking }}",
+    )
+    .await;
+    assert_eq!(p["subject"], "shop-a #1001");
+    for part in ["text", "html"] {
+        let body = p[part].as_str().expect(part);
+        assert!(body.contains("Track it: SAMPLE123456"), "{body}");
+        assert!(body.contains("66.00 USD"), "{body}");
+    }
+    let (s300, m10k) = ("é".repeat(300), "é".repeat(10_000));
+    for (subject, message) in [
+        ("", "x"),
+        ("x", " "),
+        ("{{ order.nope }}", "x"),
+        ("x", "{{ order.number "),
+        (&*format!("{s300}x"), "x"),
+        ("x", &*format!("{m10k}x")),
+    ] {
+        send(BAD, "PUT", "shipped", subject, message).await;
+        send(BAD, "POST", "shipped/preview", subject, message).await;
+    }
+    send(StatusCode::NOT_FOUND, "PUT", "nope", "x", "x").await;
+    t.adm(
+        &tok,
+        StatusCode::NOT_FOUND,
+        "DELETE",
+        "/email-templates/nope",
+        None,
+    )
+    .await;
+    let l = t.adm(&tok, StatusCode::OK, "GET", base, None).await;
+    assert_eq!(each(&l, "custom"), ["false"; 3], "nothing was saved");
+
+    send(StatusCode::OK, "PUT", "shipped", &s300, &m10k).await;
+    send(StatusCode::OK, "PUT", "shipped", " On its way ", "Soon.").await;
+    let l = t.adm(&tok, StatusCode::OK, "GET", base, None).await;
+    assert_eq!(each(&l, "custom"), ["false", "false", "true"]);
+    assert_eq!(l[2]["subject"], "On its way");
+    let b = t.admin("shop-b").await;
+    let l = t.adm(&b, StatusCode::OK, "GET", base, None).await;
+    assert_eq!(each(&l, "custom"), ["false"; 3], "own words stay own");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn settings_need_the_right_role(pool: PgPool) {
+    const NO: StatusCode = StatusCode::FORBIDDEN;
+    const OK: StatusCode = StatusCode::OK;
+    let t = T::new(pool).await;
+    let owner = t.admin("shop-a").await;
+    let other = t.admin("shop-b").await;
+    let key = async |role: &str| {
+        let body = Some(json!({"name": role, "role": role}));
+        t.adm(&owner, StatusCode::CREATED, "POST", "/api-keys", body)
+            .await
+    };
+    let (staff_key, admin_key) = (key("staff").await, key("admin").await);
+    let (staff, admin) = (
+        staff_key["token"].as_str().expect("t"),
+        admin_key["token"].as_str().expect("t"),
+    );
+    let people = t.adm(admin, OK, "GET", "/staff", None).await;
+    let p = &people[0];
+    assert_eq!(
+        (&p["email"], &p["role"], &p["entra"], &p["password"]),
+        (
+            &json!("owner@x.test"),
+            &json!("owner"),
+            &json!(false),
+            &json!(true)
+        )
+    );
+    assert!(p["last_sign_in"].is_string(), "{p}");
+    let sessions = format!("/staff/{}/sessions", id(p));
+    let revoke = format!("/api-keys/{}", id(&staff_key));
+    let mail = json!({"subject": "x", "message": "x"});
+    for (method, path, body) in [
+        ("PATCH", "/shop", Some(json!({"name": "x"}))),
+        ("GET", "/staff", None),
+        ("DELETE", &*sessions, None),
+        ("GET", "/api-keys", None),
+        ("DELETE", &*revoke, None),
+        ("GET", "/domains", None),
+        ("POST", "/domains", Some(json!({"domain": "x.test"}))),
+        ("DELETE", "/domains/a.test", None),
+        ("GET", "/email-templates", None),
+        ("PUT", "/email-templates/shipped", Some(mail.clone())),
+        ("DELETE", "/email-templates/shipped", None),
+        ("POST", "/email-templates/shipped/preview", Some(mail)),
+        ("GET", "/payment-providers", None),
+    ] {
+        t.adm(staff, NO, method, path, body).await;
+    }
+    // an admin key: neither the owner's sessions, nor keys, nor domains
+    t.adm(admin, NO, "DELETE", &sessions, None).await;
+    t.adm(admin, NO, "DELETE", &revoke, None).await;
+    let new = Some(json!({"domain": "x.test"}));
+    t.adm(admin, NO, "POST", "/domains", new).await;
+    t.adm(admin, NO, "DELETE", "/domains/a.test", None).await;
+    t.adm(admin, OK, "PATCH", "/shop", Some(json!({}))).await;
+    // another shop's keys and people do not exist
+    for path in [&sessions, &revoke] {
+        t.adm(&other, StatusCode::NOT_FOUND, "DELETE", path, None)
+            .await;
+    }
+    let l = t.adm(&other, OK, "GET", "/api-keys", None).await;
+    assert_eq!(l, json!([]));
+
+    // working keys first, the revoked one stays listed; revoking again keeps its time
+    let gone = StatusCode::NO_CONTENT;
+    t.adm(staff, OK, "GET", "/me", None).await;
+    t.adm(&owner, gone, "DELETE", &revoke, None).await;
+    let l = t.adm(&owner, OK, "GET", "/api-keys", None).await;
+    assert_eq!(each(&l, "name"), ["admin", "staff"]);
+    assert_eq!(l[0]["revoked_at"], Value::Null);
+    assert!(l[1]["revoked_at"].is_string() && l[1]["last_used_at"].is_string());
+    assert!(!l.to_string().contains("crk_"), "no secrets: {l}");
+    t.adm(&owner, gone, "DELETE", &revoke, None).await;
+    let again = t.adm(&owner, OK, "GET", "/api-keys", None).await;
+    assert_eq!(again, l);
+
+    let pay = t.adm(admin, OK, "GET", "/payment-providers", None).await;
+    assert_eq!(each(&pay, "enabled"), ["false", "false"]);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn payment_setup_is_shown_without_keys(pool: PgPool) {
+    let t = T::with_stripe(pool, "http://127.0.0.1:1".into()).await;
+    let a = t.admin("shop-a").await;
+    let pay = t
+        .adm(&a, StatusCode::OK, "GET", "/payment-providers", None)
+        .await;
+    assert_eq!(
+        pay[0],
+        json!({"provider": "stripe", "enabled": true, "live": false, "webhook": true, "capture_later": false})
+    );
+    assert!(!pay.to_string().contains("sk_"), "{pay}");
 }

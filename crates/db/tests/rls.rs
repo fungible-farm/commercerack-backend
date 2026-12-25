@@ -115,7 +115,12 @@ async fn crk_app_grants_are_narrow(pool: PgPool) {
         ("DELETE FROM sessions", "delete sessions"),
         ("SELECT count(*) FROM api_keys", "read api_keys"),
         ("UPDATE api_keys SET revoked_at = now()", "revoke api keys"),
-        ("UPDATE shops SET name = 'x'", "rename shops"),
+        ("UPDATE shops SET currency = 'EUR'", "change the currency"),
+        ("UPDATE shops SET handle = 'x'", "change the handle"),
+        (
+            "INSERT INTO shop_domains (domain, shop_id) VALUES ('x.test', gen_random_uuid())",
+            "claim a domain for another shop",
+        ),
         ("DELETE FROM shops", "delete shops"),
         (
             "INSERT INTO shops (id, handle, name) VALUES (gen_random_uuid(), 'zz', 'z')",
@@ -164,4 +169,12 @@ async fn crk_app_grants_are_narrow(pool: PgPool) {
         .expect("order_seq")
         .rows_affected();
     assert_eq!(n, 1, "bumps only its own order_seq");
+    // shop settings (admin): its own row
+    let n = sqlx::query("UPDATE shops SET name = 'x' WHERE id = ANY($1)")
+        .bind([a, b])
+        .execute(&mut *tx)
+        .await
+        .expect("name")
+        .rows_affected();
+    assert_eq!(n, 1, "renames only itself");
 }

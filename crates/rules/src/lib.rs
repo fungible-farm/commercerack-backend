@@ -5,4 +5,5 @@
 
 pub mod order;
 pub mod price;
+pub mod quote;
 pub mod variants;

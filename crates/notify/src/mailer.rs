@@ -86,10 +86,11 @@ impl Mailer {
         message_id: &str,
     ) -> Result<Message, MailerError> {
         let from = Mailbox::new(Some(from_name.to_owned()), self.from.email.clone());
-        Ok(Message::builder()
-            .from(from)
-            .to(e.to.parse()?)
-            .subject(&e.subject)
+        let mut m = Message::builder().from(from).to(e.to.parse()?);
+        if let Some(r) = &e.reply_to {
+            m = m.reply_to(r.parse()?);
+        }
+        Ok(m.subject(&e.subject)
             .header(MessageId::from(format!("<{message_id}@commercerack>")))
             .multipart(MultiPart::alternative_plain_html(
                 e.text.clone(),

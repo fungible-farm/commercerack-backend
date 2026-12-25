@@ -7,6 +7,8 @@
 //! | `order.fulfilled` | `shipped` (with tracking) | order email |
 //! | `order.cancelled` | none | — |
 //!
+//! A shop can replace the subject and message of an email with its own (`Wording`).
+//!
 //! `render` is pure (templates embedded, HTML auto-escaped); `Mailer` sends via lettre
 //! (`smtp://` / `smtps://` / `file://dir` / `stub:`).
 
@@ -16,4 +18,4 @@ pub mod render;
 
 pub use format::format_money;
 pub use mailer::{Mailer, MailerError};
-pub use render::{Email, RenderError, render};
+pub use render::{Email, RenderError, Wording, render, render_with};

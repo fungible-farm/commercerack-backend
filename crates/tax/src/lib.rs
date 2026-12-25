@@ -1,17 +1,12 @@
 //! commercerack-tax: destination-based tax rates and the pure `compute` function.
 //!
-//! Rule (documented contract):
-//! - A rate applies when its `country` equals the destination country and its `province` is either
-//!   `null` (country-wide) or equals the destination province (case-insensitive).
-//! - Applicable rates **stack** (add): country-wide + province rate, e.g. CA GST 5% + BC PST 7%.
-//!   For a province that *replaces* the national rate, configure province rates only (as in the US).
-//! - Each rate's base is the subtotal, plus shipping when that rate is `shipping_taxable`.
-//! - Each tax line is rounded independently to minor units, half-even (banker's rounding);
-//!   the total is the sum of the rounded lines.
+//! The rules are in `commercerack_rules::quote`, shared with the browser.
 
 pub mod repo;
 
-use commercerack_core::{Error, Money, normalize_region};
+use commercerack_core::{Error, Money};
+use commercerack_rules::quote as rules;
+pub use commercerack_rules::quote::round_half_even;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -42,24 +37,6 @@ pub struct Tax {
     pub total: Money,
 }
 
-/// `num / den` rounded half-even, for `num >= 0`, `den > 0`. `round_half_even(25, 10)` → 2.
-#[must_use]
-pub fn round_half_even(num: i128, den: i128) -> i128 {
-    let (q, r) = (num / den, num % den);
-    match (2 * r).cmp(&den) {
-        std::cmp::Ordering::Less => q,
-        std::cmp::Ordering::Greater => q + 1,
-        std::cmp::Ordering::Equal => q + (q & 1),
-    }
-}
-
-fn applies(r: &TaxRate, country: &str, province: &str) -> bool {
-    r.country.eq_ignore_ascii_case(country)
-        && r.province
-            .as_deref()
-            .is_none_or(|p| !province.is_empty() && normalize_region(p) == province)
-}
-
 /// Tax on `subtotal` (+ `shipping` where taxable) for a destination. Amounts must be ≥ 0.
 pub fn compute(
     subtotal: Money,
@@ -68,38 +45,35 @@ pub fn compute(
     province: &str,
     rates: &[TaxRate],
 ) -> Result<Tax, Error> {
-    if subtotal.amount_minor < 0 || shipping.amount_minor < 0 {
-        return Err(Error::invalid("negative taxable amount"));
-    }
     let currency = subtotal.currency;
-    let province = normalize_region(province);
-    let mut applicable: Vec<&TaxRate> = rates
+    let rates: Vec<rules::TaxRate> = rates
         .iter()
-        .filter(|r| applies(r, country.trim(), &province))
-        .collect();
-    applicable
-        .sort_by(|a, b| (a.province.is_some(), &a.name).cmp(&(b.province.is_some(), &b.name)));
-    let mut total = Money::zero(currency);
-    let mut lines = Vec::with_capacity(applicable.len());
-    for r in applicable {
-        let base = if r.shipping_taxable {
-            subtotal.checked_add(shipping)?
-        } else {
-            subtotal
-        };
-        let amount = i64::try_from(round_half_even(
-            i128::from(base.amount_minor) * i128::from(r.rate_bps.max(0)),
-            10_000,
-        ))
-        .map_err(|_| Error::invalid("tax overflow"))?;
-        let amount = Money::new(amount, currency);
-        total = total.checked_add(amount)?;
-        lines.push(TaxLine {
-            name: r.name.clone(),
+        .map(|r| rules::TaxRate {
+            country: r.country.clone(),
+            province: r.province.clone(),
             rate_bps: r.rate_bps,
-            amount,
-        });
-    }
+            name: r.name.clone(),
+            shipping_taxable: r.shipping_taxable,
+        })
+        .collect();
+    let basket = rules::Basket {
+        subtotal_minor: subtotal.amount_minor,
+        weight_g: 0,
+        country: country.into(),
+        province: province.into(),
+    };
+    let lines: Vec<TaxLine> = rules::tax(&basket, shipping.amount_minor, &rates)
+        .map_err(Error::invalid)?
+        .into_iter()
+        .map(|l| TaxLine {
+            name: l.name,
+            rate_bps: l.rate_bps,
+            amount: Money::new(l.amount_minor, currency),
+        })
+        .collect();
+    let total = lines
+        .iter()
+        .try_fold(Money::zero(currency), |sum, l| sum.checked_add(l.amount))?;
     Ok(Tax { lines, total })
 }
 

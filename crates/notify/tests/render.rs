@@ -1,7 +1,8 @@
 //! Template rendering per topic (fixtures/cases.json) + transports (stub, file). No network.
 
 use commercerack_events::Topic;
-use commercerack_notify::{Mailer, RenderError, format_money, render};
+use commercerack_notify::render::{EMAILS, default_wording, sample_order, template_for};
+use commercerack_notify::{Mailer, RenderError, Wording, format_money, render, render_with};
 use proptest::prelude::*;
 use serde_json::Value;
 
@@ -88,15 +89,17 @@ fn subject_header_injection_is_flattened() {
 #[tokio::test]
 async fn stub_transport_records_multipart_with_message_id() {
     let m = Mailer::stub("shop@example.test").expect("mailer");
-    let e = render(Topic::OrderCreated, "Demo", &order())
+    let mut e = render(Topic::OrderCreated, "Demo", &order())
         .expect("r")
         .expect("e");
+    e.reply_to = Some("help@example.test".into());
     m.send(&e, "Demo", "evt-1").await.expect("send");
     let sent = m.sent().await;
     assert_eq!(sent.len(), 1);
     let raw = &sent[0];
     for h in [
         "To: ada@example.test",
+        "Reply-To: help@example.test",
         "Message-ID: <evt-1@commercerack>",
         "multipart/alternative",
         "text/html",
@@ -134,6 +137,75 @@ async fn mail_url_validation() {
     assert!(Mailer::from_url("smtp://localhost:1025", "a@b.test").is_ok());
     assert!(Mailer::from_url("http://x", "a@b.test").is_err());
     assert!(Mailer::from_url("stub:", "not an address").is_err());
+}
+
+fn own(subject: &str, message: &str) -> Result<(String, String, String), RenderError> {
+    let w = Wording {
+        subject: subject.into(),
+        message: message.into(),
+    };
+    let e = render_with(Topic::OrderFulfilled, "Demo & Co", &order(), Some(&w))?.expect("mail");
+    Ok((e.subject, e.text, e.html))
+}
+
+#[test]
+fn a_shop_uses_its_own_words() {
+    let (subject, text, html) = own(
+        "{{ shop.name }}\r\nBcc: x@y.test {{ order.number }}",
+        "Dear <b>{{ order.lines[0].title }}</b>,\r\nit is {{ order.total|money }}.\r\n\r\nTrack: {{ tracking }}",
+    )
+    .expect("own");
+    assert_eq!(subject, "Demo & Co  Bcc: x@y.test 1001");
+    assert!(text.contains("it is 66.00 USD.\n\nTrack: 1Z999AA10123456784"));
+    assert!(text.contains("Subtotal  50.00 USD"), "{text}");
+    assert!(
+        html.contains("alert(1)&lt;&#x2f;script&gt;&lt;&#x2f;b&gt;,<br>it is 66.00 USD.</p>"),
+        "{html}"
+    );
+    assert!(html.contains("<p>Track: 1Z999AA10123456784</p>"), "{html}");
+    assert!(html.contains("Demo &amp; Co") && html.contains("Subtotal"));
+}
+
+#[test]
+fn mistakes_in_own_words_are_errors() {
+    for bad in [
+        "{{ order.nope }}",
+        "{{ nope }}",
+        "{{ order.number",
+        "{% include 'layout.html' %}",
+        "{% for a in range(100000) %}{% endfor %}",
+    ] {
+        assert!(own(bad, "x").is_err(), "{bad}");
+        assert!(own("x", bad).is_err(), "{bad}");
+    }
+}
+
+/// The wording staff start from says what the built-in email says.
+#[test]
+fn default_wording_matches_the_built_in_emails() {
+    let sample = sample_order("AUD");
+    for (name, topic) in EMAILS {
+        assert_eq!(template_for(topic), Some(name));
+        let w = default_wording(name).expect("wording");
+        for status in ["fulfilled", "partially_fulfilled"] {
+            let mut o = sample.clone();
+            o["fulfillment_status"] = status.into();
+            let built_in = render(topic, "S", &o).expect("r").expect("mail");
+            let from_words = render_with(topic, "S", &o, Some(&w))
+                .expect("r")
+                .expect("mail");
+            assert_eq!(built_in.subject, from_words.subject);
+            let words = |t: &str| {
+                let mut l: Vec<_> = t.lines().map(str::trim).map(str::to_owned).collect();
+                l.retain(|x| !x.is_empty());
+                l.sort();
+                l
+            };
+            assert_eq!(words(&built_in.text), words(&from_words.text), "{name}");
+            assert!(built_in.text.contains("66.00 AUD"));
+        }
+    }
+    assert_eq!(default_wording("nope"), None);
 }
 
 proptest! {

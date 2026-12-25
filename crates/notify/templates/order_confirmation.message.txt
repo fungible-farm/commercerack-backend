@@ -1,0 +1,3 @@
+Thanks for your order #{{ order.number }}.
+
+We'll email you again when it ships.

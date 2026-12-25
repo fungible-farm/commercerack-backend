@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
+use validator::ValidateEmail;
 
 use crate::AppState;
 use crate::extract::{Body, commit, staff_tx, tx};
@@ -29,7 +30,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(entra_login))
         .routes(routes!(entra_link))
         .routes(routes!(logout))
-        .routes(routes!(shop))
+        .routes(routes!(shop, update_shop))
         .routes(routes!(me))
         .routes(routes!(audit_log))
         .routes(routes!(
@@ -431,6 +432,10 @@ pub struct ShopInfo {
     pub handle: String,
     pub name: String,
     pub currency: String,
+    /// IANA time zone of the shop, e.g. `Australia/Sydney`.
+    pub timezone: String,
+    /// Customers' answers to emails go here; `null` = to the sender address.
+    pub contact_email: Option<String>,
 }
 
 #[utoipa::path(get, path = "/shop", tag = "admin", security(("bearer" = [])), responses((status = 200, body = ShopInfo)))]
@@ -438,12 +443,71 @@ async fn shop(State(st): State<AppState>, s: Staff) -> R<ShopInfo> {
     shop_info(&st, s.shop_id).await.map(Json)
 }
 
-async fn shop_info(st: &AppState, id: Uuid) -> Result<ShopInfo, Error> {
-    sqlx::query_as("SELECT id, handle::text AS handle, name, currency FROM shops WHERE id = $1")
+pub(crate) async fn shop_info(st: &AppState, id: Uuid) -> Result<ShopInfo, Error> {
+    sqlx::query_as("SELECT id, handle::text AS handle, name, currency, timezone, contact_email::text AS contact_email \
+         FROM shops WHERE id = $1")
         .bind(id)
         .fetch_one(&st.pool)
         .await
         .db()
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct ShopPatch {
+    pub name: Option<String>,
+    /// IANA name, e.g. `Australia/Sydney`.
+    pub timezone: Option<String>,
+    /// Empty = none.
+    pub contact_email: Option<String>,
+}
+
+/// Change the shop's details; fields left out stay. The currency is fixed: prices and orders use it.
+#[utoipa::path(patch, path = "/shop", tag = "admin", security(("bearer" = [])), request_body = ShopPatch,
+    responses((status = 200, body = ShopInfo), (status = 403), (status = 422)))]
+async fn update_shop(
+    State(st): State<AppState>,
+    s: Staff,
+    Body(b): Body<ShopPatch>,
+) -> R<ShopInfo> {
+    s.require(Role::Admin)?;
+    let name = b.name.as_deref().map(str::trim);
+    if name.is_some_and(|n| n.is_empty() || n.chars().count() > 200) {
+        return Err(Error::invalid(
+            "the shop needs a name of 1 to 200 characters",
+        ));
+    }
+    let email = b.contact_email.as_deref().map(str::trim);
+    if email.is_some_and(|e| !e.is_empty() && !e.validate_email()) {
+        return Err(Error::invalid(
+            "the contact address is not an email address",
+        ));
+    }
+    let mut t = staff_tx(&st, &s).await?;
+    if let Some(tz) = &b.timezone {
+        let known: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_timezone_names WHERE name = $1)")
+                .bind(tz)
+                .fetch_one(&mut *t)
+                .await
+                .db()?;
+        if !known {
+            return Err(Error::invalid("unknown time zone"));
+        }
+    }
+    sqlx::query(
+        "UPDATE shops SET name = coalesce($2, name), timezone = coalesce($3, timezone), \
+         contact_email = CASE WHEN $4::text IS NULL THEN contact_email ELSE nullif($4, '')::citext END \
+         WHERE id = $1",
+    )
+    .bind(s.shop_id)
+    .bind(name)
+    .bind(&b.timezone)
+    .bind(email)
+    .execute(&mut *t)
+    .await
+    .db()?;
+    commit(t).await?;
+    shop_info(&st, s.shop_id).await.map(Json)
 }
 
 #[derive(Serialize, ToSchema)]

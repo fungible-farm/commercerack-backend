@@ -147,6 +147,60 @@ pub async fn create_api_key(
     Ok((id, t))
 }
 
+/// An admin API key without its secret.
+#[derive(Debug, serde::Serialize, utoipa::ToSchema, sqlx::FromRow)]
+pub struct ApiKey {
+    pub id: uuid::Uuid,
+    pub name: String,
+    /// `admin` or `staff`.
+    pub role: String,
+    pub created_at: chrono::DateTime<Utc>,
+    pub last_used_at: Option<chrono::DateTime<Utc>>,
+    /// Set when the key was revoked; it no longer works.
+    pub revoked_at: Option<chrono::DateTime<Utc>>,
+}
+
+/// The shop's keys: working ones first, then newest first.
+pub async fn list_api_keys(pool: &PgPool, shop_id: Id) -> Result<Vec<ApiKey>, Error> {
+    sqlx::query_as(
+        "SELECT id, name, role, created_at, last_used_at, revoked_at FROM api_keys WHERE shop_id = $1 \
+         ORDER BY revoked_at IS NOT NULL, id DESC",
+    )
+    .bind(shop_id)
+    .fetch_all(pool)
+    .await
+    .db()
+}
+
+/// Stop a key from working, from its next request on. Revoking twice keeps the first time.
+///
+/// # Errors
+/// `NotFound`: not a key of this shop.
+pub async fn revoke_api_key(pool: &PgPool, shop_id: Id, id: Id) -> Result<(), Error> {
+    let n = sqlx::query(
+        "UPDATE api_keys SET revoked_at = coalesce(revoked_at, now()) WHERE shop_id = $1 AND id = $2",
+    )
+    .bind(shop_id)
+    .bind(id)
+    .execute(pool)
+    .await
+    .db()?
+    .rows_affected();
+    if n == 0 { Err(Error::NotFound) } else { Ok(()) }
+}
+
+/// `(staff id, live sessions)` of the shop's signed-in staff.
+pub async fn staff_sessions(pool: &PgPool, shop_id: Id) -> Result<Vec<(Id, i64)>, Error> {
+    sqlx::query_as(
+        "SELECT subject_id, count(*) FROM sessions \
+         WHERE shop_id = $1 AND kind = 'staff' AND expires_at > now() GROUP BY subject_id",
+    )
+    .bind(shop_id)
+    .fetch_all(pool)
+    .await
+    .db()
+}
+
 /// `(shop_id, key_id, role, key name)` for a non-revoked key; bumps last_used_at.
 pub async fn lookup_api_key(
     pool: &PgPool,

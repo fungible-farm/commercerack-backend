@@ -301,3 +301,41 @@ async fn expiry_closes_the_intent_in_the_same_pass(pool: PgPool) {
     let report = run_once(&pool, &stub(), &sweeps).await.expect("pass");
     assert_eq!((report.expired, report.payments.cancelled), (0, 1));
 }
+
+/// The shop's own wording and contact address are used; wording that no longer works is not sent.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn own_wording_is_used_or_the_built_in_one(pool: PgPool) {
+    let shop = shop(&pool).await;
+    for (name, message) in [
+        ("order_confirmation", "Cheers {{ order.number }}!"),
+        ("payment_received", "{{ order.gone }}"),
+    ] {
+        sqlx::query("INSERT INTO email_templates (shop_id, name, subject, message) VALUES ($1, $2, 'Own', $3)")
+            .bind(shop)
+            .bind(name)
+            .bind(message)
+            .execute(&pool)
+            .await
+            .expect("wording");
+    }
+    sqlx::query("UPDATE shops SET contact_email = 'help@once.test'")
+        .execute(&pool)
+        .await
+        .expect("contact");
+    emit(&pool, shop, &[Topic::OrderCreated, Topic::OrderPaid]).await;
+    let mailer = stub();
+    let report = run_once(&pool, &mailer, &Sweeps::default())
+        .await
+        .expect("pass");
+    assert_eq!(report.mail, MailReport { sent: 2, failed: 0 });
+    let sent = mailer.sent().await;
+    let find = |s: &str| {
+        sent.iter()
+            .find(|m| m.contains(s))
+            .unwrap_or_else(|| panic!("no mail with {s:?}: {sent:?}"))
+    };
+    assert!(find("Subject: Own").contains("Cheers 1001!"));
+    find("Subject: Once Shop: payment received for order #1001");
+    assert!(sent.iter().all(|m| m.contains("Reply-To: help@once.test")));
+}

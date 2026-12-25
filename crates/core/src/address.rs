@@ -40,11 +40,7 @@ pub fn normalize_country(code: &str) -> Result<String, crate::Error> {
     }
 }
 
-/// Region/province codes compare trimmed + case-insensitively (`"on"` == `"ON"`).
-#[must_use]
-pub fn normalize_region(region: &str) -> String {
-    region.trim().to_ascii_uppercase()
-}
+pub use commercerack_rules::quote::normalize_region;
 
 #[cfg(test)]
 mod tests {

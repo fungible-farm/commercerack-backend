@@ -17,7 +17,7 @@ Headless Shopify-alternative backend on Postgres.
 | discount | discount codes: pure `amount` (percentage bps / fixed, min subtotal, window, usage limit) + repo with atomic `redeem` |
 | giftcard | gift cards: hashed codes, ledger + cached balance, row-locked `redeem`, `refund_order` |
 | cart | carts + lines priced server-side; discount → shipping → tax in `totals`, gift card tender in `totals.due` |
-| rules | pure rules shared with the browser (wasm32): order state machine, what may be cancelled / fulfilled |
+| rules | pure rules shared with the browser (wasm32): order state machine, variant grid, price changes, shipping + tax quotes |
 | order | checkout → order snapshot, cancel, fulfill |
 | payments | Stripe PaymentIntents (card, Apple Pay, Google Pay), signed webhooks → `order::record_payment` (`docs/payments.md`) |
 | media | upload checks (magic bytes vs declared type, size), bounded thumbnails (`image`), object_store (fs / S3 / memory) |
@@ -153,7 +153,26 @@ shops with no rates ship free. Cart JSON adds `weight_g`, `shipping_rate`, `tax_
   gives the discount use back (redemption deleted, `usage_count − 1`, once-per-customer slot freed).
   Code attempts are rate-limited per IP (see HTTP).
 
+### Settings (admin)
+
+Reads and writes need admin; domains, owner.
+
+- `PATCH /shop` `{name?, timezone?, contact_email?}`: IANA time zone; the contact address becomes the `Reply-To` of
+  customer emails (empty = none). The currency is fixed.
+- `GET /staff`: role, last sign-in, live sessions, Entra or password. `DELETE /staff/{id}/sessions` signs a person out
+  everywhere (an admin cannot do that to the owner). Accounts and roles come from Entra (`docs/entra-admin.md`).
+- `GET /api-keys` (no secrets), `DELETE /api-keys/{id}` revokes from the next request on. Keys cannot manage keys.
+- `GET|POST /domains`, `DELETE /domains/{domain}`: host names the shop answers on; the primary one stays.
+  🚩 Ownership is not verified: a name nobody uses yet goes to the first shop that adds it. DNS and TLS are the host's.
+- `GET /email-templates`, `PUT|DELETE /email-templates/{name}`, `POST /email-templates/{name}/preview`: a shop's own
+  subject and message (minijinja, plain text; `order`, `shop.name`, `tracking`, filter `money`) for
+  `order_confirmation`, `payment_received`, `shipped`. The lines and totals are always added. Mistakes are refused on
+  save; if saved wording still fails for a real order, the built-in email is sent.
+- `GET /payment-providers`: enabled, live or test, webhook set. Never the keys.
+
 ### Shipping + tax rules
+
+The rules are in `commercerack_rules::quote`; `estimate()` prices a basket for the admin's preview exactly as checkout does.
 
 - Admin: `/shipping_zones`, `/shipping_rates`, `/tax_rates` (GET list, POST, `PUT|DELETE /{id}`; writes need admin).
 - Zone matches on country (ISO 3166-1 alpha-2); a zone with `provinces` matches only those and beats country-wide zones.
@@ -268,4 +287,4 @@ just openapi                            # openapi.json for frontend client gener
 
 Automatic/BOGO discounts, stacking, gift card purchase as a product, claiming guest orders after email verification (SSO done; password accounts still unverified),
 a shared (cross-replica) rate limiter, carrier-calculated rates + handling fees, tax-inclusive pricing/exemptions, partial fulfillments + refunds tables, media reorder/alt edit + orphan sweep, search ranking/facets, outgoing webhooks (outbox is in place),
-cancellation email, mail retry backoff, staff user management endpoints.
+cancellation email, mail retry backoff, creating staff users outside Entra.
