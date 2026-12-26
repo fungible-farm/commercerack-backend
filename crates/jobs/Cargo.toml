@@ -1,6 +1,6 @@
 [package]
 name = "commercerack-jobs"
-description = "background jobs: outbox relay → apalis (Postgres) queue → notification worker"
+description = "background jobs: outbox relay → EventBridge, email per event, periodic sweeps"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -14,8 +14,9 @@ commercerack-notify.workspace = true
 commercerack-order.workspace = true
 commercerack-payments.workspace = true
 commercerack-transfer.workspace = true
-apalis.workspace = true
-apalis-postgres.workspace = true
+aws-sdk-eventbridge.workspace = true
+chrono.workspace = true
+commercerack-customer.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
@@ -25,7 +26,10 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
 wiremock.workspace = true
+aws-sdk-sesv2.workspace = true
+aws-smithy-http-client.workspace = true
 
 [lints]
 workspace = true

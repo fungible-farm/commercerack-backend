@@ -1,15 +1,13 @@
 //! commercerack-jobs: background work on Postgres.
 //!
 //! ```text
-//! order tx ──publish──▶ outbox_events ──relay (SKIP LOCKED, crk_relay)──▶ apalis.jobs (queue crk.notify)
-//!                                         same tx: drain + enqueue          └─▶ worker: render + SMTP
+//! order tx ──publish──▶ outbox_events ──relay (SKIP LOCKED, crk_relay)──▶ EventBridge ─┬─▶ SQS ─▶ `mail::deliver` ─▶ SES
+//!                       (ids only)                                                    ├─▶ merchant webhooks
+//!                                                                                     └─▶ S3 reporting feed
 //! ```
 //!
-//! The relay enqueues with `idempotency_key = outbox event id` inside the drain tx, so an event is
-//! enqueued exactly once (a crash before commit re-drains; a duplicate push would hit apalis' unique
-//! key and roll back). Delivery is at-least-once: a crash after SMTP accepted but before the ack
-//! re-sends; the Message-ID (`<event id@commercerack>`) lets clients and operators spot it.
-//! apalis keeps its own tables + migration history in schema `apalis` (`PostgresStorage::setup`).
+//! The relay marks an event dispatched once the bus accepted it. Delivery is at-least-once: a crash between
+//! the two sends it again, with the same `event_id`.
 //!
 //! The worker also sweeps: `expire_pending` cancels unpaid orders after `CRK_ORDER_PENDING_TTL`, and with
 //! Stripe configured `commercerack_payments::sweep` cancels intents of cancelled orders and refunds
@@ -17,27 +15,20 @@
 //!
 //! `run` loops until shutdown; `run_once` does one bounded pass of the same work and returns.
 
+mod bus;
+pub mod mail;
 mod once;
 
-pub use once::{MAIL_BATCH, MailReport, PassReport, run_once};
+pub use bus::{Bus, Detail, SOURCE};
+pub use once::{PassReport, run_once};
 
 use std::future::Future;
 use std::time::Duration;
 
-use apalis::prelude::{BoxDynError, Data, TaskBuilder, WorkerBuilder};
-use apalis_postgres::{PgTask, PostgresStorage};
-use commercerack_events::{self as events, OutboxEvent, Topic};
-use commercerack_notify::render::template_for;
-use commercerack_notify::{Mailer, Wording, render, render_with};
+use commercerack_events as events;
 use commercerack_payments::sweep::{SweepReport, Sweeper};
-use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
-
-/// apalis queue (`apalis.jobs.job_type`) for customer notifications.
-pub const NOTIFY_QUEUE: &str = "crk.notify";
-/// Attempts before a notification job is left `Failed` for an operator.
-pub const MAX_ATTEMPTS: usize = 10;
 
 #[derive(Debug, thiserror::Error)]
 pub enum JobsError {
@@ -45,8 +36,8 @@ pub enum JobsError {
     Db(#[from] sqlx::Error),
     #[error(transparent)]
     Domain(#[from] commercerack_core::Error),
-    #[error("queue: {0}")]
-    Queue(#[from] apalis_postgres::Error),
+    #[error("bus: {0} of {1} events not accepted (see log)")]
+    Bus(usize, usize),
     #[error("render: {0}")]
     Render(#[from] commercerack_notify::RenderError),
     #[error("mail: {0}")]
@@ -59,121 +50,33 @@ pub enum JobsError {
     Pass(String),
 }
 
-/// Job payload: the outbox event as written.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Notify {
-    pub event: OutboxEvent,
-}
-
-/// What the notify worker needs.
-#[derive(Clone)]
-pub struct Deps {
-    pub pool: PgPool,
-    pub mailer: Mailer,
-}
-
-/// Create/upgrade apalis' own schema (idempotent).
+/// Send up to `limit` outbox events to the bus and mark the accepted ones. Returns how many were sent.
 ///
 /// # Errors
-/// Migration failure.
-pub async fn setup(pool: &PgPool) -> Result<(), JobsError> {
-    PostgresStorage::setup(pool).await?;
-    Ok(())
-}
-
-/// Topics that become a notification job; the rest are drained and only kept as history.
-#[must_use]
-pub fn notifies(topic: &str) -> bool {
-    Topic::parse(topic)
-        .and_then(commercerack_notify::render::template_for)
-        .is_some()
-}
-
-/// Drain up to `limit` outbox events and enqueue their notification jobs in the same tx.
-/// Returns the number of events drained.
-///
-/// # Errors
-/// Database failure (nothing is marked dispatched).
-pub async fn relay_once(pool: &PgPool, limit: i64) -> Result<usize, JobsError> {
+/// Database failure, or the bus did not take every event; those stay in the outbox for the next pass.
+pub async fn relay_once(pool: &PgPool, bus: &Bus, limit: i64) -> Result<usize, JobsError> {
     let mut tx = pool.begin().await?;
-    let drained = events::drain(&mut tx, limit).await?;
-    let n = drained.len();
-    let tasks = drained
-        .into_iter()
-        .filter(|e| notifies(&e.topic))
-        .map(|event| {
-            let key = event.id.to_string();
-            Ok(TaskBuilder::new(serde_json::to_vec(&Notify { event })?)
-                .idempotency_key(key)
-                .max_attempts(MAX_ATTEMPTS)
-                .build())
-        })
-        .collect::<Result<Vec<PgTask>, JobsError>>()?;
-    if !tasks.is_empty() {
-        apalis_postgres::queries::push_tasks(&mut *tx, NOTIFY_QUEUE, tasks).await?;
+    let claimed = events::claim(&mut tx, limit).await?;
+    if claimed.is_empty() {
+        return Ok(0);
     }
+    let accepted = bus.send(&claimed).await?;
+    events::mark_dispatched(&mut tx, &accepted).await?;
     tx.commit().await?;
-    Ok(n)
+    match claimed.len() - accepted.len() {
+        0 => Ok(accepted.len()),
+        left => Err(JobsError::Bus(left, claimed.len())),
+    }
 }
 
-/// Render and send the email for one event. `Ok(false)`: topic sends nothing.
-///
-/// # Errors
-/// Unknown shop, render or transport failure (the job is retried).
-pub async fn deliver(deps: &Deps, e: &OutboxEvent) -> Result<bool, JobsError> {
-    let Some(topic) = Topic::parse(&e.topic) else {
-        return Ok(false);
-    };
-    let Some(name) = template_for(topic) else {
-        return Ok(false);
-    };
-    let mut tx = commercerack_db::tenant_tx(&deps.pool, e.shop_id).await?;
-    let (shop, reply_to, subject, message): (
-        String,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    ) = sqlx::query_as(
-        "SELECT s.name, s.contact_email::text, t.subject, t.message FROM shops s \
-             LEFT JOIN email_templates t ON t.shop_id = s.id AND t.name = $2 WHERE s.id = $1",
-    )
-    .bind(e.shop_id)
-    .bind(name)
-    .fetch_one(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    let own = subject
-        .zip(message)
-        .map(|(subject, message)| Wording { subject, message });
-    let mail = match own {
-        // if the shop's own wording fails, the customer gets the built-in one rather than nothing
-        Some(own) => render_with(topic, &shop, &e.payload, Some(&own)).or_else(|err| {
-            tracing::warn!(shop_id = %e.shop_id, template = name, error = %err, "own email wording failed");
-            render(topic, &shop, &e.payload)
-        })?,
-        None => render(topic, &shop, &e.payload)?,
-    };
-    let Some(mut mail) = mail else {
-        return Ok(false);
-    };
-    mail.reply_to = reply_to;
-    deps.mailer.send(&mail, &shop, &e.id.to_string()).await?;
-    tracing::info!(event = %e.id, topic = e.topic, "notification sent");
-    Ok(true)
-}
+/// Events per relay tx. The rows stay locked while the bus is called.
+const RELAY_BATCH: i64 = 100;
 
-async fn notify_job(job: Notify, deps: Data<Deps>) -> Result<(), BoxDynError> {
-    deliver(&deps, &job.event).await.map(|_| ()).map_err(|e| {
-        tracing::warn!(event = %job.event.id, error = %e, "notification failed");
-        e.into()
-    })
-}
-
-/// Relay forever: drain in batches of 100, sleep `idle` when the outbox is empty.
-pub async fn relay_loop(pool: PgPool, idle: Duration) {
+/// Relay forever: batches of `RELAY_BATCH`, sleep `idle` when the outbox is empty.
+pub async fn relay_loop(pool: PgPool, bus: Bus, idle: Duration) {
     loop {
-        match relay_once(&pool, 100).await {
-            Ok(100) => continue,
+        match relay_once(&pool, &bus, RELAY_BATCH).await {
+            Ok(n) if i64::try_from(n) == Ok(RELAY_BATCH) => continue,
             Ok(_) => {}
             Err(e) => tracing::error!(error = %e, "outbox relay"),
         }
@@ -181,19 +84,18 @@ pub async fn relay_loop(pool: PgPool, idle: Duration) {
     }
 }
 
-/// `commercerack worker`: apalis setup, relay loop + notification worker until `shutdown`.
+/// `commercerack worker`: relay loop and sweeps until `shutdown`.
 ///
 /// # Errors
-/// Setup or worker failure.
+/// Bad payments configuration.
 pub async fn run(
     pool: PgPool,
-    mailer: Mailer,
+    bus: Bus,
     idle: Duration,
     sweeps: Sweeps,
-    shutdown: impl Future<Output = ()> + Send + 'static,
+    shutdown: impl Future<Output = ()>,
 ) -> Result<(), JobsError> {
-    setup(&pool).await?;
-    let relay = tokio::spawn(relay_loop(pool.clone(), idle));
+    let relay = tokio::spawn(relay_loop(pool.clone(), bus, idle));
     let sessions = tokio::spawn(purge_sessions_loop(pool.clone(), PURGE_SESSIONS_EVERY));
     let imports = tokio::spawn(imports_loop(pool.clone(), idle.max(SHOPS_SWEEP_MIN)));
     let expiry = sweeps
@@ -208,33 +110,14 @@ pub async fn run(
         }
         None => None,
     };
-    let backend = PostgresStorage::<Notify>::new(&pool)
-        .with_config(
-            apalis_postgres::Config::default()
-                .queue(NOTIFY_QUEUE)
-                .heartbeat_interval(Duration::from_secs(5)), // also the fallback wake-up
-        )
-        // LISTEN/NOTIFY: apalis' insert trigger wakes the worker when the relay's tx commits.
-        // (`poll_with_interval` left jobs Pending for seconds in a manual smoke run; pubsub did not.)
-        .with_pubsub();
-    let worker = WorkerBuilder::new(format!("crk-notify-{}", Uuid::now_v7()))
-        .backend(backend)
-        .data(Deps { pool, mailer })
-        .build(notify_job);
-    let res = worker
-        .run_until(async move {
-            shutdown.await;
-            Ok::<(), std::io::Error>(())
-        })
-        .await
-        .map_err(|e| JobsError::Worker(e.to_string()));
+    shutdown.await;
     relay.abort();
     sessions.abort();
     imports.abort();
     for h in [expiry, payments].into_iter().flatten() {
         h.abort();
     }
-    res
+    Ok(())
 }
 
 /// Shortest period between sweeps that read every shop (payments, imports).
@@ -268,7 +151,7 @@ pub async fn payments_tick(s: &Sweeper) -> Result<Option<SweepReport>, commercer
     Ok((r != SweepReport::default()).then_some(r))
 }
 
-/// Periodic sweeps `run` starts besides the mail worker.
+/// Periodic sweeps `run` starts besides the relay.
 #[derive(Debug, Clone, Default)]
 pub struct Sweeps {
     /// Reservation expiry (`CRK_ORDER_PENDING_TTL`); `None` or zero disables.

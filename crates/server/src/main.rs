@@ -5,9 +5,11 @@
 //! commercerack bootstrap --handle demo --name "Demo" --domain localhost --owner-email me@x.test   # CRK_OWNER_PASSWORD
 //! commercerack bootstrap … --if-missing   # idempotent: existing handle → its id, no changes
 //! commercerack serve
-//! commercerack worker    # outbox relay + email jobs (CRK_SMTP_URL, CRK_MAIL_FROM) + unpaid-order expiry (CRK_ORDER_PENDING_TTL)
+//! commercerack mail-from --shop demo --from orders@demo.example   # sender of the shop's emails; prints its SES tenant
+//! commercerack worker    # outbox relay to EventBridge (CRK_EVENT_BUS) + unpaid-order expiry (CRK_ORDER_PENDING_TTL)
 //! commercerack worker --once   # one pass of the same work, then exit (cron, scale-to-zero)
 //! commercerack lambda    # AWS Lambda: HTTP API + scheduled worker passes; default command on Lambda
+//! commercerack mail      # AWS Lambda: order events from SQS → customer emails through SES (CRK_LAMBDA_COMMAND=mail)
 //! commercerack openapi > openapi.json
 //! ```
 
@@ -33,7 +35,7 @@ struct Cli {
 enum Cmd {
     /// Apply database migrations, then serve HTTP.
     Serve,
-    /// Apply database migrations, then run the background worker (outbox relay + emails).
+    /// Apply database migrations, then run the background worker (outbox relay, sweeps).
     Worker {
         /// Do one bounded pass and exit; non-zero when a step failed.
         #[arg(long)]
@@ -42,6 +44,19 @@ enum Cmd {
     /// Serve AWS Lambda invocations: API Gateway HTTP API requests, and a worker pass for the payload
     /// `{"task":"worker"}`. Does NOT migrate: run `migrate` in the deploy first.
     Lambda,
+    /// Serve AWS Lambda invocations of the email queue: SQS messages that hold order events from EventBridge.
+    /// Does NOT migrate.
+    Mail,
+    /// Set (or clear) the address a shop's customer emails come from. Its domain must be an identity of the
+    /// shop's SES tenant, whose name this prints.
+    MailFrom {
+        /// Handle of the shop.
+        #[arg(long)]
+        shop: String,
+        /// Empty: the shop sends no email.
+        #[arg(long)]
+        from: String,
+    },
     /// Apply database migrations and exit.
     Migrate,
     /// Create a shop with owner account, primary domain and default location.
@@ -73,7 +88,9 @@ async fn main() -> anyhow::Result<()> {
         .json()
         .init();
     let on_lambda = std::env::var_os("AWS_LAMBDA_RUNTIME_API").is_some();
-    let cli = Cli::parse_from(lambda::args(std::env::args_os().collect(), on_lambda));
+    let command = std::env::var("CRK_LAMBDA_COMMAND").unwrap_or_else(|_| "lambda".into());
+    let args = lambda::args(std::env::args_os().collect(), on_lambda, &command);
+    let cli = Cli::parse_from(args);
     if let Cmd::Openapi = cli.cmd {
         println!("{}", commercerack_api::openapi().to_pretty_json()?);
         return Ok(());
@@ -86,6 +103,9 @@ async fn main() -> anyhow::Result<()> {
         .context("connect database")?;
     if let Cmd::Lambda = cli.cmd {
         return Box::pin(serve_lambda(pool, cfg)).await;
+    }
+    if let Cmd::Mail = cli.cmd {
+        return serve_mail(pool, &cfg).await;
     }
     commercerack_db::MIGRATOR
         .run(&pool)
@@ -102,7 +122,12 @@ async fn main() -> anyhow::Result<()> {
         );
     }
     match cli.cmd {
-        Cmd::Migrate | Cmd::Openapi | Cmd::Lambda => Ok(()),
+        Cmd::Migrate | Cmd::Openapi | Cmd::Lambda | Cmd::Mail => Ok(()),
+        Cmd::MailFrom { shop, from } => {
+            let id = commercerack_api::bootstrap::set_mail_from(&pool, &shop, &from).await?;
+            println!("{}", commercerack_notify::mailer::tenant(id));
+            Ok(())
+        }
         Cmd::Bootstrap {
             handle,
             name,
@@ -132,26 +157,7 @@ async fn main() -> anyhow::Result<()> {
             println!("{id}");
             Ok(())
         }
-        Cmd::Worker { once } => {
-            let (mailer, sweeps) = worker_parts(&cfg)?;
-            if once {
-                return pass(&pool, &mailer, &sweeps).await;
-            }
-            tracing::info!(
-                poll_ms = cfg.worker_poll_ms,
-                order_pending_ttl_s = sweeps.pending_ttl.map(|t| t.as_secs()),
-                "worker started"
-            );
-            commercerack_jobs::run(
-                pool,
-                mailer,
-                std::time::Duration::from_millis(cfg.worker_poll_ms),
-                sweeps,
-                shutdown(),
-            )
-            .await?;
-            Ok(())
-        }
+        Cmd::Worker { once } => worker(pool, &cfg, once).await,
         Cmd::Serve => {
             let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
             tracing::info!(addr = %cfg.bind, "listening");
@@ -167,11 +173,26 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
+async fn worker(pool: sqlx::PgPool, cfg: &Config, once: bool) -> anyhow::Result<()> {
+    let (bus, sweeps) = worker_parts(cfg).await?;
+    if once {
+        return pass(&pool, &bus, &sweeps).await;
+    }
+    tracing::info!(
+        poll_ms = cfg.worker_poll_ms,
+        order_pending_ttl_s = sweeps.pending_ttl.map(|t| t.as_secs()),
+        "worker started"
+    );
+    let idle = std::time::Duration::from_millis(cfg.worker_poll_ms);
+    commercerack_jobs::run(pool, bus, idle, sweeps, shutdown()).await?;
+    Ok(())
+}
+
 /// `lambda`. No migrations here: instances start concurrently, and would add their latency to cold starts.
 async fn serve_lambda(pool: sqlx::PgPool, cfg: Config) -> anyhow::Result<()> {
-    let (mailer, sweeps) = worker_parts(&cfg)?;
+    let (bus, sweeps) = worker_parts(&cfg).await?;
     let secret = std::env::var("CRK_EDGE_SECRET").unwrap_or_default();
-    let deps = std::sync::Arc::new((pool.clone(), mailer, sweeps));
+    let deps = std::sync::Arc::new((pool.clone(), bus, sweeps));
     let pass = move || {
         let deps = deps.clone();
         async move { pass(&deps.0, &deps.1, &deps.2).await }
@@ -191,12 +212,56 @@ fn router(pool: sqlx::PgPool, cfg: Config) -> anyhow::Result<axum::Router> {
     Ok(app_with(state, payments))
 }
 
-/// Mail transport and sweep settings, for `worker` and `lambda`.
-fn worker_parts(
+/// `mail`: one invocation per batch of the email queue.
+async fn serve_mail(pool: sqlx::PgPool, cfg: &Config) -> anyhow::Result<()> {
+    let region = Some(cfg.ses_region.clone()).filter(|r| !r.is_empty());
+    let mailer = commercerack_notify::Mailer::new(aws_sdk_sesv2::Client::new(&aws(region).await));
+    lambda::run_mail(move |d: commercerack_jobs::Detail| {
+        let (pool, mailer) = (pool.clone(), mailer.clone());
+        async move {
+            let done =
+                commercerack_jobs::mail::deliver(&pool, &mailer, d.shop_id, d.event_id).await?;
+            tracing::info!(event = %d.event_id, shop = %d.shop_id, topic = d.topic, ?done, "email");
+            Ok(())
+        }
+    })
+    .await
+}
+
+/// AWS settings from the environment, with rustls on ring like the rest of the binary.
+async fn aws(region: Option<String>) -> aws_config::SdkConfig {
+    use aws_smithy_http_client::tls::{Provider, rustls_provider::CryptoMode};
+    let https = aws_smithy_http_client::Builder::new()
+        .tls_provider(Provider::Rustls(CryptoMode::Ring))
+        .build_https();
+    let timeouts = aws_config::timeout::TimeoutConfig::builder()
+        .operation_timeout(std::time::Duration::from_secs(10)) // retries included
+        .build();
+    let mut loader = aws_config::from_env()
+        .http_client(https)
+        .timeout_config(timeouts);
+    if let Some(r) = region {
+        loader = loader.region(aws_config::Region::new(r));
+    }
+    loader.load().await
+}
+
+/// Event bus and sweep settings, for `worker` and `lambda`.
+async fn worker_parts(
     cfg: &Config,
-) -> anyhow::Result<(commercerack_notify::Mailer, commercerack_jobs::Sweeps)> {
-    let mailer = commercerack_notify::Mailer::from_url(&cfg.smtp_url, &cfg.mail_from)
-        .context("mail config (CRK_SMTP_URL, CRK_MAIL_FROM)")?;
+) -> anyhow::Result<(commercerack_jobs::Bus, commercerack_jobs::Sweeps)> {
+    if std::env::var_os("CRK_SMTP_URL").is_some() {
+        tracing::warn!("CRK_SMTP_URL is no longer used: emails go out through CRK_EVENT_BUS");
+    }
+    let bus = if cfg.event_bus.is_empty() {
+        tracing::warn!("CRK_EVENT_BUS unset: order events are only logged, no email goes out");
+        commercerack_jobs::Bus::Log
+    } else {
+        commercerack_jobs::Bus::EventBridge {
+            client: aws_sdk_eventbridge::Client::new(&aws(None).await),
+            name: cfg.event_bus.clone(),
+        }
+    };
     let ttl = commercerack_core::duration::parse_duration(&cfg.order_pending_ttl)
         .map_err(anyhow::Error::msg)
         .context("CRK_ORDER_PENDING_TTL")?;
@@ -204,16 +269,16 @@ fn worker_parts(
         pending_ttl: Some(ttl),
         payments: payments_config()?,
     };
-    Ok((mailer, sweeps))
+    Ok((bus, sweeps))
 }
 
 /// One worker pass (`worker --once`, or a scheduled Lambda invocation).
 async fn pass(
     pool: &sqlx::PgPool,
-    mailer: &commercerack_notify::Mailer,
+    bus: &commercerack_jobs::Bus,
     sweeps: &commercerack_jobs::Sweeps,
 ) -> anyhow::Result<()> {
-    let report = commercerack_jobs::run_once(pool, mailer, sweeps).await?;
+    let report = commercerack_jobs::run_once(pool, bus, sweeps).await?;
     tracing::info!(?report, "worker pass");
     Ok(())
 }

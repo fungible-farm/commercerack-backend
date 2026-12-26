@@ -6,8 +6,7 @@ use std::time::Duration;
 
 use commercerack_core::new_id;
 use commercerack_db::{MIGRATOR, tenant_tx};
-use commercerack_jobs::{Sweeps, payments_tick, run};
-use commercerack_notify::Mailer;
+use commercerack_jobs::{Bus, Sweeps, payments_tick, run};
 use commercerack_payments::Config;
 use commercerack_payments::ledger::{self, NewIntent};
 use commercerack_payments::sweep::{SweepReport, Sweeper};
@@ -102,7 +101,7 @@ async fn with_worker<F: Future<Output = bool>>(
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let worker = tokio::spawn(run(
         pool.clone(),
-        Mailer::stub("orders@shop.test").expect("mailer"),
+        Bus::Log,
         Duration::from_millis(50),
         sweeps,
         async move {

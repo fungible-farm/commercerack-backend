@@ -16,17 +16,20 @@ flowchart LR
   stripe[Stripe] -->|POST /webhooks/stripe| lb
   api --> pg[(Postgres 16<br/>compose default, CRK_PG_IMAGE)]
   worker[worker<br/>commercerack worker] --> pg
-  worker -->|SMTP| smtp[SMTP relay]
+  worker -->|events, ids only| bus[EventBridge] --> mail[Lambda: commercerack mail] --> ses[SES]
+  mail --> pg
   worker -->|sweeps| stripe
   api --> media[(media: volume or S3)]
 ```
 
-One image, five subcommands (`ENTRYPOINT commercerack`):
+One image, these subcommands (`ENTRYPOINT commercerack`):
 
 | Command | Role | Replicas |
 |---|---|---|
 | `serve` (default) | HTTP API on `CRK_BIND` (image default `0.0.0.0:8080`) | N, stateless except in-process rate limits |
-| `worker` | outbox relay → apalis queue → email; unpaid-order expiry; payments sweep (if Stripe or PayPal is configured); confirmed CSV imports | 1+ (`SKIP LOCKED`, at-least-once) |
+| `worker` | outbox relay → EventBridge; unpaid-order expiry; payments sweep (if Stripe or PayPal is configured); confirmed CSV imports | 1+ (`SKIP LOCKED`, at-least-once) |
+| `mail` | AWS Lambda only: order events from SQS → customer emails through SES (§ 6) | Lambda |
+| `mail-from --shop <handle> --from <address>` | sender of the shop's emails; prints its SES tenant | one-shot per shop |
 | `migrate` | apply migrations, exit | one-shot per release |
 | `bootstrap --if-missing --handle … --domain … --owner-email …` | create shop + owner (`CRK_OWNER_PASSWORD`) | one-shot per shop |
 | `openapi` | print OpenAPI JSON, no DB | CI / client generation |
@@ -63,8 +66,9 @@ Config = defaults ← `CRK_*` env (figment). Stripe and PayPal vars are **unpref
 | `CRK_MEDIA_MAX_BYTES` / `CRK_MEDIA_THUMB_PX` | 10 MiB / 400 | serve | |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `AWS_ENDPOINT`, `AWS_ALLOW_HTTP` | – | serve | object_store S3; 🚩 secrets. `AWS_ALLOW_HTTP` only for in-cluster MinIO |
 | `CRK_MEDIA_AWS_*` (the same names) | – | serve, lambda | S3 settings of the media bucket alone; when any is set, plain `AWS_*` is ignored. Needed on Lambda, where `AWS_*` is the function's role, for a bucket elsewhere such as R2 (`CRK_MEDIA_AWS_ENDPOINT=https://<account>.r2.cloudflarestorage.com`, `CRK_MEDIA_AWS_REGION=auto`) |
-| `CRK_SMTP_URL` | `smtp://localhost:1025` | worker | `smtps://user:pass@host:465`, `smtp://…`, `file:///dir`, `stub:`. 🚩 secret when it carries credentials |
-| `CRK_MAIL_FROM` | `orders@localhost` | worker | envelope sender; SPF/DKIM for its domain = operator |
+| `CRK_EVENT_BUS` | empty: events are logged, **no email goes out** | worker, lambda | EventBridge bus name or ARN; the role needs `events:PutEvents` on it |
+| `CRK_SES_REGION` | the function's region | mail | where the shops' SES tenants are |
+| `CRK_LAMBDA_COMMAND` | `lambda` | Lambda | `mail` makes the same bundle the email sender |
 | `CRK_WORKER_POLL_MS` | 1000 | worker | |
 | `CRK_ORDER_PENDING_TTL` | `30m` | worker | unpaid orders cancelled + stock released after this; `0` disables |
 | `STRIPE_SECRET_KEY` | empty → no Stripe (payments not mounted without PayPal either) | serve, worker | 🚩 secret; use a restricted key |
@@ -91,7 +95,6 @@ Config = defaults ← `CRK_*` env (figment). Stripe and PayPal vars are **unpref
   -- after the first migrate:
   GRANT crk_app, crk_relay, crk_platform TO commercerack;
   ```
-- The worker creates schema `apalis` itself (its own migrations).
 - Managed PG (RDS/Cloud SQL/Neon): fine; connections = `CRK_DB_MAX_CONNECTIONS` × (api replicas + workers) + headroom.
 
 ### AWS Lambda / scale to zero
@@ -105,7 +108,7 @@ binary can be the bundle's `bootstrap`) answers two kinds of invocation:
 | payload exactly `{"task":"worker"}` (EventBridge schedule, async invoke) | one worker pass, as `worker --once`; a failed step fails the invocation |
 
 - It does **not** migrate on start: run `commercerack migrate` in the deploy, before the new code goes live.
-- A pass does one round of: Stripe sweep, unpaid-order expiry, outbox relay, up to 50 emails (one attempt each),
+- A pass does one round of: Stripe sweep, unpaid-order expiry, outbox relay (up to 1000 events),
   session purge. Unpaid orders are therefore released at `CRK_ORDER_PENDING_TTL` **plus** up to one schedule period.
 - A timer that fires every minute keeps a scale-to-zero Postgres awake all month. Schedule passes hourly and invoke
   one after a checkout or webhook.
@@ -122,8 +125,7 @@ binary can be the bundle's `bootstrap`) answers two kinds of invocation:
   missing parameter stops the start.
 - 🚩 The function serves **every** route, `/admin/api/*` included. Publish only the routes you need in API Gateway.
 - 🚩 Rate limits are in-process, so per instance: cap the function's concurrency.
-- Without a mail server set `CRK_SMTP_URL=stub:` (accepts and discards); the default host fails each email up to
-  10 passes.
+- Emails: a second function from the same bundle, with `CRK_LAMBDA_COMMAND=mail`, behind an SQS queue (§ 6).
 
 ## 4. Release procedure
 
@@ -136,7 +138,7 @@ docker run --rm -e CRK_DATABASE_URL -e CRK_OWNER_PASSWORD commercerack:$TAG \
 curl -fsS https://shop.app4.dog/healthz                                             # → ok
 ```
 
-Local reference stack: `just up` (Postgres 17 + api + worker + Mailpit), anycommerce `just demo` (adds storefront +
+Local reference stack: `just up` (Postgres 17 + api + worker), anycommerce `just demo` (adds storefront +
 seed). Both bind to 127.0.0.1 and use dev passwords: **not** production manifests.
 
 ## 5. Stripe
@@ -149,8 +151,26 @@ seed). Both bind to 127.0.0.1 and use dev passwords: **not** production manifest
 
 ## 6. Email
 
-Worker → `CRK_SMTP_URL`. Topics: `order.created` (confirmation), `order.paid`, `order.fulfilled` (tracking). Delivery
-is at-least-once, `Message-ID: <event id@commercerack>`. No retry backoff and no cancellation email yet (`docs/api.md` "Not yet").
+Worker → EventBridge (`CRK_EVENT_BUS`) → SQS → `commercerack mail` → SES v2 API. No SMTP, no mail password: the sender's
+IAM role may send for the listed shop domains only. What each event sends: `docs/api.md` "Events + email".
+
+Each shop is one SES tenant `crk-<shop id>` with its own domain and DKIM keys, configuration set (same name),
+reputation and suppression list. SES pauses a tenant with a bad reputation without touching the others.
+
+Add a shop:
+1. Terraform: add it to the shops of the events stack; publish the DKIM, SPF and DMARC records; wait until SES
+   shows the domain as verified.
+2. `commercerack mail-from --shop <handle> --from orders@<domain>` (prints the tenant name). From now on it sends.
+
+The queue must report failures per message (`ReportBatchItemFailures`) and have a dead-letter queue: an email that
+failed every try lands there, e.g. while SES pauses the tenant. Fix the cause, then start a redrive to the queue.
+Sent ones are skipped. Alert when the dead-letter queue is not empty.
+
+⚠️ Migration `20261227000000` is destructive: it drops the order copies in the outbox and the old apalis queue (emails
+still waiting there go back to the outbox and are sent through the bus). The previous release cannot write orders
+to the new schema: replace the servers right after migrating. Roll back = restore the backup.
+
+No cancellation email yet (`docs/api.md` "Not yet").
 
 ## 7. TLS, ingress, network
 
@@ -176,15 +196,16 @@ SIGTERM → graceful shutdown (serve and worker). No Prometheus endpoint yet: us
 
 ## 9. Backup / restore
 
-State lives in Postgres (all tenants, apalis queue) and the media store. **Operator choice** of tooling; minimum:
+State lives in Postgres (all tenants) and the media store. **Operator choice** of tooling; minimum:
 - PG: PITR (managed PG snapshots + WAL, or `pgbackrest`/`wal-g`); daily `pg_dump -Fc commercerack` off-site.
 - Media: S3 versioning/replication, or snapshot the `file://` volume.
 - Restore drill: restore dump into a scratch DB, `commercerack migrate` (no-op if current), point a staging api at it, `GET /healthz` + place a test order.
 
 ## 10. Rollback
 
-- Migrations are **forward-only** (sqlx, no down files). They are additive so far (e.g. `20261215000100_discount_products.sql`
+- Migrations are **forward-only** (sqlx, no down files). They are mostly additive (e.g. `20261215000100_discount_products.sql`
   adds a defaulted column), so the previous image runs against the newer schema: roll back = redeploy the previous tag.
+  Exception: `20261227000000` (§ 6).
 - A release with a destructive migration must say so in its PR; restore from the pre-release backup in that case.
 - Never edit an applied migration file: sqlx checksums it and `serve`/`worker` refuse to start.
 
@@ -208,6 +229,6 @@ Deploy credentials (registry push, cluster) are not in either repo: **operator c
 - [ ] `CRK_CORS_ORIGINS` lists exactly the web/Capacitor origins in use
 - [ ] `CRK_TRUSTED_PROXY_HOPS` matches the proxy chain; API port not public
 - [ ] Media on S3 or a persistent volume (image default `/tmp/media` is ephemeral)
-- [ ] SMTP credentials, SPF/DKIM for `CRK_MAIL_FROM`
+- [ ] `CRK_EVENT_BUS` set; per shop: SES domain verified, `mail-from` set, a test order's email arrived
 - [ ] Backups + one restore drill
 - [ ] 🚩 Rate limits are per replica; size them for the replica count

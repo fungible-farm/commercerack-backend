@@ -19,11 +19,12 @@ pub struct Config {
     pub session_ttl_hours: i64,
     /// Comma-separated CORS origins for the storefront; empty → none.
     pub cors_origins: String,
-    /// Mail transport for `commercerack worker`: `smtp://host:port`, `smtps://…`, `file:///dir`, `stub:`.
-    pub smtp_url: String,
-    /// Envelope sender; the display name is the shop name.
-    pub mail_from: String,
-    /// Worker idle poll interval (outbox relay + job fetch), milliseconds.
+    /// EventBridge bus (name or ARN) that the worker sends order events to; its rules send the emails. Empty →
+    /// events are only logged and no email goes out (development).
+    pub event_bus: String,
+    /// AWS region of SES, for `commercerack mail`; empty → the function's own region.
+    pub ses_region: String,
+    /// Worker idle poll interval (outbox relay), milliseconds.
     pub worker_poll_ms: u64,
     /// Product media storage: `file://<dir>` (served at `/media/*`), `s3://bucket[/prefix]` (AWS_* env), `memory:`.
     pub media_store: String,
@@ -84,8 +85,8 @@ impl Default for Config {
             bind: SocketAddr::from(([0, 0, 0, 0], 8080)),
             session_ttl_hours: 24 * 30,
             cors_origins: String::new(),
-            smtp_url: "smtp://localhost:1025".into(),
-            mail_from: "orders@localhost".into(),
+            event_bus: String::new(),
+            ses_region: String::new(),
             worker_poll_ms: 1000,
             media_store: "file://./var/media".into(),
             media_public_url: "/media".into(),

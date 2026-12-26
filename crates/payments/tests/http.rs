@@ -245,16 +245,13 @@ async fn succeeded_pays_order_and_replay_is_duplicate(pool: PgPool) {
     let (_, body) = t.hook(&p, WHSEC).await;
     assert_eq!(body["result"]["applied"], "duplicate");
     assert_eq!(t.order_fin().await.1, 1999, "no double capture");
-    let paid: Vec<(String, Value)> = sqlx::query_as(
-        "SELECT topic, payload FROM outbox_events WHERE aggregate_id = $1 ORDER BY id",
-    )
-    .bind(t.order)
-    .fetch_all(&t.pool)
-    .await
-    .expect("outbox");
-    assert_eq!(paid.len(), 1, "order.paid written once, in the webhook tx");
-    assert_eq!(paid[0].0, "order.paid");
-    assert_eq!(paid[0].1["financial_status"], "paid");
+    let paid: Vec<String> =
+        sqlx::query_scalar("SELECT topic FROM outbox_events WHERE aggregate_id = $1 ORDER BY id")
+            .bind(t.order)
+            .fetch_all(&t.pool)
+            .await
+            .expect("outbox");
+    assert_eq!(paid, ["order.paid"], "written once, in the webhook tx");
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
@@ -1039,24 +1036,24 @@ fn dispute(pi_id: &str, dp: &str, status: TxnStatus, amount_minor: i64) -> Trans
     }
 }
 
-/// `payment.anomaly` outbox amounts for the order, oldest first; each also has a timeline entry.
+/// Amounts of the order's `payment_anomaly` timeline entries, oldest first; each has an outbox event.
 async fn anomalies(t: &T) -> Vec<i64> {
     let out: Vec<i64> = sqlx::query_scalar(
-        "SELECT (payload->>'amount_minor')::bigint FROM outbox_events \
-         WHERE topic = 'payment.anomaly' AND aggregate_id = $1 ORDER BY id",
+        "SELECT (data->>'amount_minor')::bigint FROM order_events \
+         WHERE kind = 'payment_anomaly' AND order_id = $1 ORDER BY id",
     )
     .bind(t.order)
     .fetch_all(&t.pool)
     .await
-    .expect("outbox");
-    let timeline: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM order_events WHERE order_id = $1 AND kind = 'payment_anomaly'",
+    .expect("timeline");
+    let events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM outbox_events WHERE aggregate_id = $1 AND topic = 'payment.anomaly'",
     )
     .bind(t.order)
     .fetch_one(&t.pool)
     .await
-    .expect("timeline");
-    assert_eq!(timeline, i64::try_from(out.len()).expect("len"));
+    .expect("outbox");
+    assert_eq!(events, i64::try_from(out.len()).expect("len"));
     out
 }
 

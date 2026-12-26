@@ -1,10 +1,16 @@
-//! Template rendering per topic (fixtures/cases.json) + transports (stub, file). No network.
+//! Template rendering per topic (fixtures/cases.json) + what SES is sent (wiremock). No network.
 
+use base64::Engine;
 use commercerack_events::Topic;
 use commercerack_notify::render::{EMAILS, default_wording, sample_order, template_for};
-use commercerack_notify::{Mailer, RenderError, Wording, format_money, render, render_with};
+use commercerack_notify::{
+    Mailer, RenderError, Sender, Wording, format_money, render, render_with,
+};
 use proptest::prelude::*;
-use serde_json::Value;
+use serde_json::{Value, json};
+use uuid::Uuid;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn order() -> Value {
     serde_json::from_str(include_str!("fixtures/order.json")).expect("fixture")
@@ -86,57 +92,109 @@ fn subject_header_injection_is_flattened() {
     );
 }
 
+/// What reaches SES: the shop's tenant and configuration set, the event as tags, and the whole message.
 #[tokio::test]
-async fn stub_transport_records_multipart_with_message_id() {
-    let m = Mailer::stub("shop@example.test").expect("mailer");
+async fn ses_gets_the_tenant_the_event_and_the_message() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v2/email/outbound-emails"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"MessageId": "ses-1"})))
+        .mount(&server)
+        .await;
+    let mailer = Mailer::new(ses(&server));
     let mut e = render(Topic::OrderCreated, "Demo", &order())
         .expect("r")
         .expect("e");
     e.reply_to = Some("help@example.test".into());
-    m.send(&e, "Demo", "evt-1").await.expect("send");
-    let sent = m.sent().await;
-    assert_eq!(sent.len(), 1);
-    let raw = &sent[0];
+    let sender = Sender {
+        shop_id: Uuid::from_u128(7),
+        shop_name: "Café \"Demo\"",
+        from: "orders@shop.test",
+        event_id: Uuid::from_u128(9),
+        topic: Topic::OrderCreated,
+    };
+    assert_eq!(mailer.send(&e, &sender).await.expect("send"), "ses-1");
+
+    let sent = &server.received_requests().await.expect("requests")[0];
+    let body: Value = sent.body_json().expect("json");
+    let tenant = "crk-00000000-0000-0000-0000-000000000007";
+    assert_eq!(body["TenantName"], tenant);
+    assert_eq!(body["ConfigurationSetName"], tenant);
+    assert_eq!(
+        body["EmailTags"],
+        json!([
+            {"Name": "event_id", "Value": "00000000-0000-0000-0000-000000000009"},
+            {"Name": "topic", "Value": "order_created"},
+        ])
+    );
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(body["Content"]["Raw"]["Data"].as_str().expect("raw"))
+        .expect("base64");
+    let raw = String::from_utf8(raw).expect("ascii");
     for h in [
         "To: ada@example.test",
         "Reply-To: help@example.test",
-        "Message-ID: <evt-1@commercerack>",
+        "<orders@shop.test>",
         "multipart/alternative",
         "text/html",
     ] {
         assert!(raw.contains(h), "{h} missing:\n{raw}");
     }
-    assert!(
-        raw.contains("From: Demo <shop@example.test>")
-            || raw.contains("From: \"Demo\" <shop@example.test>"),
-        "{raw}"
-    );
+    assert!(raw.is_ascii(), "a shop name with accents is encoded");
 }
 
 #[tokio::test]
-async fn file_transport_writes_eml() {
-    let dir = std::env::temp_dir().join(format!("crk-mail-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("dir");
-    let m = Mailer::from_url(&format!("file://{}", dir.display()), "shop@example.test")
-        .expect("mailer");
+async fn a_refusal_by_ses_is_an_error_that_says_why() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(400)
+                .insert_header("x-amzn-errortype", "SendingPausedException")
+                .set_body_json(json!({"message": "tenant paused"})),
+        )
+        .mount(&server)
+        .await;
     let e = render(Topic::OrderPaid, "Demo", &order())
         .expect("r")
         .expect("e");
-    m.send(&e, "Demo", "evt-2").await.expect("send");
-    let n = std::fs::read_dir(&dir)
-        .expect("ls")
-        .filter_map(Result::ok)
-        .filter(|f| f.path().extension().is_some_and(|x| x == "eml"))
-        .count();
-    assert_eq!(n, 1);
-    std::fs::remove_dir_all(&dir).expect("cleanup");
+    let sender = |from| Sender {
+        shop_id: Uuid::nil(),
+        shop_name: "Demo",
+        from,
+        event_id: Uuid::nil(),
+        topic: Topic::OrderPaid,
+    };
+    let mailer = Mailer::new(ses(&server));
+    let err = mailer.send(&e, &sender("a@b.test")).await.expect_err("no");
+    assert!(err.to_string().contains("tenant paused"), "{err}");
+    let err = mailer.send(&e, &sender("nonsense")).await.expect_err("no");
+    assert!(err.to_string().starts_with("address:"), "{err}");
 }
 
-#[tokio::test] // the SMTP pool needs a runtime
-async fn mail_url_validation() {
-    assert!(Mailer::from_url("smtp://localhost:1025", "a@b.test").is_ok());
-    assert!(Mailer::from_url("http://x", "a@b.test").is_err());
-    assert!(Mailer::from_url("stub:", "not an address").is_err());
+/// A resent email reads the same as the first one.
+#[test]
+fn resends_use_the_same_template() {
+    for (first, again) in [
+        (Topic::OrderCreated, Topic::ResendConfirmation),
+        (Topic::OrderFulfilled, Topic::ResendShipped),
+    ] {
+        assert_eq!(
+            render(first, "Demo", &order()).expect("first"),
+            render(again, "Demo", &order()).expect("again")
+        );
+    }
+}
+
+fn ses(server: &MockServer) -> aws_sdk_sesv2::Client {
+    use aws_sdk_sesv2::config::{BehaviorVersion, Credentials, Region};
+    let conf = aws_sdk_sesv2::Config::builder()
+        .behavior_version(BehaviorVersion::latest())
+        .region(Region::new("ap-southeast-2"))
+        .credentials_provider(Credentials::new("a", "b", None, None, "test"))
+        .endpoint_url(server.uri())
+        .http_client(aws_smithy_http_client::Builder::new().build_http())
+        .build();
+    aws_sdk_sesv2::Client::from_conf(conf)
 }
 
 fn own(subject: &str, message: &str) -> Result<(String, String, String), RenderError> {

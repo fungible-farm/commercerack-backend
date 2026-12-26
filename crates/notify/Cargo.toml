@@ -1,6 +1,6 @@
 [package]
 name = "commercerack-notify"
-description = "transactional email: minijinja templates per outbox topic, lettre SMTP / stub / file transports"
+description = "transactional email: minijinja templates per outbox topic, sent through Amazon SES"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,6 +9,7 @@ rust-version.workspace = true
 [dependencies]
 commercerack-core.workspace = true
 commercerack-events.workspace = true
+aws-sdk-sesv2.workspace = true
 lettre.workspace = true
 minijinja.workspace = true
 serde.workspace = true
@@ -17,8 +18,11 @@ thiserror.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
 proptest.workspace = true
 tokio.workspace = true
+wiremock.workspace = true
+aws-smithy-http-client.workspace = true
 
 [lints]
 workspace = true

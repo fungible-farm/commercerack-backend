@@ -7,7 +7,7 @@ Each layer proves something the others cannot. Every step is a `just` recipe; CI
 | unit + fixtures | `just rust-ci` | documented cases (`tests/fixtures/*.json`) for quoting, tax, transitions, validation; fmt + clippy pedantic | behaviour between the cases |
 | proptest | `just rust-ci` (runs inside `cargo test`) | invariants over generated inputs, shrunk to minimal counterexamples | anything needing a database |
 | proptest state machine | same (`crates/rules/tests/financial_props.rs`) | random payment-event sequences never leave the valid state space; SUT agrees with an independent reference model | provider semantics (Stripe) |
-| sqlx DB tests | `just api-test` (`#[sqlx::test] #[ignore]`, fresh DB per test) | SQL, RLS tenant isolation (also as a **non-superuser** login role), checkout locking/oversell and lock scope (`lock_timeout` probe), search + collection ordering, HTTP contract, outbox atomicity + SKIP LOCKED relay, apalis email delivery (lettre stub), Stripe via wiremock (intents, cancel, auto-refund), media upload/serve, discount usage + gift card races, unpaid-order expiry, rate limits | browser/frontend behaviour, real SMTP/S3/Stripe, multi-replica rate limits |
+| sqlx DB tests | `just api-test` (`#[sqlx::test] #[ignore]`, fresh DB per test) | SQL, RLS tenant isolation (also as a **non-superuser** login role), checkout locking/oversell and lock scope (`lock_timeout` probe), search + collection ordering, HTTP contract, outbox atomicity + SKIP LOCKED relay, relay → EventBridge and event → SES via wiremock (once per event, retries, no customer data on the bus), Stripe via wiremock (intents, cancel, auto-refund), media upload/serve, discount usage + gift card races, unpaid-order expiry, rate limits | browser/frontend behaviour, real EventBridge/SES/S3/Stripe, multi-replica rate limits |
 | cargo-mutants | `just mutants` (pure), `just mutants-diff <base> [k/n]`, `just mutants-db` (DB-bound) | the tests above actually *detect* deliberate defects (not just execute the code) | correctness of the spec itself |
 | e2e harness | anycommerce frontend harness + rust-anything replay | the storefront/admin UI works against this API end to end; recorded traffic replays unchanged | internals |
 | adversarial review | `just review-council`, `just gauntlet` (Claude Code headless → `reviews/`); CI `review.yml` (review-council only) on `workflow_dispatch` from the default branch with a PR number, when `ANTHROPIC_API_KEY` is set; the gauntlet (needs Bash) runs locally only. Findings → test → fix: `docs/review-log.md` | spec gaps, security and design issues no test was written for | — |
@@ -35,12 +35,6 @@ Each layer proves something the others cannot. Every step is a `just` recipe; CI
   under the row lock, never overspend, remainder stays due (asserted for both orderings).
 - **Discount race status** (same test, flaky 409 vs 422): a code that lost its last use before the loser's tx
   read the cart failed preflight with 422, after it with 409. Checkout now reports both as 409.
-- **apalis idle wake-up**: with `poll_with_interval`, jobs enqueued while the worker was idle stayed `Pending`
-  for seconds in a manual smoke run (`commercerack serve` + `worker`, file transport); switched to LISTEN/NOTIFY
-  (`with_pubsub`), and `worker_sends_emails` publishes only after the worker is idle.
-- **sqlx offline**: apalis-postgres' compile-time queries tried to reach `DATABASE_URL` during `just api-test`
-  builds (schema `apalis` absent) → `SQLX_OFFLINE=true` forced in `.cargo/config.toml`.
-
 - **Adversarial review of PR 8** (`docs/review-log.md`): guest-email account takeover, unpaid orders holding
   stock, cancel not reaching Stripe, zero-total orders stuck `pending`, staff auth broken for non-superuser DB
   logins (superuser test pools bypass RLS: now a test runs as a non-superuser), admin login timing oracle, no

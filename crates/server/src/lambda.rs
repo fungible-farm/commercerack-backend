@@ -1,5 +1,6 @@
 //! AWS Lambda entry point: the same router as `serve` behind an API Gateway HTTP API, plus one worker pass
-//! when the function is invoked with `WORKER_PASS` (EventBridge schedule, or an async invoke).
+//! when the function is invoked with `WORKER_PASS` (EventBridge schedule, or an async invoke). A second function
+//! runs the same bundle with `CRK_LAMBDA_COMMAND=mail` and answers the email queue (`run_mail`).
 //!
 //! The two cannot be confused: API Gateway wraps every request, so a caller only controls fields inside
 //! the event, never the whole event.
@@ -10,12 +11,14 @@
 
 use std::future::Future;
 
+use aws_lambda_events::sqs::{BatchItemFailure, SqsBatchResponse, SqsEvent};
 use axum::Router;
 use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::IntoResponse;
 use axum::routing::post;
+use commercerack_jobs::Detail;
 use lambda_http::lambda_runtime::{Error, LambdaEvent};
 use lambda_http::request::LambdaRequest;
 use lambda_http::{Adapter, Service};
@@ -73,11 +76,15 @@ fn is_worker_pass(event: &Value) -> bool {
     *event == json!({"task": "worker"})
 }
 
-/// Lambda runs the bundle's `bootstrap` binary without arguments: default to `lambda` there. `on_lambda` =
-/// `AWS_LAMBDA_RUNTIME_API` is set.
-pub fn args(mut args: Vec<std::ffi::OsString>, on_lambda: bool) -> Vec<std::ffi::OsString> {
+/// Lambda runs the bundle's `bootstrap` binary without arguments: default to `command` there
+/// (`CRK_LAMBDA_COMMAND`, else `lambda`). `on_lambda` = `AWS_LAMBDA_RUNTIME_API` is set.
+pub fn args(
+    mut args: Vec<std::ffi::OsString>,
+    on_lambda: bool,
+    command: &str,
+) -> Vec<std::ffi::OsString> {
     if on_lambda && args.len() == 1 {
-        args.push("lambda".into());
+        args.push(command.into());
     }
     args
 }
@@ -111,6 +118,51 @@ where
     lambda_http::lambda_runtime::run(lambda_http::service_fn(|event| {
         handle(router.clone(), &pass, event)
     }))
+    .await
+    .map_err(|e| anyhow::anyhow!("lambda runtime: {e}"))
+}
+
+/// An EventBridge event as SQS carries it; `detail-type` and the rest are not needed.
+#[derive(serde::Deserialize)]
+struct Envelope {
+    detail: Detail,
+}
+
+/// Handle each message on its own. The failed ones go back to the queue (`ReportBatchItemFailures`), and to
+/// its dead-letter queue after a few tries.
+async fn handle_mail<F>(event: SqsEvent, deliver: impl Fn(Detail) -> F) -> SqsBatchResponse
+where
+    F: Future<Output = anyhow::Result<()>>,
+{
+    let mut response = SqsBatchResponse::default();
+    for m in event.records {
+        let body = m.body.as_deref().unwrap_or_default();
+        let result = match serde_json::from_str::<Envelope>(body) {
+            Ok(e) => deliver(e.detail).await,
+            Err(e) => Err(e.into()),
+        };
+        if let Err(e) = result {
+            let id = m.message_id.unwrap_or_default();
+            tracing::error!(message = id, error = %format!("{e:#}"), "email failed");
+            let mut failure = BatchItemFailure::default();
+            failure.item_identifier = id;
+            response.batch_item_failures.push(failure);
+        }
+    }
+    response
+}
+
+/// Serve the email queue until Lambda stops the instance.
+pub async fn run_mail<F>(deliver: impl Fn(Detail) -> F) -> anyhow::Result<()>
+where
+    F: Future<Output = anyhow::Result<()>>,
+{
+    let deliver = &deliver;
+    lambda_http::lambda_runtime::run(lambda_http::service_fn(
+        |event: LambdaEvent<SqsEvent>| async move {
+            Ok::<_, Error>(handle_mail(event.payload, deliver).await)
+        },
+    ))
     .await
     .map_err(|e| anyhow::anyhow!("lambda runtime: {e}"))
 }
@@ -281,8 +333,57 @@ mod tests {
     #[test]
     fn lambda_is_the_default_command_only_on_lambda() {
         let os = |v: &[&str]| v.iter().map(Into::into).collect::<Vec<_>>();
-        assert_eq!(args(os(&["bootstrap"]), true), os(&["bootstrap", "lambda"]));
-        assert_eq!(args(os(&["bootstrap"]), false), os(&["bootstrap"]));
-        assert_eq!(args(os(&["x", "migrate"]), true), os(&["x", "migrate"]));
+        let args = |v: &[&str], on, command| args(os(v), on, command);
+        let b = &["bootstrap"][..];
+        assert_eq!(args(b, true, "lambda"), os(&["bootstrap", "lambda"]));
+        assert_eq!(args(b, true, "mail"), os(&["bootstrap", "mail"]));
+        assert_eq!(args(b, false, "lambda"), os(b));
+        assert_eq!(
+            args(&["x", "migrate"], true, "lambda"),
+            os(&["x", "migrate"])
+        );
+    }
+
+    /// One bad message does not hold up, or repeat, the others in its batch.
+    #[tokio::test]
+    async fn only_failed_messages_go_back_to_the_queue() {
+        let detail = |topic: &str| {
+            json!({
+                "event_id": "019b5a00-0000-7000-8000-000000000001",
+                "shop_id": "019b5a00-0000-7000-8000-000000000002",
+                "order_id": "019b5a00-0000-7000-8000-000000000003",
+                "topic": topic,
+                "occurred_at": "2026-12-26T13:00:00Z"
+            })
+        };
+        let message = |id: &str, body: String| json!({"messageId": id, "body": body});
+        let event = |topic: &str| {
+            json!({"version": "0", "source": "commercerack", "detail-type": topic, "detail": detail(topic)})
+                .to_string()
+        };
+        let batch: SqsEvent = serde_json::from_value(json!({"Records": [
+            message("ok", event("order.created")),
+            message("ses-down", event("order.paid")),
+            message("garbage", "{}".into()),
+            message("ok-too", event("email.shipped")),
+        ]}))
+        .expect("batch");
+        let seen = std::cell::RefCell::new(vec![]);
+        let r = handle_mail(batch, |d| {
+            seen.borrow_mut().push(d.topic.clone());
+            async move {
+                anyhow::ensure!(d.topic != "order.paid", "ses down");
+                Ok(())
+            }
+        })
+        .await;
+        assert_eq!(
+            seen.into_inner(),
+            ["order.created", "order.paid", "email.shipped"]
+        );
+        assert_eq!(
+            serde_json::to_value(r).expect("json"),
+            json!({"batchItemFailures": [{"itemIdentifier": "ses-down"}, {"itemIdentifier": "garbage"}]})
+        );
     }
 }

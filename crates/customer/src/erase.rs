@@ -3,8 +3,7 @@
 //! Orders stay, because books and tax returns need them: number, lines, amounts, dates, and the country and
 //! region that decided the tax. Everything that names the person goes, in one transaction:
 //! account, login links and sessions, addresses, tags, notes; on their orders the email, name, street, staff
-//! notes and refund reasons; their carts; the keys that remember who used a once-per-customer discount;
-//! copies of their orders in the outbox and the mail queue.
+//! notes and refund reasons; their carts; the keys that remember who used a once-per-customer discount.
 //!
 //! Not reached from here: database backups, sent emails, log files, and records held by the payment provider.
 
@@ -84,7 +83,7 @@ pub async fn erase(tx: &mut Tx, shop_id: Uuid, id: Uuid) -> Result<(), Error> {
         .await
         .db()?;
 
-    // sessions, the outbox and the mail queue are out of reach for request code
+    // sessions are out of reach for request code
     sqlx::query("RESET ROLE").execute(&mut **tx).await.db()?;
     sqlx::query(
         "DELETE FROM sessions WHERE shop_id = $1 AND kind = 'customer' AND subject_id = $2",
@@ -94,25 +93,5 @@ pub async fn erase(tx: &mut Tx, shop_id: Uuid, id: Uuid) -> Result<(), Error> {
     .execute(&mut **tx)
     .await
     .db()?;
-    let events: Vec<String> = sqlx::query_scalar(
-        "DELETE FROM outbox_events WHERE shop_id = $1 AND aggregate_id = ANY($2) RETURNING id::text",
-    )
-    .bind(shop_id)
-    .bind(&orders)
-    .fetch_all(&mut **tx)
-    .await
-    .db()?;
-    // the worker makes this table on its first start
-    let queue: bool = sqlx::query_scalar("SELECT to_regclass('apalis.jobs') IS NOT NULL")
-        .fetch_one(&mut **tx)
-        .await
-        .db()?;
-    if queue {
-        sqlx::query("DELETE FROM apalis.jobs WHERE idempotency_key = ANY($1)")
-            .bind(&events)
-            .execute(&mut **tx)
-            .await
-            .db()?;
-    }
     Ok(())
 }

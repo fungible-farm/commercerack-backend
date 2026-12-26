@@ -51,6 +51,24 @@ pub async fn create_shop(pool: &PgPool, s: &NewShop<'_>) -> Result<Uuid, Error> 
     Ok(id)
 }
 
+/// `mail-from`: the sender of the shop's customer emails; empty = no emails. Returns the shop's id.
+///
+/// # Errors
+/// Not an address, or no such shop.
+pub async fn set_mail_from(pool: &PgPool, handle: &str, from: &str) -> Result<Uuid, Error> {
+    if !from.is_empty() && !validator::ValidateEmail::validate_email(&from) {
+        return Err(Error::invalid("--from is not an email address"));
+    }
+    sqlx::query_scalar(
+        "UPDATE shops SET mail_from = nullif($2, '')::citext WHERE handle = $1 RETURNING id",
+    )
+    .bind(handle)
+    .bind(from)
+    .fetch_one(pool)
+    .await
+    .db()
+}
+
 /// `bootstrap --if-missing`: the shop with `s.handle` if it exists (nothing is changed, not even the
 /// owner password), else `create_shop`. Returns `(id, created)`. Safe to run on every start.
 pub async fn ensure_shop(pool: &PgPool, s: &NewShop<'_>) -> Result<(Uuid, bool), Error> {

@@ -421,9 +421,8 @@ async fn settle_dispute(
             "reference": t.stripe_intent_id,
             "amount_minor": excess,
         });
-        commercerack_order::annotate(tx, shop_id, order_id, "payment_anomaly", data.clone())
-            .await?;
-        commercerack_events::publish(tx, shop_id, Topic::PaymentAnomaly, order_id, &data).await?;
+        commercerack_order::annotate(tx, shop_id, order_id, "payment_anomaly", data).await?;
+        commercerack_events::publish(tx, shop_id, Topic::PaymentAnomaly, order_id).await?;
         tracing::error!(
             intent = t.stripe_intent_id,
             amount_minor = excess,
