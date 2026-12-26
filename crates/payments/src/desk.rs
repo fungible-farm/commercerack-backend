@@ -112,10 +112,10 @@ struct Room {
     currency: String,
 }
 
-/// What can still go back. Locks the order.
+/// What can still go back. To act on the answer, lock the order first ([`begin`]).
 async fn room(tx: &mut Tx, order_id: Uuid) -> Result<Room, Error> {
     let (left, currency): (i64, String) = sqlx::query_as(
-        "SELECT paid_minor - refunded_minor, currency::text FROM orders WHERE id = $1 FOR UPDATE",
+        "SELECT paid_minor - refunded_minor, currency::text FROM orders WHERE id = $1",
     )
     .bind(order_id)
     .fetch_optional(&mut **tx)
@@ -152,7 +152,7 @@ async fn room(tx: &mut Tx, order_id: Uuid) -> Result<Room, Error> {
     })
 }
 
-/// Refunds of an order and what is left. Locks the order.
+/// Refunds of an order and what is left, to look at: takes no lock, so a page view never waits for a webhook.
 ///
 /// # Errors
 /// Unknown order, database failure.
@@ -260,7 +260,13 @@ pub async fn begin(
     if n.reason.chars().count() > 500 {
         return Err(Error::invalid("reason has at most 500 characters"));
     }
-    let room = room(tx, order_id).await?; // locks the order: repeats of one id queue up here
+    // repeats of one id queue up here
+    sqlx::query("SELECT 1 FROM orders WHERE id = $1 FOR UPDATE")
+        .bind(order_id)
+        .execute(&mut **tx)
+        .await
+        .db()?;
+    let room = room(tx, order_id).await?;
     let known: Option<(Uuid, RefundMethod, i64)> =
         sqlx::query_as("SELECT order_id, method, amount_minor FROM refunds WHERE id = $1")
             .bind(n.id)

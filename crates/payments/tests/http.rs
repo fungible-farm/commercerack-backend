@@ -1434,3 +1434,114 @@ async fn deferred_refund_on_cancelled_order_settles_as_auto_refund(pool: PgPool)
     .expect("intent");
     assert_eq!((due, auto), (1999, 1999));
 }
+
+/// Wait until some session of this database waits for a lock.
+async fn someone_waits(pool: &PgPool) {
+    for _ in 0..200 {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("activity");
+        if n > 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("nothing waits for a lock");
+}
+
+/// A refund from the desk and the provider's webhook for the same order take the order's lock first, so one
+/// waits for the other; taken the other way round, Postgres ends one of them as a deadlock.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_refund_and_a_webhook_of_one_order_do_not_deadlock(pool: PgPool) {
+    use commercerack_payments::desk::{self, NewRefund, RefundMethod};
+    let t = setup(pool).await;
+    let paid = event("evt_1", "payment_intent.succeeded", pi(&t, "succeeded"));
+    t.hook(&paid, WHSEC).await;
+
+    let mut desk_tx = commercerack_db::tenant_tx(&t.pool, t.shop)
+        .await
+        .expect("tx");
+    sqlx::query("SELECT 1 FROM orders WHERE id = $1 FOR UPDATE")
+        .bind(t.order)
+        .execute(&mut *desk_tx)
+        .await
+        .expect("the desk has the order");
+    let mut c = object("charge");
+    c["payment_intent"] = json!(PI);
+    c["metadata"] = json!({ "shop_id": t.shop });
+    c["amount_refunded"] = json!(500);
+    let refunded = event("evt_2", "charge.refunded", c);
+    let desk_side = async {
+        someone_waits(&t.pool).await;
+        let mut look = commercerack_db::tenant_tx(&t.pool, t.shop)
+            .await
+            .expect("tx");
+        let m = desk::money_side(&mut look, t.order).await.expect("money");
+        assert_eq!(
+            m.refundable.original.amount_minor, 1999,
+            "a look waits for nobody"
+        );
+        drop(look);
+        let n = NewRefund {
+            id: new_id(),
+            method: RefundMethod::Original,
+            amount_minor: 700,
+            reason: String::new(),
+            restock: vec![],
+        };
+        desk::begin(&mut desk_tx, t.shop, t.order, "ada", &n)
+            .await
+            .expect("the row points at the intent, which the webhook must not hold");
+        desk_tx.commit().await.expect("commit");
+    };
+    let ((status, body), ()) = tokio::join!(t.hook(&refunded, WHSEC), desk_side);
+    assert_eq!(
+        (status, &body["result"]["applied"]),
+        (StatusCode::OK, &json!("updated"))
+    );
+    assert_eq!(
+        t.order_fin().await,
+        ("partially_refunded".into(), 1999, 500)
+    );
+}
+
+/// Two refunds that together are more than what was paid: the second one waits, then is refused.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn refunds_of_one_order_take_turns(pool: PgPool) {
+    use commercerack_payments::desk::{self, NewRefund, RefundMethod};
+    let t = setup(pool).await;
+    let paid = event("evt_1", "payment_intent.succeeded", pi(&t, "succeeded"));
+    t.hook(&paid, WHSEC).await;
+    let refund = || NewRefund {
+        id: new_id(),
+        method: RefundMethod::Original,
+        amount_minor: 1500,
+        reason: String::new(),
+        restock: vec![],
+    };
+    let mut first = commercerack_db::tenant_tx(&t.pool, t.shop)
+        .await
+        .expect("tx");
+    desk::begin(&mut first, t.shop, t.order, "ada", &refund())
+        .await
+        .expect("first");
+    let second = async {
+        let mut tx = commercerack_db::tenant_tx(&t.pool, t.shop)
+            .await
+            .expect("tx");
+        desk::begin(&mut tx, t.shop, t.order, "bob", &refund()).await
+    };
+    let (second, ()) = tokio::join!(second, async {
+        someone_waits(&t.pool).await;
+        first.commit().await.expect("commit");
+    });
+    assert!(
+        matches!(second, Err(commercerack_core::Error::Conflict(_))),
+        "{second:?}"
+    );
+}

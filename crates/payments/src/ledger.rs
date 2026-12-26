@@ -160,6 +160,15 @@ pub async fn apply_event(
     if !fresh {
         return Ok(EventResult::only(Applied::Duplicate));
     }
+    // the order before its intent, like every other writer (refunds from the desk, cancel, expiry): with the
+    // locks the other way round, a webhook and a refund of one order could each wait for the other
+    sqlx::query(
+        "SELECT 1 FROM orders WHERE id = (SELECT order_id FROM payment_intents WHERE stripe_intent_id = $1) FOR UPDATE",
+    )
+    .bind(&t.stripe_intent_id)
+    .execute(&mut *tx)
+    .await
+    .db()?;
     let row: Option<(Id, Id, IntentStatus)> = sqlx::query_as(
         "SELECT id, order_id, status FROM payment_intents WHERE stripe_intent_id = $1 FOR UPDATE",
     )

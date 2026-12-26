@@ -40,6 +40,7 @@ services:
   worker:
     build: .
     command: ["worker"]
+    restart: on-failure # it exits when one of its loops breaks
     environment:
       CRK_DATABASE_URL: postgres://postgres:${PGPASSWORD:-commercerack}@db:5432/commercerack
       # dev only: the compose login is the postgres superuser, which serve/worker otherwise refuse

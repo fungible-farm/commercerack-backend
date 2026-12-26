@@ -6995,6 +6995,70 @@ async fn a_cart_id_opens_the_order_for_a_while(pool: PgPool) {
     }
 }
 
+/// Lists load what belongs to the orders in one go: every order must still get its own lines, address,
+/// timeline, tags, notes and parcels, in the same order as on its own page.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn listed_orders_equal_their_own_pages(pool: PgPool) {
+    let t = T::new(pool).await;
+    let tok = t.admin("shop-a").await;
+    let p = t.product(&tok).await;
+    for (n, tag) in [(1, "one"), (2, "two"), (3, "three")] {
+        let v = p["variants"][usize::from(n == 1)]["id"]
+            .as_str()
+            .expect("variant");
+        let quantity = if n == 1 { 1 } else { 2 };
+        let o = t.order(&tok, v, quantity).await;
+        t.desk(&tok, "PATCH", &o, "", Some(json!({"tags": [tag]})))
+            .await;
+        for i in 0..n {
+            let note = json!({"body": format!("note {i} of {n}")});
+            let (s, e) = t.desk(&tok, "POST", &o, "/notes", Some(note)).await;
+            assert!(s.is_success(), "{e}");
+        }
+        for i in 0..n.min(2) {
+            let line = o["lines"][0]["id"].clone();
+            let parcel = json!({"tracking": format!("T{n}{i}"), "lines": [{"line_id": line, "quantity": 1}]});
+            let (s, e) = t
+                .desk(&tok, "POST", &o, "/fulfillments", Some(parcel))
+                .await;
+            assert!(s.is_success(), "{e}");
+        }
+    }
+    let (_, list) = t
+        .call("GET", "/admin/api/v1/orders", None, Some(&tok), None)
+        .await;
+    let list = list.as_array().expect("orders");
+    assert_eq!(list.len(), 3);
+    for (listed, n) in list.iter().zip([3, 2, 1]) {
+        let uri = format!(
+            "/admin/api/v1/orders/{}",
+            listed["id"].as_str().expect("id")
+        );
+        let (_, page) = t.call("GET", &uri, None, Some(&tok), None).await;
+        for (field, value) in listed.as_object().expect("order") {
+            assert_eq!(value, &page[field], "{field}");
+        }
+        assert_eq!(listed["notes"].as_array().map(Vec::len), Some(n));
+        assert_eq!(listed["lines"].as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            listed["fulfillments"].as_array().map(Vec::len),
+            Some(n.min(2))
+        );
+        assert!(listed["shipping_address"].is_object());
+    }
+    let (s, none) = t
+        .call(
+            "GET",
+            "/admin/api/v1/orders?tag=nobody",
+            None,
+            Some(&tok),
+            None,
+        )
+        .await;
+    assert_eq!((s, none), (StatusCode::OK, json!([])));
+}
+
 /// Review issue 6 (owner, 2026-12-26): the shop comes from `X-Shop-Domain` (else `Host`), so every
 /// response says it varies on that header; a shared cache never serves one shop's answer to another.
 #[sqlx::test(migrator = "MIGRATOR")]
