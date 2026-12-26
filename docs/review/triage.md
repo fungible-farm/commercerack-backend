@@ -33,7 +33,6 @@ These were also accepted and are optional or lower priority:
   - Remove the dead shipping `get_rate`.
   - Fix the stale shard comment in `.github/workflows/rust.yml`.
 - **cart `mark_completed`**: add an `AND status = 'open'` guard and check rows affected. The bug is latent; the fix is cheap.
-- **events `relay_drain` policy**: it applies through login-role membership. A new migration should restrict it to `current_user = 'crk_relay'`, the same `current_user` pattern the project already uses for `crk_app`.
 
 ## Rejected (finding is wrong)
 
@@ -45,7 +44,6 @@ These were also accepted and are optional or lower priority:
 
 These are real concerns or plausible risks. Fixing any of them would redesign behaviour or an API, which this review was not allowed to do.
 
-- The `crk_relay` role is granted automatically.
 - `smtp://` sends without TLS.
 - `--owner-password` is passed in argv.
 - The staff role's write RBAC does not match for `set_inventory`, `adjust` and `fulfill`.
@@ -74,6 +72,7 @@ These are real concerns or plausible risks. Fixing any of them would redesign be
 - **`X-Shop-Domain` keeps precedence over `Host`** (native clients such as Godot pick the shop by header; tokens are already shop-bound). Every response carries `Vary: x-shop-domain`, so a shared cache never serves one shop's answer to another.
 - **Zitadel revocation webhook is replay-proof.** `revoked_at` is the webhook's signed `t` (capped at now) and only moves forward (`GREATEST`). Each accepted delivery is stored in `oidc_webhook_events` (migration `20261226100000`) keyed by sha256 of the signed `"<t>.<body>"`, in the same transaction as the revocation; a replay gets 204 and changes nothing. Rows outside the signature window are pruned by the handler. `CRK_OIDC_WEBHOOK_TOLERANCE_SECS=0` is refused at config load and fails closed in `verify_signature` (`replayed_zitadel_event_is_dropped`, `older_zitadel_event_never_moves_revoked_at_back`, `webhook_tolerance_defaults_to_300_and_rejects_zero`).
 - **`serve`, `worker` and `lambda` refuse a login that bypasses RLS.** At start they run `commercerack_db::login_bypasses_rls` (`rolsuper OR rolbypassrls` of `session_user`) and exit naming the role, unless `CRK_ALLOW_SUPERUSER_DB=1` (then a warning). `migrate` and `bootstrap` are not checked. Dev compose sets the opt-out; CI never starts those commands, and its DB tests keep their superuser pools (`login_bypasses_rls_detects_superuser_and_narrow_roles`, `superuser_db_is_refused_unless_opted_out`).
+- **The relay's outbox policy holds only as `crk_relay`** (review issue 9). Migration `20261228100000` recreates `relay_drain` with `USING`/`WITH CHECK (current_user = 'crk_relay')`, so a login that is a member of `crk_relay` but has not run `SET ROLE crk_relay` falls back to `tenant_isolation` and sees no other shop's events. The relay (`claim`, `mark_dispatched`) already sets the role; the email sender (`jobs::mail`) runs in the shop's tenant tx, so no call site changed. The same migration grants `crk_relay` to the migrating login `WITH SET TRUE` (PG16+; plain membership on PG15; nothing for a superuser) and fails naming the `GRANT` if it cannot, like `crk_app`. This also settles the deferred "`crk_relay` is not granted automatically" finding (qwen4-critical #2) and the PG16 case where a `CREATEROLE` login held `crk_relay` with ADMIN but not SET (`relay_policy_needs_set_role`).
 
 ## Verification (branch head)
 
