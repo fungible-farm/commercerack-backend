@@ -284,9 +284,15 @@ pub async fn redeem(
     Ok(take)
 }
 
-/// Credit back every gift card debit of an order not yet refunded; returns the total credited.
-pub async fn refund_order(tx: &mut Tx, shop_id: Uuid, order_id: Uuid) -> Result<i64, Error> {
-    refund_up_to(tx, shop_id, order_id, i64::MAX, "order cancelled").await
+/// Order cancelled: credit back its gift card debits not yet refunded, at most `held` (what the order still
+/// holds: other refunds may have returned part of this money already); returns the total credited.
+pub async fn refund_order(
+    tx: &mut Tx,
+    shop_id: Uuid,
+    order_id: Uuid,
+    held: i64,
+) -> Result<i64, Error> {
+    refund_up_to(tx, shop_id, order_id, held, "order cancelled").await
 }
 
 /// Gift card money of an order that has not gone back to a card.

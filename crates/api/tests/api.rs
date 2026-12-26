@@ -6643,6 +6643,17 @@ async fn one_customer_cannot_pile_up_unpaid_orders(pool: PgPool) {
     assert_eq!(s, StatusCode::CREATED, "{o}");
     let (s, again) = t.call("POST", &uri, Some("a.test"), None, None).await;
     assert_eq!((s, &again["id"]), (StatusCode::CREATED, &o["id"]), "repeat");
+
+    let unlimited = Config {
+        max_unpaid_orders_per_hour: 0,
+        ..mem_cfg()
+    };
+    let st = AppState::new(t.pool.clone(), unlimited).expect("state");
+    let t = T {
+        app: commercerack_api::app_with(st, None),
+        pool: t.pool,
+    };
+    t.order(&tok, v, 1).await; // 0 = no limit
 }
 
 /// Password checks queue for the CPU; the shop's database connections must not queue with them.
@@ -7095,4 +7106,87 @@ async fn responses_vary_on_the_shop_header(pool: PgPool) {
             "{uri} {origin:?}: {vary:?}"
         );
     }
+}
+
+/// Order (2500) paid by a 4000 gift card; returns the order.
+async fn gift_card_order(t: &T, tok: &str) -> Value {
+    let product = t.product(tok).await;
+    let variant = product["variants"][0]["id"].as_str().expect("v");
+    let card = json!({"initial_minor": 4000});
+    let (_, card) = t
+        .call(
+            "POST",
+            "/admin/api/v1/gift_cards",
+            None,
+            Some(tok),
+            Some(card),
+        )
+        .await;
+    let basket = t.cart("a.test", None, variant, 1).await;
+    let shop = async |path: &str, body: Option<Value>| {
+        let uri = format!("/storefront/api/v1/carts/{basket}{path}");
+        t.call("POST", &uri, Some("a.test"), None, body).await
+    };
+    let (s, c) = shop("/gift_cards", Some(json!({"code": card["code"]}))).await;
+    assert_eq!(s, StatusCode::OK, "{c}");
+    let (s, o) = shop("/checkout", None).await;
+    assert_eq!(s, StatusCode::CREATED, "{o}");
+    o
+}
+
+/// (card balance, order `refunded_minor`)
+async fn gift_card_and_refunded(su: &PgPool) -> (i64, i64) {
+    sqlx::query_as("SELECT g.balance_minor, o.refunded_minor FROM gift_cards g, orders o")
+        .fetch_one(su)
+        .await
+        .expect("one card, one order")
+}
+
+/// Cancelling gives the card only what the order still holds: 2500 paid, 1000 handed back → 1500.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn cancel_after_a_refund_returns_only_the_rest(pool: PgPool) {
+    let t = T::new(pool.clone()).await;
+    let a = t.admin("shop-a").await;
+    let o = gift_card_order(&t, &a).await;
+    let hand = json!({"id": uuid(), "method": "manual", "amount_minor": 1000});
+    let (s, r) = t.desk(&a, "POST", &o, "/refunds", Some(hand)).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    for _ in 0..2 {
+        let why = json!({"reason": "changed mind"});
+        let (s, r) = t.desk(&a, "POST", &o, "/cancel", Some(why)).await;
+        assert_eq!(s, StatusCode::OK, "{r}");
+        assert_eq!(r["status"], "cancelled");
+        assert_eq!(r["financial_status"], "refunded");
+        assert_eq!(gift_card_and_refunded(&pool).await, (3000, 2500));
+    }
+}
+
+/// A refund still waiting for its provider keeps its money; if it fails, staff can still refund the rest.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn cancel_leaves_the_money_of_a_pending_refund(pool: PgPool) {
+    let t = T::new(pool.clone()).await;
+    let a = t.admin("shop-a").await;
+    let o = gift_card_order(&t, &a).await;
+    sqlx::query(
+        "INSERT INTO refunds (id, shop_id, order_id, method, amount_minor, actor) \
+         SELECT gen_random_uuid(), shop_id, id, 'manual', 1000, 'test' FROM orders",
+    )
+    .execute(&pool)
+    .await
+    .expect("pending refund");
+    let (s, r) = t
+        .desk(&a, "POST", &o, "/cancel", Some(json!({"reason": "x"})))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(gift_card_and_refunded(&pool).await, (3000, 1500));
+    sqlx::query("UPDATE refunds SET status = 'failed'")
+        .execute(&pool)
+        .await
+        .expect("fail it");
+    let rest = json!({"id": uuid(), "method": "gift_card", "amount_minor": 1000});
+    let (s, r) = t.desk(&a, "POST", &o, "/refunds", Some(rest)).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(gift_card_and_refunded(&pool).await, (4000, 2500));
 }
