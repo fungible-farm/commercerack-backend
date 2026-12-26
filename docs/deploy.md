@@ -104,15 +104,16 @@ Config = defaults ← `CRK_*` env (figment). Stripe and PayPal vars are **unpref
   CREATE ROLE commercerack LOGIN PASSWORD '…' CREATEROLE;   -- CREATEROLE: first migration only, then ALTER … NOCREATEROLE
   CREATE DATABASE commercerack OWNER commercerack;
   -- after the first migrate:
-  GRANT crk_app, crk_relay, crk_platform TO commercerack WITH INHERIT TRUE, SET TRUE;
-  -- must be t, t, t:
+  GRANT crk_app, crk_relay, crk_platform TO commercerack;
+  ```
+- Managed PG (RDS/Cloud SQL/Neon): fine; connections = `CRK_DB_MAX_CONNECTIONS` × (api replicas + workers) + headroom.
+- 🚩 PG16+: end that `GRANT` with `WITH INHERIT TRUE, SET TRUE`. The login that ran the first migration is a member
+  already, with both off, and a plain `GRANT` by the superuser leaves them off: the worker then logs `permission
+  denied to set role "crk_relay"` and no event or email leaves the outbox. Check, must be `t, t, t`:
+  ```sql
   SELECT pg_has_role('commercerack', 'crk_app', 'SET'), pg_has_role('commercerack', 'crk_relay', 'SET'),
          pg_has_role('commercerack', 'crk_platform', 'USAGE');
   ```
-  🚩 Write out `WITH … SET TRUE` (PG16+): the login that ran the first migration is a member already, with `SET`
-  off, and a plain `GRANT` run by the superuser leaves that as it is. The worker then logs `permission denied to set role "crk_relay"`
-  and no event or email leaves the outbox.
-- Managed PG (RDS/Cloud SQL/Neon): fine; connections = `CRK_DB_MAX_CONNECTIONS` × (api replicas + workers) + headroom.
 
 ### AWS Lambda / scale to zero
 
