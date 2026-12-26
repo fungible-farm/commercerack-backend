@@ -463,7 +463,7 @@ async fn the_relay_empties_the_outbox_then_rests(pool: PgPool) {
     }
     let hour = Duration::from_secs(3600);
     let relay = tokio::spawn(commercerack_jobs::relay_loop(pool.clone(), Bus::Log, hour));
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while waiting().await > 0 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
