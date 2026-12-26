@@ -254,8 +254,7 @@ async fn announce_upload(
 ) -> Result<Json<Option<UploadTicket>>, Error> {
     s.require(Role::Admin)?;
     product_exists(&st, &s, product_id).await?;
-    let kind = ImageKind::from_mime(&b.content_type)
-        .ok_or_else(|| bad(&MediaError::UnsupportedType(b.content_type.clone())))?;
+    let kind = media::accepted(&b.content_type, ImageKind::DECODED).map_err(|e| bad(&e))?;
     media::check_size(b.byte_size, st.cfg.media_max_bytes).map_err(|e| bad(&e))?;
     let upload_id = new_id();
     let url = st
