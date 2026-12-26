@@ -96,17 +96,35 @@ async fn expired_session(pool: &PgPool, shop: Uuid) {
     .expect("session");
 }
 
-/// One pass on an empty schema and a pool of ONE connection (a Lambda instance) does all the work and
-/// returns; the next pass finds nothing.
+/// A login that owns nothing: only a member of the three group roles, as production should log in.
+async fn narrow_login(owner: &PgPool) {
+    sqlx::query(
+        "DO $$ BEGIN CREATE ROLE crk_test_worker LOGIN PASSWORD 'crk-test-worker'; \
+         EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$",
+    )
+    .execute(owner)
+    .await
+    .expect("role");
+    sqlx::query("GRANT crk_app, crk_relay, crk_platform TO crk_test_worker")
+        .execute(owner)
+        .await
+        .expect("grant");
+}
+
+/// One pass as a login without table rights of its own, on a pool of ONE connection (a Lambda instance), does
+/// all the work and returns; the next pass finds nothing.
 #[sqlx::test(migrator = "MIGRATOR")]
 #[ignore = "needs DATABASE_URL"]
 async fn one_pass_does_everything(_: PgPoolOptions, db: PgConnectOptions) {
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .acquire_timeout(Duration::from_secs(5))
-        .connect_with(db)
-        .await
-        .expect("pool");
+    let one = || {
+        PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(5))
+    };
+    let pool = one().connect_with(db.clone()).await.expect("pool");
+    narrow_login(&pool).await;
+    let login = db.username("crk_test_worker").password("crk-test-worker");
+    let worker = one().connect_with(login).await.expect("worker pool");
     let shop = shop(&pool).await;
     let order = stale_order(&pool, shop).await;
     expired_session(&pool, shop).await;
@@ -116,7 +134,7 @@ async fn one_pass_does_everything(_: PgPoolOptions, db: PgConnectOptions) {
         pending_ttl: Some(Duration::from_mins(30)),
         payments: None,
     };
-    let report = run_once(&pool, &Bus::Log, &sweeps).await.expect("pass");
+    let report = run_once(&worker, &Bus::Log, &sweeps).await.expect("pass");
     assert_eq!(
         report,
         PassReport {
@@ -130,7 +148,7 @@ async fn one_pass_does_everything(_: PgPoolOptions, db: PgConnectOptions) {
     assert_eq!(order_status(&pool, order).await, "cancelled");
     assert_eq!(waiting(&pool).await, 0);
 
-    let idle = run_once(&pool, &Bus::Log, &sweeps)
+    let idle = run_once(&worker, &Bus::Log, &sweeps)
         .await
         .expect("idle pass");
     assert_eq!(idle, PassReport::default());

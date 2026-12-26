@@ -100,6 +100,13 @@ Config = defaults ← `CRK_*` env (figment). Stripe and PayPal vars are **unpref
   -- after the first migrate:
   GRANT crk_app, crk_relay, crk_platform TO commercerack;
   ```
+- `lambda` and `mail` never migrate, so give them a login that owns nothing; `migrate`, `bootstrap` and `mail-from`
+  keep the owner's. On Neon this is a must: roles made by its console or API have `BYPASSRLS`, and are refused.
+  ```sql
+  CREATE ROLE crk_login LOGIN PASSWORD '…';                 -- as the owner, after the first migrate
+  GRANT crk_app, crk_relay, crk_platform TO crk_login;
+  ```
+  `serve` and `worker` migrate when they start, so their login must own the schema.
 - Managed PG (RDS/Cloud SQL/Neon): fine; connections = `CRK_DB_MAX_CONNECTIONS` × (api replicas + workers) + headroom.
 
 ### AWS Lambda / scale to zero
