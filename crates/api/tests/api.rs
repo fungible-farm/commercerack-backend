@@ -6539,3 +6539,41 @@ async fn amount_due_after_partial_capture(pool: PgPool) {
         "unreadable currency must not default to USD"
     );
 }
+
+/// Review issue 6 (owner, 2026-12-26): the shop comes from `X-Shop-Domain` (else `Host`), so every
+/// response says it varies on that header; a shared cache never serves one shop's answer to another.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn responses_vary_on_the_shop_header(pool: PgPool) {
+    let t = T::new(pool).await;
+    for (uri, origin) in [
+        ("/storefront/api/v1/products", None),
+        ("/storefront/api/v1/products", Some("https://a.test")),
+        ("/healthz", None),
+    ] {
+        let mut b = Request::builder()
+            .uri(uri)
+            .header("x-shop-domain", "a.test");
+        if let Some(o) = origin {
+            b = b.header("origin", o);
+        }
+        let res = t
+            .app
+            .clone()
+            .oneshot(b.body(Body::empty()).expect("req"))
+            .await
+            .expect("res");
+        let vary: Vec<String> = res
+            .headers()
+            .get_all("vary")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .map(|v| v.trim().to_ascii_lowercase())
+            .collect();
+        assert!(
+            vary.iter().any(|v| v == "x-shop-domain"),
+            "{uri} {origin:?}: {vary:?}"
+        );
+    }
+}

@@ -213,9 +213,20 @@ pub fn app_with(
             get(move || async move { axum::Json(spec_json) }),
         )
         .merge(Scalar::with_url("/docs", spec))
+        .layer(axum::middleware::map_response(vary_on_shop))
         .layer(cors)
         .layer(tower_http::trace::TraceLayer::new_for_http())
         .with_state(state)
+}
+
+/// The tenant comes from `X-Shop-Domain` (else `Host`), so caches must key on it (review issue 6).
+/// Appended, so CORS's own `Vary` values stay.
+async fn vary_on_shop(mut res: axum::response::Response) -> axum::response::Response {
+    res.headers_mut().append(
+        axum::http::header::VARY,
+        axum::http::HeaderValue::from_static("x-shop-domain"),
+    );
+    res
 }
 
 fn cors(origins: &str) -> tower_http::cors::CorsLayer {

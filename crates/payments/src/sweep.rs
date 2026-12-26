@@ -123,8 +123,6 @@ impl Sweeper {
             .await
             .db()?;
             drop(tx); // read-only; never hold a tx across a provider call
-            // ⚠️ accepted risk (owner, 2026-12-26; docs/review/triage.md): a lost dispute landing between this
-            // read and the provider refund below can refund the shopper twice.
             for (id, pi, provider) in open {
                 r.cancelled += usize::from(self.cancel(shop, id, &pi, provider).await?);
             }
