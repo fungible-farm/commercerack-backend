@@ -448,7 +448,7 @@ async fn the_relay_works_with_its_own_role_only(pool: PgPool) {
 
 #[sqlx::test(migrator = "MIGRATOR")]
 #[ignore = "needs DATABASE_URL (Postgres 16+)"]
-async fn the_relay_rests_when_the_outbox_is_empty(pool: PgPool) {
+async fn the_relay_empties_the_outbox_then_rests(pool: PgPool) {
     use std::time::Duration;
     let waiting = async || -> i64 {
         sqlx::query_scalar("SELECT count(*) FROM outbox_events WHERE dispatched_at IS NULL")
@@ -458,7 +458,9 @@ async fn the_relay_rests_when_the_outbox_is_empty(pool: PgPool) {
     };
     let s = shop(&pool, "aa", None).await;
     let o = order(&pool, s).await;
-    emit(&pool, s, Topic::OrderCreated, o).await;
+    for _ in 0..101 {
+        emit(&pool, s, Topic::OrderCreated, o).await; // one more than a batch
+    }
     let hour = Duration::from_secs(3600);
     let relay = tokio::spawn(commercerack_jobs::relay_loop(pool.clone(), Bus::Log, hour));
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -467,7 +469,7 @@ async fn the_relay_rests_when_the_outbox_is_empty(pool: PgPool) {
         }
     })
     .await
-    .expect("first event relayed");
+    .expect("a full batch is followed by the next one at once");
     emit(&pool, s, Topic::OrderPaid, o).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(
