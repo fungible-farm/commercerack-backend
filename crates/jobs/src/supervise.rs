@@ -87,7 +87,7 @@ impl Loops {
 
 #[cfg(test)]
 mod tests {
-    use std::future::{pending, ready};
+    use std::future::ready;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -145,7 +145,7 @@ mod tests {
             sleep(Duration::from_secs(1)).await;
             panic!("bug");
         });
-        let e = loops.run_until(pending()).await.expect_err("fails");
+        let e = loops.run_until(sleep(HOUR)).await.expect_err("fails");
         let e = e.to_string();
         assert!(
             e.contains("the broken loop ended") && e.contains("bug"),
@@ -159,7 +159,7 @@ mod tests {
 
         let mut loops = Loops::default();
         loops.start("short", |_| ready(()));
-        let e = loops.run_until(pending()).await.expect_err("fails");
+        let e = loops.run_until(sleep(HOUR)).await.expect_err("fails");
         assert_eq!(e.to_string(), "worker: the short loop ended: it returned");
     }
 
