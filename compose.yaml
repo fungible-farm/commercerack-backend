@@ -20,6 +20,8 @@ services:
     build: .
     environment:
       CRK_DATABASE_URL: postgres://postgres:${PGPASSWORD:-commercerack}@db:5432/commercerack
+      # dev only: the compose login is the postgres superuser, which serve/worker otherwise refuse
+      CRK_ALLOW_SUPERUSER_DB: "1"
       CRK_CORS_ORIGINS: ${CRK_CORS_ORIGINS:-http://localhost:5173}
       # local media (served at /media/*); for S3/MinIO: `docker compose --profile s3 up` and
       # CRK_MEDIA_STORE=s3://media CRK_MEDIA_PUBLIC_URL=http://localhost:9000/media
@@ -39,6 +41,8 @@ services:
     command: ["worker"]
     environment:
       CRK_DATABASE_URL: postgres://postgres:${PGPASSWORD:-commercerack}@db:5432/commercerack
+      # dev only: the compose login is the postgres superuser, which serve/worker otherwise refuse
+      CRK_ALLOW_SUPERUSER_DB: "1"
       CRK_SMTP_URL: smtp://mailpit:1025
       CRK_MAIL_FROM: ${CRK_MAIL_FROM:-orders@localhost}
     depends_on:

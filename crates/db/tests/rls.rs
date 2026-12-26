@@ -186,3 +186,86 @@ async fn crk_app_grants_are_narrow(pool: PgPool) {
         .rows_affected();
     assert_eq!(n, 1, "renames only itself");
 }
+
+/// `login_bypasses_rls`: true for a superuser (or BYPASSRLS) login, false for a narrow login role.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn login_bypasses_rls_detects_superuser_and_narrow_roles(pool: PgPool) {
+    // the test login: superuser in CI and `just test-db`, a CREATEROLE login in `just api-test-nonsuper`
+    let is_super: String = sqlx::query_scalar("SELECT current_setting('is_superuser')")
+        .fetch_one(&pool)
+        .await
+        .expect("is_superuser");
+    assert_eq!(
+        commercerack_db::login_bypasses_rls(&pool)
+            .await
+            .expect("check"),
+        is_super == "on"
+    );
+    // SET ROLE crk_app changes current_user, never session_user: the login is what counts
+    let mut tx = tenant_tx(&pool, new_id()).await.expect("tx");
+    assert_eq!(
+        commercerack_db::login_bypasses_rls(&mut *tx)
+            .await
+            .expect("check in tenant tx"),
+        is_super == "on"
+    );
+    drop(tx);
+    // roles are cluster-wide: a fresh name per run
+    let suffix = new_id().simple().to_string();
+    let narrow = format!("crk_narrow_{suffix}");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE ROLE {narrow} LOGIN PASSWORD 'narrow-pw'"
+    )))
+    .execute(&pool)
+    .await
+    .expect("create narrow role");
+    let login_as = |role: &str| {
+        pool.connect_options()
+            .as_ref()
+            .clone()
+            .username(role)
+            .password("narrow-pw")
+    };
+    let narrow_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(login_as(&narrow))
+        .await
+        .expect("connect as narrow role");
+    assert!(
+        !commercerack_db::login_bypasses_rls(&narrow_pool)
+            .await
+            .expect("check narrow"),
+        "a plain LOGIN role does not bypass RLS"
+    );
+    narrow_pool.close().await;
+    let mut dropped = vec![narrow];
+    if is_super == "on" {
+        // BYPASSRLS without superuser counts too (only a superuser may grant it)
+        let bypass = format!("crk_bypass_{suffix}");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE ROLE {bypass} LOGIN BYPASSRLS PASSWORD 'narrow-pw'"
+        )))
+        .execute(&pool)
+        .await
+        .expect("create bypass role");
+        let bypass_pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(login_as(&bypass))
+            .await
+            .expect("connect as bypass role");
+        assert!(
+            commercerack_db::login_bypasses_rls(&bypass_pool)
+                .await
+                .expect("check bypass")
+        );
+        bypass_pool.close().await;
+        dropped.push(bypass);
+    }
+    for role in dropped {
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP ROLE {role}")))
+            .execute(&pool)
+            .await
+            .expect("drop role");
+    }
+}

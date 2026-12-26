@@ -307,7 +307,7 @@ iff the change committed. `commercerack worker` relays them (role `crk_relay`, t
 apalis worker renders + sends: created → order confirmation, paid → payment received, fulfilled → shipped
 (with tracking). Delivery is at-least-once; `Message-ID: <event id@commercerack>`.
 Config: `CRK_SMTP_URL` (`smtp://localhost:1025`, `smtps://…`, `file:///dir`, `stub:`), `CRK_MAIL_FROM`,
-`CRK_WORKER_POLL_MS`, `CRK_ORDER_PENDING_TTL`. The login role must be a member of `crk_app`, `crk_relay` and `crk_platform` (superuser in dev).
+`CRK_WORKER_POLL_MS`, `CRK_ORDER_PENDING_TTL`. The login role must be a member of `crk_app`, `crk_relay` and `crk_platform` (a superuser in dev needs `CRK_ALLOW_SUPERUSER_DB=1`).
 The worker purges expired sessions every 15 min.
 `commercerack worker --once` does one bounded pass of all of this and exits (cron, AWS Lambda: `docs/deploy.md`).
 The worker also runs the unpaid-order expiry sweep and, with Stripe or PayPal configured, the payments sweep (cancel intents
