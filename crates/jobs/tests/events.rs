@@ -431,3 +431,49 @@ async fn the_old_mail_queue_is_handed_over(pool: PgPool) {
         .expect("schema");
     assert_eq!(queue, None);
 }
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL (Postgres 16+)"]
+async fn the_relay_works_with_its_own_role_only(pool: PgPool) {
+    let s = shop(&pool, "aa", None).await;
+    let o = order(&pool, s).await;
+    emit(&pool, s, Topic::OrderPaid, o).await;
+    // the login (superuser here) could still read the row; crk_relay no longer can
+    sqlx::query("REVOKE ALL ON outbox_events FROM crk_relay")
+        .execute(&pool)
+        .await
+        .expect("revoke");
+    assert!(relay_once(&pool, &Bus::Log, 10).await.is_err());
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL (Postgres 16+)"]
+async fn the_relay_rests_when_the_outbox_is_empty(pool: PgPool) {
+    use std::time::Duration;
+    let waiting = async || -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM outbox_events WHERE dispatched_at IS NULL")
+            .fetch_one(&pool)
+            .await
+            .expect("count")
+    };
+    let s = shop(&pool, "aa", None).await;
+    let o = order(&pool, s).await;
+    emit(&pool, s, Topic::OrderCreated, o).await;
+    let hour = Duration::from_secs(3600);
+    let relay = tokio::spawn(commercerack_jobs::relay_loop(pool.clone(), Bus::Log, hour));
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while waiting().await > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("first event relayed");
+    emit(&pool, s, Topic::OrderPaid, o).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        waiting().await,
+        1,
+        "less than a full batch: sleep, do not poll"
+    );
+    relay.abort();
+}
