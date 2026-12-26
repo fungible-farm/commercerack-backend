@@ -1,0 +1,11 @@
+# Keeps the pinned actions (commit SHA) and base images (digest) moving: one grouped PR each, weekly.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: {interval: weekly}
+    groups: {actions: {patterns: ["*"]}}
+  - package-ecosystem: docker
+    directory: /
+    schedule: {interval: weekly}
+    groups: {images: {patterns: ["*"]}}
