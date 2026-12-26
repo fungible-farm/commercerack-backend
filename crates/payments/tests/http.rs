@@ -251,7 +251,11 @@ async fn succeeded_pays_order_and_replay_is_duplicate(pool: PgPool) {
             .fetch_all(&t.pool)
             .await
             .expect("outbox");
-    assert_eq!(paid, ["order.paid"], "written once, in the webhook tx");
+    assert_eq!(
+        paid,
+        ["email.order_confirmation", "order.paid"],
+        "written once, in the webhook tx"
+    );
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

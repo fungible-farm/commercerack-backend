@@ -1,5 +1,6 @@
 //! In-process rate limits (governor GCRA, keyed): login / registration per client IP, per (account,
-//! client IP) and per account; discount + gift card code attempts per client IP. Exceeded → 429 `rate_limited`.
+//! client IP) and per account; discount + gift card code attempts, new carts, checkouts, payment calls and
+//! PayPal webhooks per client IP. Exceeded → 429 `rate_limited`.
 //! Per process: several API replicas each allow the quota (put a shared limiter in front for more).
 
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
@@ -7,8 +8,11 @@ use std::num::NonZeroU32;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use axum::extract::{ConnectInfo, FromRequestParts};
+use axum::extract::{ConnectInfo, FromRequestParts, Request, State};
+use axum::http::Method;
 use axum::http::request::Parts;
+use axum::middleware::Next;
+use axum::response::Response;
 use commercerack_core::Error;
 use commercerack_core::config::Config;
 use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
@@ -141,6 +145,10 @@ pub struct Limits {
     login_pair: Option<Limiter>,
     login_account: Option<Limiter>,
     codes_ip: Option<Limiter>,
+    carts_ip: Option<Limiter>,
+    checkout_ip: Option<Limiter>,
+    payments_ip: Option<Limiter>,
+    paypal_webhook_ip: Option<Limiter>,
     known: Known,
 }
 
@@ -152,6 +160,11 @@ impl Limits {
             login_pair: Limiter::per_minute(cfg.rate_login_account_per_min),
             login_account: Limiter::per_minute(cfg.rate_login_account_global_per_min),
             codes_ip: Limiter::per_minute(cfg.rate_codes_per_min),
+            carts_ip: Limiter::per_minute(cfg.rate_carts_ip_per_min),
+            checkout_ip: NonZeroU32::new(cfg.rate_checkout_ip_per_hour)
+                .map(|n| Limiter::new(Quota::per_hour(n))),
+            payments_ip: Limiter::per_minute(cfg.rate_payments_ip_per_min),
+            paypal_webhook_ip: Limiter::per_minute(cfg.rate_paypal_webhook_ip_per_min),
             known: Known::default(),
         }
     }
@@ -188,6 +201,43 @@ impl Limits {
     pub fn code(&self, ip: &ClientIp) -> Result<(), Error> {
         check(self.codes_ip.as_ref(), ip.0.clone())
     }
+
+    /// One new cart from `ip`.
+    pub fn cart(&self, ip: &ClientIp) -> Result<(), Error> {
+        check(self.carts_ip.as_ref(), ip.0.clone())
+    }
+
+    /// One checkout from `ip`: until it is paid or expires, the order holds stock.
+    pub fn checkout(&self, ip: &ClientIp) -> Result<(), Error> {
+        check(self.checkout_ip.as_ref(), ip.0.clone())
+    }
+}
+
+/// Around the payment routes: starting or capturing a payment calls the provider.
+pub async fn payments(
+    State(st): State<AppState>,
+    ip: ClientIp,
+    req: Request,
+    next: Next,
+) -> Result<Response, Error> {
+    if req.method() == Method::POST {
+        check(st.limits.payments_ip.as_ref(), ip.0)?;
+    }
+    Ok(next.run(req).await)
+}
+
+/// Around the provider webhooks: a PayPal delivery can only be verified by asking PayPal. Stripe's carry a
+/// signature that is checked here, so they pass.
+pub async fn webhooks(
+    State(st): State<AppState>,
+    ip: ClientIp,
+    req: Request,
+    next: Next,
+) -> Result<Response, Error> {
+    if req.uri().path() == "/webhooks/paypal" {
+        check(st.limits.paypal_webhook_ip.as_ref(), ip.0)?;
+    }
+    Ok(next.run(req).await)
 }
 
 fn account_key(scope: &str, email: &str) -> String {

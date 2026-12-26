@@ -15,7 +15,6 @@ use uuid::Uuid;
 use crate::Config;
 use crate::status::{IntentStatus, Transition, Txn, TxnKind, TxnStatus};
 
-const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 /// Renew the access token this long before PayPal expires it.
 const TOKEN_MARGIN: Duration = Duration::from_mins(1);
 
@@ -327,7 +326,7 @@ impl Client {
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let http = reqwest::Client::builder()
-            .timeout(HTTP_TIMEOUT)
+            .timeout(crate::HTTP_TIMEOUT)
             .build()
             .map_err(|e| Error::Internal(format!("paypal http client: {e}")))?;
         Ok(Self {

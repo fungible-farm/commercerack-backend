@@ -26,7 +26,7 @@ pub struct Wording {
 
 /// Emails a shop can reword.
 pub const EMAILS: [(&str, Topic); 3] = [
-    ("order_confirmation", Topic::OrderCreated),
+    ("order_confirmation", Topic::EmailConfirmation),
     ("payment_received", Topic::OrderPaid),
     ("shipped", Topic::OrderFulfilled),
 ];
@@ -83,10 +83,11 @@ const TEMPLATES: &[(&str, &str)] = &[
 #[must_use]
 pub fn template_for(topic: Topic) -> Option<&'static str> {
     match topic {
-        Topic::OrderCreated | Topic::ResendConfirmation => Some("order_confirmation"),
+        Topic::EmailConfirmation => Some("order_confirmation"),
         Topic::OrderPaid => Some("payment_received"),
         Topic::OrderFulfilled | Topic::ResendShipped => Some("shipped"),
-        Topic::OrderCancelled | Topic::PaymentAnomaly => None,
+        // created: anyone can place an order with somebody else's address, so it alone sends nothing
+        Topic::OrderCreated | Topic::OrderCancelled | Topic::PaymentAnomaly => None,
     }
 }
 

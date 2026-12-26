@@ -411,7 +411,7 @@ pub async fn resend(
         return Err(Error::conflict("this customer's data was erased"));
     }
     let topic = match email {
-        OrderEmail::Confirmation => Topic::ResendConfirmation,
+        OrderEmail::Confirmation => Topic::EmailConfirmation,
         OrderEmail::Shipped if fulfillment == "unfulfilled" => {
             return Err(Error::conflict("nothing has shipped yet"));
         }

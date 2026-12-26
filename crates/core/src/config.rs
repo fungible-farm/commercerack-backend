@@ -51,6 +51,20 @@ pub struct Config {
     pub rate_login_account_global_per_min: u32,
     /// Discount / gift card code attempts per client IP per minute; 0 = unlimited.
     pub rate_codes_per_min: u32,
+    /// Orders one client IP may place per hour (all at once, then refilled evenly); 0 = unlimited. An unpaid
+    /// order holds stock for `order_pending_ttl`.
+    pub rate_checkout_ip_per_hour: u32,
+    /// Payments started or captured per client IP per minute; 0 = unlimited. Each calls the provider.
+    pub rate_payments_ip_per_min: u32,
+    /// Carts created per client IP per minute; 0 = unlimited.
+    pub rate_carts_ip_per_min: u32,
+    /// `POST /webhooks/paypal` per client IP per minute; 0 = unlimited. Each is verified by calling PayPal,
+    /// which delivers a refused one again.
+    pub rate_paypal_webhook_ip_per_min: u32,
+    /// Unpaid orders one customer (guests: one email address) may have placed within an hour; 0 = unlimited.
+    pub max_unpaid_orders_per_hour: u32,
+    /// A request not answered after this many seconds gets a 503 and is dropped, uploads included; 0 = never.
+    pub request_timeout_secs: u64,
     /// Reverse proxies in front of the API that append to `X-Forwarded-For`. The rate-limit client IP
     /// is the N-th entry from the right (what the outermost trusted proxy saw); `0` = the TCP peer.
     pub trusted_proxy_hops: usize,
@@ -123,6 +137,12 @@ impl Default for Config {
             rate_login_account_per_min: 10,
             rate_login_account_global_per_min: 100,
             rate_codes_per_min: 20,
+            rate_checkout_ip_per_hour: 30,
+            rate_payments_ip_per_min: 30,
+            rate_carts_ip_per_min: 60,
+            rate_paypal_webhook_ip_per_min: 120,
+            max_unpaid_orders_per_hour: 5,
+            request_timeout_secs: 60,
             trusted_proxy_hops: 0,
             oidc_issuer: String::new(),
             oidc_audiences: String::new(),

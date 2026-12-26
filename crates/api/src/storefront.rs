@@ -152,8 +152,9 @@ async fn register(
 ) -> Result<(StatusCode, Json<Session>), Error> {
     let scope = format!("customer:{}", s.id);
     st.limits.login(&ip, &scope, &b.email)?;
+    let hash = customer::password_hash(&b).await?;
     let mut t = tx(&st, s.id).await?;
-    let c = customer::register(&mut t, s.id, b).await?;
+    let c = customer::register(&mut t, s.id, b, &hash).await?;
     commit(t).await?;
     // not `login_succeeded`: unverified sign-ups must not fill the known-pair store (review round 3 R3-2)
     let token = token::create_session(
@@ -184,9 +185,12 @@ async fn login(
     let scope = format!("customer:{}", s.id);
     st.limits.login(&ip, &scope, &b.email)?;
     let mut t = tx(&st, s.id).await?;
-    let id = customer::authenticate(&mut t, &b.email, &b.password)
-        .await?
+    let found = customer::credentials(&mut t, &b.email).await?;
+    commit(t).await?;
+    let id = customer::authenticate(found, &b.password)
+        .await
         .ok_or(Error::Unauthorized)?;
+    let mut t = tx(&st, s.id).await?;
     let c = customer::get(&mut t, id).await?;
     commit(t).await?;
     st.limits.login_succeeded(&ip, &scope, &b.email);
@@ -349,11 +353,13 @@ async fn my_orders(
 
 // ------------------------------------------------------------------ cart + checkout
 
-#[utoipa::path(post, path = "/carts", tag = "storefront", responses((status = 201, body = cart::Cart)))]
+#[utoipa::path(post, path = "/carts", tag = "storefront", responses((status = 201, body = cart::Cart), (status = 429)))]
 async fn create_cart(
     State(st): State<AppState>,
     m: MaybeCustomer,
+    ip: ClientIp,
 ) -> Result<(StatusCode, Json<cart::Cart>), Error> {
+    st.limits.cart(&ip)?;
     let mut t = tx(&st, m.shop.id).await?;
     let c = cart::create(&mut t, m.shop.id, m.shop.currency, m.customer_id).await?;
     commit(t).await?;
@@ -514,14 +520,18 @@ async fn shipping_rates(
 /// Place the order. Idempotent: repeating it for the same cart returns the same order.
 /// Next step: `POST /storefront/api/v1/payments/intents` with the order id (+ `cart_id` for guests).
 #[utoipa::path(post, path = "/carts/{id}/checkout", tag = "storefront",
-    responses((status = 201, body = order::Order), (status = 409, description = "insufficient inventory"), (status = 422)))]
+    responses((status = 201, body = order::Order), (status = 409, description = "insufficient inventory"), (status = 422),
+        (status = 429, description = "too many orders from this address, or too many unpaid ones of this customer")))]
 async fn checkout(
     State(st): State<AppState>,
     m: MaybeCustomer,
+    ip: ClientIp,
     Path(id): Path<Uuid>,
 ) -> Result<(StatusCode, Json<order::Order>), Error> {
+    st.limits.checkout(&ip)?;
     let mut t = tx(&st, m.shop.id).await?;
     let o = order::checkout(&mut t, m.shop.id, id, m.customer_id).await?;
+    order::check_unpaid(&mut t, &o, st.cfg.max_unpaid_orders_per_hour).await?; // rolls the order back
     commit(t).await?;
     Ok((StatusCode::CREATED, Json(o.for_shopper())))
 }

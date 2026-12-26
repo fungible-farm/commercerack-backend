@@ -62,6 +62,8 @@ Config = defaults ← `CRK_*` env (figment). Stripe and PayPal vars are **unpref
 | `CRK_TRUSTED_PROXY_HOPS` | `0` | serve | = number of proxies appending to `X-Forwarded-For` (storefront nginx overwrites XFF → `1`). Never expose the API port directly when > 0. Server **refuses to start** if legacy `CRK_TRUST_FORWARDED_FOR` is set |
 | `CRK_SESSION_TTL_HOURS` | 720 | serve | customer/staff tokens |
 | `CRK_RATE_LOGIN_IP_PER_MIN` / `CRK_RATE_LOGIN_ACCOUNT_PER_MIN` / `CRK_RATE_LOGIN_ACCOUNT_GLOBAL_PER_MIN` / `CRK_RATE_CODES_PER_MIN` | 30 / 10 / 100 / 20 | serve | in-process, **per replica** (N replicas ⇒ N× budget) |
+| `CRK_RATE_CARTS_IP_PER_MIN` / `CRK_RATE_CHECKOUT_IP_PER_HOUR` / `CRK_RATE_PAYMENTS_IP_PER_MIN` / `CRK_RATE_PAYPAL_WEBHOOK_IP_PER_MIN` / `CRK_MAX_UNPAID_ORDERS_PER_HOUR` | 60 / 30 / 30 / 120 / 5 | serve | the first four per replica, the last one in the database. ⚠️ With a wrong `CRK_TRUSTED_PROXY_HOPS` all shoppers share one IP and one budget. See `docs/api.md` |
+| `CRK_REQUEST_TIMEOUT_SECS` | 60 | serve | 0 = off |
 | `CRK_MEDIA_STORE` | image: `file:///tmp/media` | serve | prod: `s3://bucket[/prefix]` (+ `AWS_*`), or `file://` on a persistent volume |
 | `CRK_MEDIA_PUBLIC_URL` | `/media` | serve | CDN/bucket URL; stored per upload (changing it needs a backfill) |
 | `CRK_MEDIA_MAX_BYTES` / `CRK_MEDIA_THUMB_PX` | 10 MiB / 400 | serve | |
