@@ -158,10 +158,8 @@ async fn savepoint(tx: &mut Tx, sql: &'static str) -> Result<(), Error> {
 /// For people, without internals.
 fn reason(e: &Error) -> String {
     match e {
-        Error::Invalid(m) | Error::Conflict(m) => match m.as_str() {
-            "variants_shop_sku" => "another product has this SKU".to_owned(),
-            m => m.to_owned(),
-        },
+        // db::map_err already turns constraint violations into people's words
+        Error::Invalid(m) | Error::Conflict(m) => m.clone(),
         Error::NotFound => "not found".to_owned(),
         e => {
             tracing::error!(error = %e, "import row");

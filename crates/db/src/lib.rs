@@ -44,7 +44,11 @@ pub fn map_err(e: sqlx::Error) -> Error {
         sqlx::Error::Database(d) => match d.code().as_deref() {
             Some("23505") => {
                 tracing::debug!(constraint = ?d.constraint(), "unique violation");
-                Error::conflict("already exists")
+                // only a fixed, human message per known constraint; never the constraint name itself
+                Error::conflict(match d.constraint() {
+                    Some("variants_shop_sku") => "another product has this SKU",
+                    _ => "already exists",
+                })
             }
             Some("23503") => {
                 tracing::debug!(constraint = ?d.constraint(), "fk violation");
