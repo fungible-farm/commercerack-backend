@@ -171,6 +171,14 @@ The queue must report failures per message (`ReportBatchItemFailures`) and have 
 failed every try lands there, e.g. while SES pauses the tenant. Fix the cause, then start a redrive to the queue.
 Sent ones are skipped. Alert when the dead-letter queue is not empty.
 
+🚩 **No mail loops.** The sender reads no mailbox, so no answer or bounce can trigger an email. Beyond that:
+- every message says `Auto-Submitted: auto-generated`, so autoresponders and mail agents leave it alone;
+- one event is one email, and nothing is sent to the shop's own sender address;
+- at most 20 emails per order a day and 500 per shop an hour. More goes to the dead-letter queue instead of out.
+  After a real rush, redrive it; otherwise find what creates the events first;
+- `Reply-To` (the shop's contact address) may be read by an agent. That agent MUST ignore mail marked
+  `Auto-Submitted` (other than `no`), bounces, and mail from its own addresses, and cap its answers per sender.
+
 ⚠️ Migration `20261227000000` is destructive: it drops the order copies in the outbox and the old apalis queue (emails
 still waiting there go back to the outbox and are sent through the bus). The previous release cannot write orders
 to the new schema: replace the servers right after migrating. Roll back = restore the backup.

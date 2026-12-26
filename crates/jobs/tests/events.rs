@@ -254,6 +254,12 @@ async fn one_event_is_one_email(pool: PgPool) {
     assert_eq!(mails[0].0, format!("crk-{shop}"));
     assert!(mails[0].1.contains("To: ada@x.test"), "{}", mails[0].1);
     assert!(mails[0].1.contains("<orders@a.test>"), "{}", mails[0].1);
+    for header in [
+        "Auto-Submitted: auto-generated",
+        "X-Auto-Response-Suppress: All",
+    ] {
+        assert!(mails[0].1.contains(header), "{}", mails[0].1);
+    }
 }
 
 /// SES down: the error reaches the queue, and the retry sends.
@@ -293,13 +299,18 @@ async fn nothing_is_sent_without_a_reason(pool: PgPool) {
         let d = deliver(&pool, &mailer, shop, event).await.expect(why);
         assert!(skipped(&d), "{why}: {d:?}");
     }
-    sqlx::query("UPDATE orders SET email = $1")
-        .bind(commercerack_customer::erase::ERASED_EMAIL)
-        .execute(&pool)
-        .await
-        .expect("erase");
-    let d = deliver(&pool, &mailer, a, created).await.expect("erased");
-    assert!(skipped(&d), "{d:?}");
+    for (email, why) in [
+        (commercerack_customer::erase::ERASED_EMAIL, "erased"),
+        ("Orders@A.test", "the shop itself"),
+    ] {
+        sqlx::query("UPDATE orders SET email = $1")
+            .bind(email)
+            .execute(&pool)
+            .await
+            .expect("email");
+        let d = deliver(&pool, &mailer, a, created).await.expect(why);
+        assert!(skipped(&d), "{why}: {d:?}");
+    }
     assert_eq!(mails(&server).await, vec![]);
 }
 
@@ -478,4 +489,49 @@ async fn the_relay_empties_the_outbox_then_rests(pool: PgPool) {
         "less than a full batch: sleep, do not poll"
     );
     relay.abort();
+}
+
+/// Emails already sent, `age` ago, for an order.
+async fn sent_before(pool: &PgPool, shop: Uuid, order: Uuid, n: i64, age: &str) {
+    sqlx::query(
+        "INSERT INTO outbox_events (id, shop_id, topic, aggregate_id, dispatched_at, emailed_at) \
+         SELECT gen_random_uuid(), $1, 'email.shipped', $2, now(), now() - $4::interval \
+         FROM generate_series(1, $3)",
+    )
+    .bind(shop)
+    .bind(order)
+    .bind(n)
+    .bind(age)
+    .execute(pool)
+    .await
+    .expect("sent before");
+}
+
+/// A bug that keeps creating events cannot flood a customer, or everyone.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_loop_runs_into_the_caps(pool: PgPool) {
+    use commercerack_jobs::mail::{CAP_PER_ORDER_DAY, CAP_PER_SHOP_HOUR};
+    let (server, mailer) = ses(200).await;
+    let a = shop(&pool, "aa", Some("orders@a.test")).await;
+    let o = order(&pool, a).await;
+    sent_before(&pool, a, o, CAP_PER_ORDER_DAY, "25 hours").await;
+    sent_before(&pool, a, o, CAP_PER_ORDER_DAY - 1, "2 hours").await;
+    for allowed in [true, false] {
+        let e = emit(&pool, a, Topic::ResendShipped, o).await;
+        let d = deliver(&pool, &mailer, a, e).await;
+        assert_eq!(d.is_ok(), allowed, "one order: {d:?}");
+        assert_eq!(matches!(d, Err(JobsError::MailCap(_))), !allowed);
+    }
+    let b = shop(&pool, "bb", Some("orders@b.test")).await;
+    let o = order(&pool, b).await;
+    sent_before(&pool, b, new_id(), CAP_PER_SHOP_HOUR, "61 minutes").await;
+    sent_before(&pool, b, new_id(), CAP_PER_SHOP_HOUR - 1, "1 minute").await;
+    for allowed in [true, false] {
+        let e = emit(&pool, b, Topic::ResendShipped, o).await;
+        let d = deliver(&pool, &mailer, b, e).await;
+        assert_eq!(d.is_ok(), allowed, "one shop: {d:?}");
+        assert_eq!(matches!(d, Err(JobsError::MailCap(_))), !allowed);
+    }
+    assert_eq!(mails(&server).await.len(), 2);
 }

@@ -24,6 +24,8 @@ ALTER TABLE outbox_events DROP COLUMN payload;
 -- still cannot touch the rest of a row.
 ALTER TABLE outbox_events ADD COLUMN emailed_at timestamptz;
 GRANT UPDATE (emailed_at, updated_at) ON outbox_events TO crk_app;
+-- the sender counts recent emails before each one (loop guard)
+CREATE INDEX outbox_events_emailed_idx ON outbox_events (shop_id, emailed_at) WHERE emailed_at IS NOT NULL;
 
 -- Erasing a customer no longer has copies to remove here.
 REVOKE SELECT, DELETE ON outbox_events FROM crk_platform;

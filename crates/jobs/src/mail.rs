@@ -1,5 +1,8 @@
 //! The customer email of one event. The order is read here, as it is now, inside the shop's own tenant tx; the
 //! message on the bus only says which event to look at.
+//!
+//! No mail loops: nothing here reads mail, so no answer can cause an email; an event is sent once; and the caps
+//! below stop a bug that keeps creating events.
 
 use commercerack_customer::erase::ERASED_EMAIL;
 use commercerack_events::Topic;
@@ -17,6 +20,11 @@ pub enum Delivery {
     /// Nothing to send, and a retry would not change that.
     Skipped(&'static str),
 }
+
+/// Most emails about one order in 24 hours, resends and parcels included.
+pub const CAP_PER_ORDER_DAY: i64 = 20;
+/// Most emails of one shop in an hour.
+pub const CAP_PER_SHOP_HOUR: i64 = 500;
 
 #[derive(sqlx::FromRow)]
 struct Event {
@@ -38,7 +46,7 @@ struct Shop {
 /// same tx. Only a crash between SES accepting and the commit sends it again.
 ///
 /// # Errors
-/// Database, template or SES failure; the event is then unmarked and the caller retries.
+/// Database, template or SES failure, or a cap reached; the event is then unmarked and the caller retries.
 pub async fn deliver(
     pool: &PgPool,
     mailer: &Mailer,
@@ -75,6 +83,12 @@ pub async fn deliver(
     if order.email.eq_ignore_ascii_case(ERASED_EMAIL) {
         return Ok(Delivery::Skipped("customer was erased"));
     }
+    if order.email.eq_ignore_ascii_case(from) {
+        return Ok(Delivery::Skipped(
+            "customer is the shop's own sender address",
+        ));
+    }
+    under_caps(&mut tx, shop_id, event.aggregate_id).await?;
     // one email per parcel: a later shipment must not put its tracking number in this one
     order.events.retain(|e| e.created_at <= event.created_at);
     let order = serde_json::to_value(&order)?;
@@ -110,4 +124,27 @@ pub async fn deliver(
     let id = mailer.send(&mail, &sender).await?;
     tx.commit().await?;
     Ok(Delivery::Sent(id))
+}
+
+async fn under_caps(
+    tx: &mut commercerack_db::Tx,
+    shop_id: Uuid,
+    order_id: Uuid,
+) -> Result<(), JobsError> {
+    let (order, shop): (i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE aggregate_id = $2), \
+                count(*) FILTER (WHERE emailed_at > now() - interval '1 hour') \
+         FROM outbox_events WHERE shop_id = $1 AND emailed_at > now() - interval '1 day'",
+    )
+    .bind(shop_id)
+    .bind(order_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if order >= CAP_PER_ORDER_DAY {
+        return Err(JobsError::MailCap("too many emails about one order today"));
+    }
+    if shop >= CAP_PER_SHOP_HOUR {
+        return Err(JobsError::MailCap("too many emails of one shop this hour"));
+    }
+    Ok(())
 }

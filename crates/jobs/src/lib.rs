@@ -42,6 +42,9 @@ pub enum JobsError {
     Render(#[from] commercerack_notify::RenderError),
     #[error("mail: {0}")]
     Mail(#[from] commercerack_notify::MailerError),
+    /// More email than orders explain: stop and let someone look, rather than loop.
+    #[error("mail cap: {0}")]
+    MailCap(&'static str),
     #[error("encode: {0}")]
     Encode(#[from] serde_json::Error),
     #[error("worker: {0}")]

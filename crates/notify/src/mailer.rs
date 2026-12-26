@@ -9,6 +9,7 @@ use aws_sdk_sesv2::primitives::Blob;
 use aws_sdk_sesv2::types::{EmailContent, MessageTag, RawMessage};
 use commercerack_events::Topic;
 use lettre::Message;
+use lettre::message::header::{HeaderName, HeaderValue};
 use lettre::message::{Mailbox, MultiPart};
 use uuid::Uuid;
 
@@ -89,6 +90,14 @@ fn message(e: &Email, s: &Sender<'_>) -> Result<Message, MailerError> {
     let mut m = Message::builder().from(from).to(e.to.parse()?);
     if let Some(r) = &e.reply_to {
         m = m.reply_to(r.parse()?);
+    }
+    // RFC 3834 and its Exchange counterpart: autoresponders and mail agents must not answer this mail
+    for (name, value) in [
+        ("Auto-Submitted", "auto-generated"),
+        ("X-Auto-Response-Suppress", "All"),
+    ] {
+        let name = HeaderName::new_from_ascii_str(name);
+        m = m.raw_header(HeaderValue::new(name, value.to_owned()));
     }
     Ok(m.subject(&e.subject)
         .multipart(MultiPart::alternative_plain_html(
