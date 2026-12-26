@@ -6,7 +6,17 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["lambda", "ssm", "gif", "webp"]
+# `commercerack lambda` and `commercerack mail`
+lambda = ["dep:aws-sdk-sesv2", "dep:aws_lambda_events", "dep:lambda_http", "dep:sha2"]
+# `NAME=ssm:/path` settings
+ssm = ["dep:aws-sdk-ssm"]
+gif = ["commercerack-api/gif"]
+webp = ["commercerack-api/webp"]
+
 [dependencies]
+secrecy.workspace = true
 commercerack-auth.workspace = true
 commercerack-core.workspace = true
 commercerack-db.workspace = true
@@ -24,15 +34,15 @@ axum.workspace = true
 axum-server.workspace = true
 hyper-util.workspace = true
 sqlx.workspace = true
-lambda_http.workspace = true
+lambda_http = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
+sha2 = { workspace = true, optional = true }
 aws-config.workspace = true
 aws-sdk-eventbridge.workspace = true
-aws-sdk-sesv2.workspace = true
-aws-sdk-ssm.workspace = true
-aws_lambda_events.workspace = true
+aws-sdk-sesv2 = { workspace = true, optional = true }
+aws-sdk-ssm = { workspace = true, optional = true }
+aws_lambda_events = { workspace = true, optional = true }
 aws-smithy-http-client.workspace = true
 
 [dev-dependencies]

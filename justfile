@@ -10,6 +10,7 @@ default:
 rust-ci:
     cargo fmt --all --check
     cargo clippy --workspace --all-targets -- -D warnings
+    cargo clippy -p commercerack-server --no-default-features --all-targets -- -D warnings
     cargo test --workspace
 
 # the shared rules must build for the browser (anycommerce wasm-api depends on them)

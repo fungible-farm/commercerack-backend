@@ -61,6 +61,10 @@ Config = defaults ← `CRK_*` env (figment). Stripe and PayPal vars are **unpref
 | `CRK_CORS_ORIGINS` | empty (no CORS) | serve | comma list of exact origins. Add Capacitor origins here (see `docs/godot-client.md`) |
 | `CRK_TRUSTED_PROXY_HOPS` | `0` | serve | = number of proxies appending to `X-Forwarded-For` (storefront nginx overwrites XFF → `1`). Never expose the API port directly when > 0. Server **refuses to start** if legacy `CRK_TRUST_FORWARDED_FOR` is set |
 | `CRK_SESSION_TTL_HOURS` | 720 | serve | customer/staff tokens |
+| `CRK_STAFF_IDLE_HOURS` | 12 | serve | a staff session ends after this many hours without a request; 0 = off |
+| `CRK_SERVE_ADMIN` | `1` | serve, lambda | `0` = no `/admin/api/v1`. Run shoppers' instances with `0` and one with `1` on a private host |
+| `CRK_SERVE_DOCS` | `0` | serve, lambda | `1` = `/openapi.json` and `/docs` |
+| `CRK_CART_TTL_DAYS` | 90 | serve, worker, lambda | untouched carts are deleted, and a cart id stops opening its order; 0 = never |
 | `CRK_RATE_LOGIN_IP_PER_MIN` / `CRK_RATE_LOGIN_ACCOUNT_PER_MIN` / `CRK_RATE_LOGIN_ACCOUNT_GLOBAL_PER_MIN` / `CRK_RATE_CODES_PER_MIN` | 30 / 10 / 100 / 20 | serve | in-process, **per replica** (N replicas ⇒ N× budget) |
 | `CRK_RATE_CARTS_IP_PER_MIN` / `CRK_RATE_CHECKOUT_IP_PER_HOUR` / `CRK_RATE_PAYMENTS_IP_PER_MIN` / `CRK_RATE_PAYPAL_WEBHOOK_IP_PER_MIN` / `CRK_MAX_UNPAID_ORDERS_PER_HOUR` | 60 / 30 / 30 / 120 / 5 | serve | the first four per replica, the last one in the database. ⚠️ With a wrong `CRK_TRUSTED_PROXY_HOPS` all shoppers share one IP and one budget. See `docs/api.md` |
 | `CRK_REQUEST_TIMEOUT_SECS` | 60 | serve | 0 = off |
@@ -192,7 +196,8 @@ No cancellation email yet (`docs/api.md` "Not yet").
 - TLS terminates at the operator's LB/ingress (Caddy, Traefik, cloud LB, Cloudflare): **operator choice**; nothing in
   the images speaks TLS.
 - Public: storefront only. Its nginx proxies `/storefront`, `/media`, `/webhooks`, `/healthz` and never the admin API.
-- Admin API (`/admin/api/v1`, `/docs`, `/openapi.json`) on the API service: expose only on a VPN/IP-allowlisted host.
+- Admin API (`/admin/api/v1`): expose only on a VPN/IP-allowlisted host, and set `CRK_SERVE_ADMIN=0` on the public instances. `/docs` and `/openapi.json` are off unless `CRK_SERVE_DOCS=1`.
+- Cargo features of `commercerack-server`, all on by default: `lambda` (`lambda` and `mail` commands), `ssm` (`ssm:` settings), `gif`, `webp` (upload formats). The Docker image leaves out `lambda`; choose with `--build-arg FEATURES=…`.
 - Behind an LB that sits in front of the storefront nginx, configure nginx `set_real_ip_from` (realip) so
   `$remote_addr` is the shopper; keep `CRK_TRUSTED_PROXY_HOPS=1`.
 - 🚩 Godot/Capacitor/native clients calling the API cross-origin need a public API route; publish only `/storefront/*`,

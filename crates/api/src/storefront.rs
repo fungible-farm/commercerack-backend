@@ -531,12 +531,25 @@ async fn checkout(
     st.limits.checkout(&ip)?;
     let mut t = tx(&st, m.shop.id).await?;
     let o = order::checkout(&mut t, m.shop.id, id, m.customer_id).await?;
+    cart_opens(&o, m.customer_id, st.cfg.cart_ttl_days)?;
     order::check_unpaid(&mut t, &o, st.cfg.max_unpaid_orders_per_hour).await?; // rolls the order back
     commit(t).await?;
     Ok((StatusCode::CREATED, Json(o.for_shopper())))
 }
 
-/// Guest order status: the cart id is the capability.
+/// A cart id lies in browser histories and mails, so it opens the order (name, address) only for
+/// `CRK_CART_TTL_DAYS`. The signed-in customer keeps their own orders.
+fn cart_opens(o: &order::Order, who: Option<Uuid>, days: u32) -> Result<(), Error> {
+    let age = chrono::Utc::now() - o.created_at;
+    let own = who.is_some() && who == o.customer_id;
+    if own || days == 0 || age < chrono::Duration::days(days.into()) {
+        Ok(())
+    } else {
+        Err(Error::NotFound)
+    }
+}
+
+/// Guest order status: the cart id is the capability, for `CRK_CART_TTL_DAYS`.
 #[utoipa::path(get, path = "/carts/{id}/order", tag = "storefront", responses((status = 200, body = order::Order), (status = 404)))]
 async fn cart_order(
     State(st): State<AppState>,
@@ -552,6 +565,7 @@ async fn cart_order(
         .db()?
         .ok_or(Error::NotFound)?;
     let o = order::get(&mut t, oid).await?;
+    cart_opens(&o, m.customer_id, st.cfg.cart_ttl_days)?;
     commit(t).await?;
     Ok(Json(o.for_shopper()))
 }

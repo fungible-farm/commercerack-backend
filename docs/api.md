@@ -43,7 +43,10 @@ Composite FKs `(shop_id, id)` stop child rows pointing across tenants; `tenant_f
 
 - `/admin/api/v1/*` — `Authorization: Bearer <staff session | API key>`; tenant from the token. Roles: staff < admin < owner (reads: staff, writes: admin).
 - `/storefront/api/v1/*` — tenant from `X-Shop-Domain`, else `Host`. Optional customer bearer; a token from another shop is rejected.
-- `/openapi.json`, `/docs` (Scalar), `/healthz`.
+- `/healthz`. `/openapi.json` and `/docs` (Scalar, loads its script from a CDN) only with `CRK_SERVE_DOCS=1`; `just openapi` writes the same document. `CRK_SERVE_ADMIN=0` removes `/admin/api/v1`, for an instance that faces shoppers only.
+- Every response carries `Strict-Transport-Security`, `X-Content-Type-Options: nosniff` and a `Content-Security-Policy` that lets a browser run, load and frame nothing (`/docs`: its own).
+- Staff sessions end after `CRK_STAFF_IDLE_HOURS` (12) without a request, and at their lifetime at the latest. API keys end after `expires_in_days` (1 to 730, default 365); `GET /api-keys` shows `expires_at`, null for keys made before this existed.
+- A cart id opens the order it became for `CRK_CART_TTL_DAYS` (90) after checkout; a signed-in customer keeps access to their own. The worker deletes carts nobody changed for that long.
 - Errors: `{"error": {"code": "not_found|invalid|conflict|unauthorized|forbidden|rate_limited|busy|internal", "message": "…"}}`.
 - Rate limits (in process, per replica; 429 `rate_limited`): staff + customer login and registration, discount +
   gift card code attempts, new carts, checkouts, payment calls. Config below (`0` disables a limit).

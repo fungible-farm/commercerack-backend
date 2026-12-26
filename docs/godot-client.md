@@ -9,7 +9,7 @@ published OpenAPI 3 spec:
 |---|---|---|
 | `/storefront/api/v1` | none (tenant via `X-Shop-Domain`), optional customer bearer | browse, cart, discount codes, checkout, Stripe PaymentIntent |
 | `/admin/api/v1` | staff session / API key | **never in a client**: catalog, shipping, discounts, fulfilment (server or ops tools only) |
-| `/openapi.json`, `/docs` | – | generate clients (`just openapi`) |
+| `/openapi.json`, `/docs` | – | generate clients (`just openapi`); served only with `CRK_SERVE_DOCS=1` |
 
 Multi-tenant (one DB, many shops), Stripe cards + Apple Pay + Google Pay, transactional email. It is not a hosted
 SaaS or plugin platform: no app store, no outgoing webhooks yet (outbox exists). Full reference: `docs/api.md`.

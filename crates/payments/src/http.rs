@@ -12,6 +12,7 @@ use axum::{Json, Router};
 use commercerack_auth::MaybeCustomer;
 use commercerack_core::{Error, new_id};
 use commercerack_db::{DbResultExt, tenant_tx};
+use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use stripe::{Client, IdempotencyKey, RequestStrategy, StripeRequest};
@@ -343,7 +344,11 @@ async fn webhook(State(st): St, headers: HeaderMap, body: Bytes) -> Response {
     let Ok(payload) = std::str::from_utf8(&body) else {
         return bad("payload not utf-8");
     };
-    let event = match Webhook::construct_event(payload, sig, &st.0.cfg.stripe_webhook_secret) {
+    let event = match Webhook::construct_event(
+        payload,
+        sig,
+        st.0.cfg.stripe_webhook_secret.expose_secret(),
+    ) {
         Ok(e) => e,
         // authentic (signature + timestamp verified) but the SDK can't parse it (API-version drift)
         Err(stripe_webhook::WebhookError::BadParse(m)) => {

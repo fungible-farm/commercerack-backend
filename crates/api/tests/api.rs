@@ -819,7 +819,11 @@ async fn rbac_and_tenant_isolation(pool: PgPool) {
 #[sqlx::test(migrator = "MIGRATOR")]
 #[ignore = "needs DATABASE_URL"]
 async fn openapi_served(pool: PgPool) {
-    let t = T::new(pool).await;
+    let cfg = Config {
+        serve_docs: true,
+        ..mem_cfg()
+    };
+    let t = T::with_cfg(pool, cfg).await;
     let (s, spec) = t.call("GET", "/openapi.json", None, None, None).await;
     assert_eq!(s, StatusCode::OK);
     let paths = spec["paths"].as_object().expect("paths");
@@ -6726,6 +6730,269 @@ async fn a_stalled_request_times_out(pool: PgPool) {
         .await
         .expect("answered");
     assert_eq!(got.0, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+/// What `GET uri` answers: status, and the headers that tell browsers what not to do.
+async fn hardened(t: &T, uri: &str) -> (StatusCode, [String; 3]) {
+    let req = Request::get(uri).body(Body::empty()).expect("req");
+    let res = t.app.clone().oneshot(req).await.expect("response");
+    let header = |n: &str| {
+        let v = res.headers().get(n).map(|v| v.to_str().expect("ascii"));
+        v.unwrap_or_default().to_owned()
+    };
+    let names = [
+        "strict-transport-security",
+        "x-content-type-options",
+        "content-security-policy",
+    ];
+    (res.status(), names.map(header))
+}
+
+/// An instance for shoppers has no admin API; the API description is published on request only.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn admin_and_docs_are_served_by_choice(pool: PgPool) {
+    const LOGIN: &str = "/admin/api/v1/auth/login";
+    let login = json!({"shop": "shop-a", "email": "owner@x.test", "password": PW});
+    let t = T::new(pool).await;
+    let (s, _) = t.call("POST", LOGIN, None, None, Some(login.clone())).await;
+    assert_eq!(s, StatusCode::OK, "on unless turned off");
+    for uri in ["/openapi.json", "/docs"] {
+        assert_eq!(hardened(&t, uri).await.0, StatusCode::NOT_FOUND, "{uri}");
+    }
+
+    let cfg = Config {
+        serve_admin: false,
+        serve_docs: true,
+        ..mem_cfg()
+    };
+    let t = T {
+        app: app(AppState::new(t.pool.clone(), cfg).expect("state")),
+        pool: t.pool,
+    };
+    let (s, _) = t.call("POST", LOGIN, None, None, Some(login)).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (_, spec) = t.call("GET", "/openapi.json", None, None, None).await;
+    let paths = spec["paths"].as_object().expect("paths");
+    assert!(paths.contains_key("/storefront/api/v1/carts"));
+    assert!(!paths.keys().any(|p| p.starts_with("/admin")), "{paths:?}");
+
+    let (s, [_, _, csp]) = hardened(&t, "/docs").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(
+        csp.contains("script-src 'unsafe-inline' https://cdn.jsdelivr.net"),
+        "{csp}"
+    );
+    for uri in ["/healthz", "/nothing-here", "/storefront/api/v1/products"] {
+        let (_, [hsts, sniff, csp]) = hardened(&t, uri).await;
+        assert_eq!((&*hsts, &*sniff), ("max-age=31536000", "nosniff"), "{uri}");
+        assert!(csp.starts_with("default-src 'none'"), "{uri}: {csp}");
+    }
+}
+
+/// Move the end of every session, as if time had passed.
+async fn sessions_end_in(pool: &PgPool, hours: i32) {
+    sqlx::query("UPDATE sessions SET expires_at = now() + $1 * interval '1 hour'")
+        .bind(hours)
+        .execute(pool)
+        .await
+        .expect("sessions");
+}
+
+/// Hours until the only session ends, rounded.
+async fn session_hours(pool: &PgPool) -> i64 {
+    sqlx::query_scalar(
+        "SELECT round(extract(epoch FROM expires_at - now()) / 3600)::bigint FROM sessions",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("one session")
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn an_unused_staff_session_ends(pool: PgPool) {
+    let cfg = Config {
+        staff_idle_hours: 10,
+        session_ttl_hours: 100,
+        ..mem_cfg()
+    };
+    let t = T::with_cfg(pool, cfg).await;
+    let tok = t.admin("shop-a").await;
+    assert_eq!(session_hours(&t.pool).await, 10);
+    let me = || t.call("GET", "/admin/api/v1/me", None, Some(&tok), None);
+
+    sessions_end_in(&t.pool, 4).await;
+    assert_eq!(me().await.0, StatusCode::OK);
+    assert_eq!(session_hours(&t.pool).await, 10, "use keeps it alive");
+
+    sqlx::query("UPDATE sessions SET ends_at = now() + interval '7 hours', expires_at = now() + interval '4 hours'")
+        .execute(&t.pool)
+        .await
+        .expect("near its end");
+    assert_eq!(me().await.0, StatusCode::OK);
+    assert_eq!(session_hours(&t.pool).await, 7, "not past its lifetime");
+
+    sessions_end_in(&t.pool, -1).await;
+    assert_eq!(me().await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn the_idle_limit_can_be_off_and_never_outlives_the_session(pool: PgPool) {
+    let with = |staff_idle_hours, session_ttl_hours| Config {
+        staff_idle_hours,
+        session_ttl_hours,
+        ..mem_cfg()
+    };
+    let t = T::with_cfg(pool, with(0, 100)).await;
+    let tok = t.admin("shop-a").await;
+    assert_eq!(session_hours(&t.pool).await, 100);
+    sessions_end_in(&t.pool, 4).await;
+    let (s, _) = t
+        .call("GET", "/admin/api/v1/me", None, Some(&tok), None)
+        .await;
+    assert_eq!((s, session_hours(&t.pool).await), (StatusCode::OK, 4));
+
+    sqlx::query("DELETE FROM sessions")
+        .execute(&t.pool)
+        .await
+        .expect("sign out");
+    let short = T {
+        app: app(AppState::new(t.pool.clone(), with(10, 6)).expect("state")),
+        pool: t.pool,
+    };
+    short.admin("shop-a").await;
+    assert_eq!(session_hours(&short.pool).await, 6);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn api_keys_expire(pool: PgPool) {
+    const KEYS: &str = "/admin/api/v1/api-keys";
+    let t = T::new(pool).await;
+    let tok = t.admin("shop-a").await;
+    let make = |days: Value| {
+        let body = json!({"name": "erp", "role": "staff", "expires_in_days": days});
+        t.call("POST", KEYS, None, Some(&tok), Some(body))
+    };
+    for bad in [0, 731] {
+        assert_eq!(
+            make(bad.into()).await.0,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{bad}"
+        );
+    }
+    let mut key = String::new();
+    for (asked, days) in [(json!(730), 730), (json!(1), 1), (Value::Null, 365)] {
+        let (s, k) = make(asked).await;
+        assert_eq!(s, StatusCode::CREATED, "{k}");
+        let at: chrono::DateTime<chrono::Utc> =
+            serde_json::from_value(k["expires_at"].clone()).expect("date");
+        let left = at - chrono::Utc::now();
+        assert_eq!((left + chrono::Duration::hours(1)).num_days(), days);
+        k["token"].as_str().expect("token").clone_into(&mut key);
+    }
+    let me = || t.call("GET", "/admin/api/v1/me", None, Some(&key), None);
+    assert_eq!(me().await.0, StatusCode::OK);
+    sqlx::query("UPDATE api_keys SET expires_at = NULL")
+        .execute(&t.pool)
+        .await
+        .expect("old");
+    assert_eq!(
+        me().await.0,
+        StatusCode::OK,
+        "a key from before keys expired"
+    );
+    sqlx::query("UPDATE api_keys SET expires_at = now()")
+        .execute(&t.pool)
+        .await
+        .expect("due");
+    assert_eq!(me().await.0, StatusCode::UNAUTHORIZED);
+}
+
+/// The link with the cart id stops showing the order, the customer's own login does not; and an order whose
+/// cart was deleted cannot be opened or paid with the id.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_cart_id_opens_the_order_for_a_while(pool: PgPool) {
+    let t = T::new(pool).await;
+    let tok = t.admin("shop-a").await;
+    let p = t.product(&tok).await;
+    let v = p["variants"][0]["id"].as_str().expect("variant");
+    let reg = json!({"email": "ada@x.test", "password": "correct horse battery"});
+    let (_, ada) = t
+        .call(
+            "POST",
+            "/storefront/api/v1/customers",
+            Some("a.test"),
+            None,
+            Some(reg),
+        )
+        .await;
+    let ada = ada["token"].as_str().expect("token");
+    let mut seen = vec![];
+    for who in [None, Some(ada)] {
+        let cart = t.cart("a.test", who, v, 1).await;
+        let uri = format!("/storefront/api/v1/carts/{cart}");
+        let (s, o) = t
+            .call(
+                "POST",
+                &format!("{uri}/checkout"),
+                Some("a.test"),
+                who,
+                None,
+            )
+            .await;
+        assert_eq!(s, StatusCode::CREATED, "{o}");
+        for (days, want) in [(89, StatusCode::OK), (91, StatusCode::NOT_FOUND)] {
+            sqlx::query("UPDATE orders SET created_at = now() - $1 * interval '1 day'")
+                .bind(days)
+                .execute(&t.pool)
+                .await
+                .expect("age");
+            let want = if who.is_some() { StatusCode::OK } else { want };
+            let (s, _) = t
+                .call("GET", &format!("{uri}/order"), Some("a.test"), who, None)
+                .await;
+            assert_eq!(s, want, "{days} days, signed in: {}", who.is_some());
+            let (s, _) = t
+                .call(
+                    "POST",
+                    &format!("{uri}/checkout"),
+                    Some("a.test"),
+                    who,
+                    None,
+                )
+                .await;
+            assert_eq!(
+                s.is_success(),
+                want == StatusCode::OK,
+                "a repeated checkout"
+            );
+        }
+        seen.push((cart, o["id"].as_str().expect("id").to_owned()));
+    }
+    let may_pay = async |(cart, order): &(String, String)| {
+        let shop: uuid::Uuid = sqlx::query_scalar("SELECT id FROM shops WHERE handle = 'shop-a'")
+            .fetch_one(&t.pool)
+            .await
+            .expect("shop");
+        let mut tx = commercerack_db::tenant_tx(&t.pool, shop).await.expect("tx");
+        let (cart, order) = (cart.parse().expect("id"), order.parse().expect("id"));
+        commercerack_order::authorize_payer(&mut tx, order, None, Some(cart))
+            .await
+            .is_ok()
+    };
+    assert!(may_pay(&seen[0]).await, "a guest pays with the cart id");
+    assert!(!may_pay(&seen[1]).await, "Ada's cart is hers");
+    sqlx::query("DELETE FROM carts")
+        .execute(&t.pool)
+        .await
+        .expect("purge");
+    for o in &seen {
+        assert!(!may_pay(o).await, "no cart, no way in");
+    }
 }
 
 /// Review issue 6 (owner, 2026-12-26): the shop comes from `X-Shop-Domain` (else `Host`), so every

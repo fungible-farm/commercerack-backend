@@ -14,7 +14,9 @@
 //! ```
 
 mod http;
+#[cfg(feature = "lambda")]
 mod lambda;
+#[cfg(feature = "ssm")]
 mod secrets;
 
 use anyhow::Context;
@@ -23,6 +25,7 @@ use commercerack_api::bootstrap::{NewShop, create_shop, ensure_shop};
 use commercerack_api::{AppState, app_with};
 use commercerack_core::config::Config;
 use commercerack_core::money::parse_currency;
+use secrecy::ExposeSecret;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -44,9 +47,11 @@ enum Cmd {
     },
     /// Serve AWS Lambda invocations: API Gateway HTTP API requests, and a worker pass for the payload
     /// `{"task":"worker"}`. Does NOT migrate: run `migrate` in the deploy first.
+    #[cfg(feature = "lambda")]
     Lambda,
     /// Serve AWS Lambda invocations of the email queue: SQS messages that hold order events from EventBridge.
     /// Does NOT migrate.
+    #[cfg(feature = "lambda")]
     Mail,
     /// Set (or clear) the address a shop's customer emails come from. Its domain must be an identity of the
     /// shop's SES tenant, whose name this prints.
@@ -82,37 +87,54 @@ enum Cmd {
     Openapi,
 }
 
+/// The command line. On Lambda without arguments, `CRK_LAMBDA_COMMAND` names the command.
+fn cli() -> Cli {
+    let args = std::env::args_os().collect();
+    #[cfg(feature = "lambda")]
+    let args = {
+        let on_lambda = std::env::var_os("AWS_LAMBDA_RUNTIME_API").is_some();
+        let command = std::env::var("CRK_LAMBDA_COMMAND").unwrap_or_else(|_| "lambda".into());
+        lambda::args(args, on_lambda, &command)
+    };
+    Cli::parse_from::<Vec<_>, _>(args)
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .json()
         .init();
-    let on_lambda = std::env::var_os("AWS_LAMBDA_RUNTIME_API").is_some();
-    let command = std::env::var("CRK_LAMBDA_COMMAND").unwrap_or_else(|_| "lambda".into());
-    let args = lambda::args(std::env::args_os().collect(), on_lambda, &command);
-    let cli = Cli::parse_from(args);
+    let cli = cli();
     if let Cmd::Openapi = cli.cmd {
         println!("{}", commercerack_api::openapi().to_pretty_json()?);
         return Ok(());
     }
     // before anything reads the settings; replaces this process when there was something to resolve
+    #[cfg(feature = "ssm")]
     secrets::resolve_ssm_references().await?;
+    #[cfg(not(feature = "ssm"))]
+    if let Some((name, _)) = std::env::vars().find(|(_, v)| v.starts_with("ssm:")) {
+        anyhow::bail!(
+            "{name} is an ssm: reference, and this binary was built without the `ssm` feature"
+        );
+    }
     let cfg = Config::load().context("config")?;
-    let pool = commercerack_db::connect(&cfg.database_url, cfg.db_max_connections)
+    let pool = commercerack_db::connect(cfg.database_url.expose_secret(), cfg.db_max_connections)
         .await
         .context("connect database")?;
-    if matches!(
+    // `migrate`, `bootstrap` and `mail-from` may run as an owner
+    if !matches!(
         cli.cmd,
-        Cmd::Serve | Cmd::Worker { .. } | Cmd::Lambda | Cmd::Mail
+        Cmd::Migrate | Cmd::Bootstrap { .. } | Cmd::MailFrom { .. }
     ) {
         refuse_rls_bypass(&pool, cfg.allow_superuser_db).await?;
     }
-    if let Cmd::Lambda = cli.cmd {
-        return Box::pin(serve_lambda(pool, cfg)).await;
-    }
-    if let Cmd::Mail = cli.cmd {
-        return serve_mail(pool, &cfg).await;
+    #[cfg(feature = "lambda")]
+    match cli.cmd {
+        Cmd::Lambda => return Box::pin(serve_lambda(pool, cfg)).await,
+        Cmd::Mail => return serve_mail(pool, &cfg).await,
+        _ => {}
     }
     commercerack_db::MIGRATOR
         .run(&pool)
@@ -129,7 +151,9 @@ async fn main() -> anyhow::Result<()> {
         );
     }
     match cli.cmd {
-        Cmd::Migrate | Cmd::Openapi | Cmd::Lambda | Cmd::Mail => Ok(()),
+        #[cfg(feature = "lambda")]
+        Cmd::Lambda | Cmd::Mail => Ok(()),
+        Cmd::Migrate | Cmd::Openapi => Ok(()),
         Cmd::MailFrom { shop, from } => {
             let id = commercerack_api::bootstrap::set_mail_from(&pool, &shop, &from).await?;
             println!("{}", commercerack_notify::mailer::tenant(id));
@@ -218,6 +242,7 @@ async fn refuse_rls_bypass(pool: &sqlx::PgPool, allowed: bool) -> anyhow::Result
     )
 }
 
+#[cfg(feature = "lambda")]
 /// `lambda`. No migrations here: instances start concurrently, and would add their latency to cold starts.
 async fn serve_lambda(pool: sqlx::PgPool, cfg: Config) -> anyhow::Result<()> {
     let (bus, sweeps) = worker_parts(&cfg).await?;
@@ -242,6 +267,7 @@ fn router(pool: sqlx::PgPool, cfg: Config) -> anyhow::Result<axum::Router> {
     Ok(app_with(state, payments))
 }
 
+#[cfg(feature = "lambda")]
 /// `mail`: one invocation per batch of the email queue.
 async fn serve_mail(pool: sqlx::PgPool, cfg: &Config) -> anyhow::Result<()> {
     let region = Some(cfg.ses_region.clone()).filter(|r| !r.is_empty());
@@ -297,6 +323,7 @@ async fn worker_parts(
         .context("CRK_ORDER_PENDING_TTL")?;
     let sweeps = commercerack_jobs::Sweeps {
         pending_ttl: Some(ttl),
+        cart_ttl_days: cfg.cart_ttl_days,
         payments: payments_config()?,
     };
     Ok((bus, sweeps))

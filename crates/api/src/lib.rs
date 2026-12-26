@@ -5,7 +5,7 @@
 //! | `/admin/api/v1` | `Authorization: Bearer` staff session or API key | from the token |
 //! | `/storefront/api/v1` | optional customer bearer | `X-Shop-Domain` header, else `Host` |
 //!
-//! `GET /openapi.json` serves the generated spec; `GET /docs` serves Scalar.
+//! With `CRK_SERVE_DOCS`, `GET /openapi.json` serves the generated spec and `GET /docs` serves Scalar.
 
 pub mod admin;
 pub mod admin_customers;
@@ -25,10 +25,12 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::FromRef;
+use axum::http::{HeaderName, HeaderValue, header};
 use axum::middleware::from_fn_with_state;
 use axum::routing::get;
 use commercerack_core::config::Config;
 use sqlx::PgPool;
+use tower_http::set_header::SetResponseHeaderLayer;
 use utoipa::OpenApi;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_scalar::{Scalar, Servable};
@@ -146,10 +148,11 @@ impl utoipa::Modify for BearerAuth {
     }
 }
 
-/// Router + OpenAPI document (before state is applied).
-pub fn api() -> (Router<AppState>, utoipa::openapi::OpenApi) {
-    let (router, spec) = OpenApiRouter::with_openapi(ApiDoc::openapi())
-        .nest(
+/// Router + OpenAPI document (before state is applied), with or without `/admin/api/v1`.
+fn api(admin: bool) -> (Router<AppState>, utoipa::openapi::OpenApi) {
+    let mut router = OpenApiRouter::with_openapi(ApiDoc::openapi());
+    if admin {
+        router = router.nest(
             "/admin/api/v1",
             admin::routes()
                 .merge(admin_shipping::routes())
@@ -159,7 +162,9 @@ pub fn api() -> (Router<AppState>, utoipa::openapi::OpenApi) {
                 .merge(admin_customers::routes())
                 .merge(admin_reports::routes())
                 .merge(admin_transfer::routes()),
-        )
+        );
+    }
+    let (router, spec) = router
         .nest("/storefront/api/v1", storefront::routes())
         .split_for_parts();
     // payments routes carry their own state; the spec is static so `openapi` needs no Stripe keys
@@ -176,7 +181,7 @@ const PAYMENTS_PREFIX: &str = "/storefront/api/v1/payments";
 
 #[must_use]
 pub fn openapi() -> utoipa::openapi::OpenApi {
-    api().1
+    api(true).1
 }
 
 pub fn app(state: AppState) -> Router {
@@ -188,7 +193,7 @@ pub fn app_with(
     mut state: AppState,
     payments: Option<commercerack_payments::PaymentsState>,
 ) -> Router {
-    let (mut router, spec) = api();
+    let (mut router, spec) = api(state.cfg.serve_admin);
     if let Some(p) = payments {
         state.desk = p.desk();
         state.payments = p.status();
@@ -206,25 +211,49 @@ pub fn app_with(
         router = router.route("/media/{*key}", get(admin_media::serve));
     }
     let cors = cors(&state.cfg.cors_origins);
-    let spec_json = spec.clone();
+    if state.cfg.serve_docs {
+        let json = spec.clone();
+        router = router
+            .route(
+                "/openapi.json",
+                get(move || async move { axum::Json(json) }),
+            )
+            .merge(
+                Router::from(Scalar::with_url("/docs", spec))
+                    .layer(security_header(header::CONTENT_SECURITY_POLICY, DOCS_CSP)),
+            );
+    }
     router
         .route("/healthz", get(|| async { "ok" }))
         .route(
             "/webhooks/zitadel",
             axum::routing::post(zitadel_hook::zitadel),
         )
-        .route(
-            "/openapi.json",
-            get(move || async move { axum::Json(spec_json) }),
-        )
-        .merge(Scalar::with_url("/docs", spec))
         .layer(axum::middleware::map_response(vary_on_shop))
         .layer(cors)
         .layer(tower::util::option_layer(timeout(
             state.cfg.request_timeout_secs,
         )))
+        // outermost, so errors of the layers above have them too; a route's own value stays
+        .layer(security_header(header::CONTENT_SECURITY_POLICY, API_CSP))
+        .layer(security_header(header::X_CONTENT_TYPE_OPTIONS, "nosniff"))
+        .layer(security_header(header::STRICT_TRANSPORT_SECURITY, HSTS))
         .layer(tower_http::trace::TraceLayer::new_for_http())
         .with_state(state)
+}
+
+/// Responses are data: a browser that opens one runs, loads and frames nothing.
+const API_CSP: &str =
+    "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+/// Scalar's page: an inline script plus its bundle from the CDN.
+const DOCS_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' https://cdn.jsdelivr.net; \
+    style-src 'unsafe-inline' https://cdn.jsdelivr.net; font-src https: data:; img-src https: data:; \
+    connect-src 'self'; base-uri 'none'; frame-ancestors 'none'";
+/// A year. Browsers ignore it over plain http. No `includeSubDomains`: shops bring their own domains.
+const HSTS: &str = "max-age=31536000";
+
+fn security_header(name: HeaderName, value: &'static str) -> SetResponseHeaderLayer<HeaderValue> {
+    SetResponseHeaderLayer::if_not_present(name, HeaderValue::from_static(value))
 }
 
 /// `CRK_REQUEST_TIMEOUT_SECS`, body upload included. A dropped handler rolls its transaction back; a payment
@@ -242,15 +271,13 @@ fn timeout(secs: u64) -> Option<tower_http::timeout::TimeoutLayer> {
 /// The tenant comes from `X-Shop-Domain` (else `Host`), so caches must key on it (review issue 6).
 /// Appended, so CORS's own `Vary` values stay.
 async fn vary_on_shop(mut res: axum::response::Response) -> axum::response::Response {
-    res.headers_mut().append(
-        axum::http::header::VARY,
-        axum::http::HeaderValue::from_static("x-shop-domain"),
-    );
+    res.headers_mut()
+        .append(header::VARY, HeaderValue::from_static("x-shop-domain"));
     res
 }
 
 fn cors(origins: &str) -> tower_http::cors::CorsLayer {
-    use axum::http::{HeaderName, HeaderValue, Method, header};
+    use axum::http::Method;
     use tower_http::cors::{AllowOrigin, CorsLayer};
     let list: Vec<HeaderValue> = origins
         .split(',')

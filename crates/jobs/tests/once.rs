@@ -114,7 +114,7 @@ async fn one_pass_does_everything(_: PgPoolOptions, db: PgConnectOptions) {
     emit(&pool, shop, &[Topic::OrderCreated, Topic::OrderPaid]).await;
     let sweeps = Sweeps {
         pending_ttl: Some(Duration::from_mins(30)),
-        payments: None,
+        ..Sweeps::default()
     };
     let report = run_once(&pool, &Bus::Log, &sweeps).await.expect("pass");
     assert_eq!(
@@ -144,7 +144,7 @@ async fn zero_ttl_expires_nothing(pool: PgPool) {
     let order = stale_order(&pool, shop).await;
     let sweeps = Sweeps {
         pending_ttl: Some(Duration::ZERO),
-        payments: None,
+        ..Sweeps::default()
     };
     let report = run_once(&pool, &Bus::Log, &sweeps).await.expect("pass");
     assert_eq!(report.expired, 0);
@@ -176,7 +176,7 @@ async fn a_failing_step_does_not_stop_the_rest(pool: PgPool) {
         .expect("break expiry");
     let sweeps = Sweeps {
         pending_ttl: Some(Duration::from_mins(30)),
-        payments: None,
+        ..Sweeps::default()
     };
     let e = run_once(&pool, &Bus::Log, &sweeps)
         .await
@@ -238,6 +238,7 @@ async fn expiry_closes_the_intent_in_the_same_pass(pool: PgPool) {
             stripe_api_base: Some(server.uri()),
             ..Config::default()
         }),
+        ..Sweeps::default()
     };
     let report = run_once(&pool, &Bus::Log, &sweeps).await.expect("pass");
     assert_eq!((report.expired, report.payments.cancelled), (1, 0));

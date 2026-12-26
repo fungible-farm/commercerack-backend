@@ -638,6 +638,21 @@ async fn touch(tx: &mut Tx, id: Uuid) -> Result<(), Error> {
     Ok(())
 }
 
+/// Delete up to `limit` carts that nobody changed for `days`, open or ordered (the order keeps its own copy of
+/// everything). Returns how many.
+pub async fn purge(tx: &mut Tx, days: u32, limit: i64) -> Result<u64, Error> {
+    Ok(sqlx::query(
+        "DELETE FROM carts WHERE id IN (SELECT id FROM carts WHERE updated_at < now() - $1 * interval '1 day' \
+         ORDER BY updated_at LIMIT $2 FOR UPDATE SKIP LOCKED)",
+    )
+    .bind(i64::from(days))
+    .bind(limit)
+    .execute(&mut **tx)
+    .await
+    .db()?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -703,7 +703,8 @@ pub async fn authorize_payer(
     cart_capability: Option<Uuid>,
 ) -> Result<(), Error> {
     let row: Option<(Option<Uuid>, Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
-        "SELECT o.customer_id, o.cart_id, c.customer_id FROM orders o \
+        // `c.id`: a deleted cart opens nothing; its owner is not known any more
+        "SELECT o.customer_id, c.id, c.customer_id FROM orders o \
          LEFT JOIN carts c ON c.id = o.cart_id WHERE o.id = $1",
     )
     .bind(id)

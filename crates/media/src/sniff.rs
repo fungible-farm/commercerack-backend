@@ -36,6 +36,16 @@ impl ImageKind {
         }
     }
 
+    /// Built with a decoder for it (cargo features `gif`, `webp`). Files stored earlier are still served.
+    #[must_use]
+    pub fn decodes(self) -> bool {
+        match self {
+            ImageKind::Jpeg | ImageKind::Png => true,
+            ImageKind::Gif => cfg!(feature = "gif"),
+            ImageKind::Webp => cfg!(feature = "webp"),
+        }
+    }
+
     /// Content type from a file extension (for serving stored keys).
     #[must_use]
     pub fn from_ext(ext: &str) -> Option<ImageKind> {
@@ -108,6 +118,7 @@ pub fn check_size(size: usize, limit: usize) -> Result<(), MediaError> {
 pub fn check(declared: &str, b: &[u8], limit: usize) -> Result<ImageKind, MediaError> {
     check_size(b.len(), limit)?;
     let want = ImageKind::from_mime(declared)
+        .filter(|k| k.decodes())
         .ok_or_else(|| MediaError::UnsupportedType(declared.into()))?;
     let got = sniff(b).ok_or(MediaError::NotAnImage)?;
     if want != got {
