@@ -69,6 +69,20 @@ pub struct Order {
     pub created_at: DateTime<Utc>,
 }
 
+/// Event kinds a shopper may see (owner decision 2026-12-26, allow-list): anything else on the timeline
+/// (`payment_anomaly`, `refund_required`, `auto_refund*`, `restocked`, staff edits, …) is for operators.
+pub const SHOPPER_EVENTS: &[&str] = &["placed", "payment", "fulfilled", "cancelled"];
+
+impl Order {
+    /// The storefront view: only `SHOPPER_EVENTS` on the timeline.
+    #[must_use]
+    pub fn for_shopper(mut self) -> Self {
+        self.events
+            .retain(|e| SHOPPER_EVENTS.contains(&e.kind.as_str()));
+        self
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize, utoipa::IntoParams)]
 pub struct OrderQuery {
     pub limit: Option<i64>,

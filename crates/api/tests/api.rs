@@ -3983,14 +3983,43 @@ async fn notes_and_tags_stay_with_staff(pool: PgPool) {
     let longest = json!({"body": "x".repeat(5000)});
     let (s, _) = t.desk(&a, "POST", &o, "/notes", Some(longest)).await;
     assert_eq!(s, StatusCode::OK);
+    // an operator-only timeline entry (owner decision 2026-12-26: shoppers see an allow-list of events)
+    let shop: uuid::Uuid = sqlx::query_scalar("SELECT id FROM shops WHERE handle = 'shop-a'")
+        .fetch_one(&t.pool)
+        .await
+        .expect("shop");
+    let oid: uuid::Uuid = o["id"].as_str().expect("id").parse().expect("uuid");
+    let mut tx = commercerack_db::tenant_tx(&t.pool, shop).await.expect("tx");
+    commercerack_order::annotate(
+        &mut tx,
+        shop,
+        oid,
+        "payment_anomaly",
+        json!({"kind": "staff-eyes-only"}),
+    )
+    .await
+    .expect("annotate");
+    tx.commit().await.expect("commit");
     // the shopper's view of the same order
     let uri = format!("/storefront/api/v1/carts/{cart}/order");
     let (s, shopper) = t.call("GET", &uri, Some("a.test"), None, None).await;
     assert_eq!(s, StatusCode::OK);
     let text = shopper.to_string();
-    for secret in ["difficult", "secret-tag", "notes", "\"tags\"", "refunds"] {
+    for secret in [
+        "difficult",
+        "secret-tag",
+        "notes",
+        "\"tags\"",
+        "refunds",
+        "payment_anomaly",
+        "staff-eyes-only",
+    ] {
         assert!(!text.contains(secret), "{secret} leaks: {text}");
     }
+    assert_eq!(
+        shopper["events"][0]["kind"], "placed",
+        "shopper events stay: {text}"
+    );
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
