@@ -45,7 +45,6 @@ These were also accepted and are optional or lower priority:
 
 These are real concerns or plausible risks. Fixing any of them would redesign behaviour or an API, which this review was not allowed to do.
 
-- Webhook replay idempotency.
 - There is no guard against running the server as a superuser login role. CI relies on superuser.
 - The `crk_relay` role is granted automatically.
 - `smtp://` sends without TLS.
@@ -74,6 +73,7 @@ These are real concerns or plausible risks. Fixing any of them would redesign be
 - **Shoppers see an allow-list of order events.** Storefront order responses (`/customers/me/orders`, checkout, `/carts/{id}/order`) keep only `commercerack_order::SHOPPER_EVENTS` (placed, payment, fulfilled, cancelled); operator entries such as `payment_anomaly` and `refund_required` stay on the admin API.
 - **JWKS refetch runs outside the key-set lock.** A single-flight mutex serialises fetches; the `RwLock` is held only to check and swap, so tokens with a cached key keep verifying while a slow IdP answers (`slow_jwks_refetch_does_not_block_cached_keys`).
 - **`X-Shop-Domain` keeps precedence over `Host`** (native clients such as Godot pick the shop by header; tokens are already shop-bound). Every response carries `Vary: x-shop-domain`, so a shared cache never serves one shop's answer to another.
+- **Zitadel revocation webhook is replay-proof.** `revoked_at` is the webhook's signed `t` (capped at now) and only moves forward (`GREATEST`). Each accepted delivery is stored in `oidc_webhook_events` (migration `20261226100000`) keyed by sha256 of the signed `"<t>.<body>"`, in the same transaction as the revocation; a replay gets 204 and changes nothing. Rows outside the signature window are pruned by the handler. `CRK_OIDC_WEBHOOK_TOLERANCE_SECS=0` is refused at config load and fails closed in `verify_signature` (`replayed_zitadel_event_is_dropped`, `older_zitadel_event_never_moves_revoked_at_back`, `webhook_tolerance_defaults_to_300_and_rejects_zero`).
 
 ## Verification (branch head)
 

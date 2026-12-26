@@ -56,15 +56,10 @@ pub async fn zitadel(
         .unwrap_or_default();
     let now = chrono::Utc::now().timestamp();
     // one target (and signing key) per issuer: the key that verifies names the issuer
-    let Some(issuer) = keys.into_iter().find_map(|(issuer, key)| {
-        commercerack_auth::revoke::verify_signature(
-            sig,
-            &body,
-            key.as_bytes(),
-            now,
-            st.cfg.oidc_webhook_tolerance_secs,
-        )
-        .then_some(issuer)
+    let tolerance = st.cfg.oidc_webhook_tolerance_secs;
+    let Some((issuer, signed_at)) = keys.into_iter().find_map(|(issuer, key)| {
+        commercerack_auth::revoke::verify_signature(sig, &body, key.as_bytes(), now, tolerance)
+            .map(|t| (issuer, t))
     }) else {
         tracing::warn!(target: "audit", event = "oidc.webhook", outcome = "bad_signature");
         return Err(Error::Unauthorized);
@@ -80,13 +75,20 @@ pub async fn zitadel(
     if !revoking {
         return Ok(StatusCode::NO_CONTENT); // subscribed to more than we act on: acknowledge, ignore
     }
-    let n = commercerack_auth::revoke::revoke_subject(
-        &st.pool,
-        &issuer,
-        &ev.aggregate_id,
-        &ev.event_type,
-    )
-    .await?;
+    let signed = commercerack_auth::revoke::SignedEvent {
+        issuer: &issuer,
+        subject: &ev.aggregate_id,
+        event_type: &ev.event_type,
+        signed_at,
+        body: &body,
+    };
+    let Some(n) = commercerack_auth::revoke::revoke_subject(&st.pool, &signed, tolerance).await?
+    else {
+        // already applied: a replayed delivery is acknowledged and changes nothing
+        tracing::warn!(target: "audit", event = "oidc.webhook", outcome = "replay",
+            idp_event = %ev.event_type, idp_subject = %ev.aggregate_id);
+        return Ok(StatusCode::NO_CONTENT);
+    };
     tracing::info!(target: "audit", event = "oidc.revoked", idp_event = %ev.event_type,
         idp_subject = %ev.aggregate_id, sessions_deleted = n);
     Ok(StatusCode::NO_CONTENT)

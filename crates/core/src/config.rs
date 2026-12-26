@@ -61,7 +61,8 @@ pub struct Config {
     pub oidc_webhook_keys: String,
     /// Zitadel Actions v2 target signing key for `POST /webhooks/zitadel` (revocation events); empty → 404.
     pub oidc_webhook_signing_key: String,
-    /// Replay window for that webhook's `ZITADEL-Signature` timestamp, seconds; 0 = off.
+    /// Replay window for that webhook's `ZITADEL-Signature` timestamp, seconds; must be > 0 (each
+    /// accepted delivery is also remembered for this long, so a replay inside it is dropped).
     pub oidc_webhook_tolerance_secs: i64,
     /// Comma-separated Zitadel event types that end a user's shop sessions.
     pub oidc_revoke_events: String,
@@ -123,10 +124,19 @@ impl Config {
                     .to_owned(),
             )));
         }
-        figment::Figment::from(Serialized::defaults(Self::default()))
+        let cfg: Self = figment::Figment::from(Serialized::defaults(Self::default()))
             .merge(Env::prefixed("CRK_"))
             .extract()
-            .map_err(Box::new)
+            .map_err(Box::new)?;
+        if cfg.oidc_webhook_tolerance_secs <= 0 {
+            // review (qwen4 critical 3): without a window a captured signed revocation replays forever
+            return Err(Box::new(figment::Error::from(format!(
+                "CRK_OIDC_WEBHOOK_TOLERANCE_SECS must be > 0 (got {}): it bounds how long a signed \
+                 Zitadel webhook stays valid; the default is 300",
+                cfg.oidc_webhook_tolerance_secs
+            ))));
+        }
+        Ok(cfg)
     }
 }
 
@@ -147,6 +157,28 @@ mod tests {
             assert_eq!(Config::load().expect("env").db_max_connections.get(), 2);
             jail.set_env("CRK_DB_MAX_CONNECTIONS", "0");
             assert!(Config::load().is_err(), "a pool of 0 could never connect");
+            Ok(())
+        });
+    }
+
+    #[test]
+    #[allow(clippy::result_large_err)] // figment::Jail closures return figment::Error
+    fn webhook_tolerance_defaults_to_300_and_rejects_zero() {
+        figment::Jail::expect_with(|jail| {
+            jail.clear_env();
+            assert_eq!(
+                Config::load()
+                    .expect("defaults")
+                    .oidc_webhook_tolerance_secs,
+                300
+            );
+            for off in ["0", "-5"] {
+                jail.set_env("CRK_OIDC_WEBHOOK_TOLERANCE_SECS", off);
+                let e = Config::load()
+                    .expect_err("a replay window is required")
+                    .to_string();
+                assert!(e.contains("CRK_OIDC_WEBHOOK_TOLERANCE_SECS"), "{e}");
+            }
             Ok(())
         });
     }
