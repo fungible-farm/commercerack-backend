@@ -344,7 +344,7 @@ async fn my_orders(
     let mut t = tx(&st, c.shop.id).await?;
     let o = order::list(&mut t, Some(c.customer_id), &q).await?;
     commit(t).await?;
-    Ok(Json(o))
+    Ok(Json(o.into_iter().map(order::Order::for_shopper).collect()))
 }
 
 // ------------------------------------------------------------------ cart + checkout
@@ -523,7 +523,7 @@ async fn checkout(
     let mut t = tx(&st, m.shop.id).await?;
     let o = order::checkout(&mut t, m.shop.id, id, m.customer_id).await?;
     commit(t).await?;
-    Ok((StatusCode::CREATED, Json(o)))
+    Ok((StatusCode::CREATED, Json(o.for_shopper())))
 }
 
 /// Guest order status: the cart id is the capability.
@@ -543,5 +543,5 @@ async fn cart_order(
         .ok_or(Error::NotFound)?;
     let o = order::get(&mut t, oid).await?;
     commit(t).await?;
-    Ok(Json(o))
+    Ok(Json(o.for_shopper()))
 }

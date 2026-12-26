@@ -258,7 +258,7 @@ async fn build(tx: &mut Tx, r: CartRow) -> Result<Cart, Error> {
         r.discount_code_id,
         &lines,
         subtotal,
-        r.email.as_deref(),
+        r.customer_id,
         address.as_ref(),
     )
     .await?;
@@ -331,7 +331,7 @@ async fn applied_discount(
     id: Option<Uuid>,
     lines: &[CartLine],
     subtotal: Money,
-    email: Option<&str>,
+    customer_id: Option<Uuid>,
     address: Option<&Address>,
 ) -> Result<(Vec<AppliedDiscount>, Money), Error> {
     let zero = Money::zero(subtotal.currency);
@@ -350,12 +350,15 @@ async fn applied_discount(
         discount::eligible_subtotal(&d.product_ids, &l)
     };
     let mut res = discount::amount(&d.rule(), base, Utc::now());
-    if res.is_ok()
-        && d.once_per_customer
-        && let Some(e) = email
-        && discount::repo::used_by(tx, d.id, e).await?
-    {
-        res = Err(discount::Ineligible::AlreadyUsed);
+    if res.is_ok() && d.once_per_customer {
+        // owner decision 2026-12-26: keyed on the account, so a guest (changeable email) cannot use it
+        res = match customer_id {
+            None => Err(discount::Ineligible::SignInRequired),
+            Some(c) if discount::repo::used_by_customer(tx, d.id, c).await? => {
+                Err(discount::Ineligible::AlreadyUsed)
+            }
+            Some(_) => res,
+        };
     }
     if res.is_ok()
         && d.once_per_address

@@ -19,7 +19,7 @@ use commercerack_core::Error;
 use jsonwebtoken::jwk::{Jwk, JwkSet};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use serde::Deserialize;
-use tokio::sync::{OnceCell, RwLock};
+use tokio::sync::{Mutex, OnceCell, RwLock};
 
 /// Minimum gap between JWKS refetches triggered by an unknown `kid` (stops token-spray refetch storms).
 const JWKS_MIN_REFRESH: Duration = Duration::from_secs(30);
@@ -158,6 +158,8 @@ pub struct Verifier {
     http: reqwest::Client,
     meta: OnceCell<Discovery>,
     keys: RwLock<Keys>,
+    /// Single-flight JWKS fetch; held across the HTTP call instead of `keys`, so cached keys keep verifying.
+    fetching: Mutex<()>,
     min_refresh: Duration,
     max_age: Duration,
     /// `"sub:<sub>"` → profile, `"tok:<sha256>"` → refused, with the time it was learned.
@@ -199,6 +201,7 @@ impl Verifier {
                 fetched: None,
                 attempted: None,
             }),
+            fetching: Mutex::new(()),
             min_refresh: JWKS_MIN_REFRESH,
             max_age: JWKS_MAX_AGE,
             userinfo_cache: std::sync::Mutex::default(),
@@ -295,12 +298,18 @@ impl Verifier {
         if let Some(k) = self.cached(&*self.keys.read().await, kid)? {
             return Ok(k);
         }
-        let mut keys = self.keys.write().await;
-        // another task may have refreshed while we waited for the lock
-        if let Some(k) = self.cached(&keys, kid)? {
-            return Ok(k);
-        }
-        keys.attempted = Some(Instant::now());
+        // one fetch at a time; `keys` is only locked briefly, so cached keys keep verifying meanwhile
+        let _fetch = self.fetching.lock().await;
+        let attempted = {
+            let mut keys = self.keys.write().await;
+            // another task may have refreshed while we waited
+            if let Some(k) = self.cached(&keys, kid)? {
+                return Ok(k);
+            }
+            let now = Instant::now();
+            keys.attempted = Some(now);
+            now
+        };
         let uri = &self.meta().await?.jwks_uri;
         let set: JwkSet = self
             .http
@@ -312,9 +321,10 @@ impl Verifier {
             .json()
             .await
             .map_err(upstream)?;
+        let mut keys = self.keys.write().await;
         // replaced, not merged: keys absent from the latest set are no longer trusted
         keys.set = set;
-        keys.fetched = keys.attempted;
+        keys.fetched = Some(attempted);
         pick(&keys.set, kid).ok_or(Error::Unauthorized)
     }
 

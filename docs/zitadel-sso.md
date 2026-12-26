@@ -61,11 +61,19 @@ immediately, in every shop:
   sessions of a linked account stay);
 - `oidc_revocations` records the time: Zitadel tokens with `iat` ≤ that time (or no `iat`) are refused as
   bearer and by `/auth/oidc` until they expire. After reactivation a fresh login has a later `iat` and works.
+  The time is the delivery's **signed** `t=` (capped at now), and it only moves forward: an older event that
+  arrives late never shortens a revocation.
+
+Replay: each accepted revoking delivery is remembered in `oidc_webhook_events` by sha256 of the signed message
+`"<t>.<raw body>"` (so a reshaped header does not make it new). Sending the same delivery again is
+acknowledged (204), logged as `outcome = "replay"`, and changes nothing, so a captured webhook cannot end a
+reactivated user's new sessions. Records older than the window (+60 s) are pruned by the webhook itself: the
+signature check refuses those deliveries anyway.
 
 | Env | Default |
 |---|---|
 | `CRK_OIDC_WEBHOOK_SIGNING_KEY` | (off → 404) the target's `signingKey` |
-| `CRK_OIDC_WEBHOOK_TOLERANCE_SECS` | `300` replay window on the signed `t=`; `0` off |
+| `CRK_OIDC_WEBHOOK_TOLERANCE_SECS` | `300` window on the signed `t=`, seconds; must be > 0 (startup refuses `0`) |
 | `CRK_OIDC_REVOKE_EVENTS` | `user.deactivated,user.locked,user.removed,user.token.removed,user.refresh.token.removed,user.human.signed.out` |
 
 Signature: `ZITADEL-Signature: t=<unix>,v1=<hex HMAC-SHA256(key, "<t>.<raw body>")>` (any `v1` may match while
