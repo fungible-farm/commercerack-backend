@@ -47,7 +47,6 @@ These are real concerns or plausible risks. Fixing any of them would redesign be
 
 - A `once_per_customer` discount is keyed on the cart email, which a customer can change.
 - Operator order events are visible to the customer.
-- Race between the payments sweep and dispute handling (high severity; needs a design).
 - The OIDC JWKS refresh is fetched while holding the write lock.
 - `X-Shop-Domain` header precedence over host-based tenant resolution.
 - Webhook replay idempotency.
@@ -72,6 +71,10 @@ These are real concerns or plausible risks. Fixing any of them would redesign be
   - tax province with surrounding whitespace
   - unbounded string lengths
   - country is not checked against ISO
+
+## Owner decisions (2026-12-26)
+
+- **Race between the payments sweep and dispute handling: accepted risk, no code change.** The sweep reads `refund_due_minor - dispute_unapplied_minor`, calls the provider, then records `refund_requested_minor`. A lost dispute that lands between the read and the provider call can refund the shopper a second time. A dispute filed after the refund went out cannot be prevented by the sweep either; Stripe treats it as a dispute on a refunded charge, answered with evidence of the refund. Watch for `auto_refund` events followed by a lost dispute on the same intent.
 
 ## Verification (branch head)
 
