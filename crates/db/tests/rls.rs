@@ -269,3 +269,93 @@ async fn login_bypasses_rls_detects_superuser_and_narrow_roles(pool: PgPool) {
             .expect("drop role");
     }
 }
+
+/// Review issue 9: the relay's cross-tenant outbox policy holds only while acting as crk_relay. Policy roles
+/// match members too, so a login that is a member of crk_relay (as production's is) must see no other shop's
+/// events until it runs `SET ROLE crk_relay`.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn relay_policy_needs_set_role(pool: PgPool) {
+    let (a, b) = (shop(&pool, "shop-a").await, shop(&pool, "shop-b").await);
+    for s in [a, b] {
+        let mut tx = tenant_tx(&pool, s).await.expect("tx");
+        sqlx::query(
+            "INSERT INTO outbox_events (id, shop_id, topic, aggregate_id) \
+             VALUES ($1, $2, 'order.created', $1)",
+        )
+        .bind(new_id())
+        .bind(s)
+        .execute(&mut *tx)
+        .await
+        .expect("event");
+        tx.commit().await.expect("commit");
+    }
+    // roles are cluster-wide: a fresh name per run
+    let login = format!("crk_relay_member_{}", new_id().simple());
+    for sql in [
+        format!("CREATE ROLE {login} LOGIN PASSWORD 'relay-pw'"),
+        format!("GRANT crk_relay TO {login}"),
+        format!("GRANT SELECT ON outbox_events TO {login}"),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&pool)
+            .await
+            .expect("set up login role");
+    }
+    let member = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            pool.connect_options()
+                .as_ref()
+                .clone()
+                .username(&login)
+                .password("relay-pw"),
+        )
+        .await
+        .expect("connect as crk_relay member");
+
+    let count = "SELECT count(*) FROM outbox_events";
+    let mut tx = member.begin().await.expect("tx");
+    let n: i64 = sqlx::query_scalar(count)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("plain count");
+    assert_eq!(n, 0, "membership alone must not apply the relay policy");
+    let n = sqlx::query("UPDATE outbox_events SET dispatched_at = now()")
+        .execute(&mut *tx)
+        .await
+        .expect("plain update")
+        .rows_affected();
+    assert_eq!(n, 0, "membership alone must not mark any shop's events");
+    sqlx::query("SELECT set_config('app.shop_id', $1, true)")
+        .bind(a.to_string())
+        .execute(&mut *tx)
+        .await
+        .expect("tenant");
+    let shops: Vec<uuid::Uuid> = sqlx::query_scalar("SELECT shop_id FROM outbox_events")
+        .fetch_all(&mut *tx)
+        .await
+        .expect("tenant select");
+    assert_eq!(shops, [a], "with a tenant set, only that shop's events");
+    sqlx::query("SET LOCAL ROLE crk_relay")
+        .execute(&mut *tx)
+        .await
+        .expect("set role crk_relay");
+    let n: i64 = sqlx::query_scalar(count)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("relay count");
+    assert_eq!(n, 2, "as crk_relay, every shop's events");
+    drop(tx);
+    member.close().await;
+
+    for sql in [
+        format!("REVOKE SELECT ON outbox_events FROM {login}"),
+        format!("DROP ROLE {login}"),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&pool)
+            .await
+            .expect("drop login role");
+    }
+}

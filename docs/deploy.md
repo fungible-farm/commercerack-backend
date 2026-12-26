@@ -85,9 +85,13 @@ Config = defaults ← `CRK_*` env (figment). Stripe and PayPal vars are **unpref
 ## 3. Postgres
 
 - Compose default `postgres:16` (override `CRK_PG_IMAGE`, e.g. the shared infra `custom-postgres` PG16 image); CI service: see `.github/workflows/rust.yml`. Only extension needed: `citext` (created by migration 1).
-- First migration creates cluster roles `crk_app`, `crk_relay` (NOLOGIN) and grants `crk_app` to the
-  migrating login `WITH SET TRUE` (PG16+ needs it) → that login needs `CREATEROLE` once, or a DBA pre-creates
-  the roles and runs `GRANT crk_app TO <login>`; otherwise migration 1 fails with "must be a member of crk_app".
+- Migrations create cluster roles `crk_app`, `crk_relay`, `crk_platform` (NOLOGIN) and grant `crk_app` (first
+  migration) and `crk_relay` (`20261228100000`) to the migrating login `WITH SET TRUE` (PG16+ needs it: a
+  `CREATEROLE` login that created a role holds it with ADMIN but not SET, and a later plain `GRANT` does not add
+  SET) → that login needs `CREATEROLE` once, or a DBA pre-creates the roles and runs
+  `GRANT crk_app, crk_relay TO <login> WITH SET TRUE`; otherwise the migration fails with "must be a member of …".
+- Membership alone gives the login nothing on the outbox: the relay's cross-tenant policy holds only after
+  `SET ROLE crk_relay` (`current_user = 'crk_relay'`), like `crk_app`'s on `shops`.
 - Login role: owns the schema, **not superuser**, member of `crk_app` and `crk_relay`. Requests do
   `SET LOCAL ROLE crk_app`; RLS is forced on every tenant table (tested by `non_superuser_login_role_serves_admin_and_checkout`).
   `serve`, `worker` and `lambda` check the login (`session_user`) at start and refuse a superuser or `BYPASSRLS` role:
@@ -98,7 +102,7 @@ Config = defaults ← `CRK_*` env (figment). Stripe and PayPal vars are **unpref
   CREATE ROLE commercerack LOGIN PASSWORD '…' CREATEROLE;   -- CREATEROLE: first migration only, then ALTER … NOCREATEROLE
   CREATE DATABASE commercerack OWNER commercerack;
   -- after the first migrate:
-  GRANT crk_app, crk_relay, crk_platform TO commercerack;
+  GRANT crk_app, crk_relay, crk_platform TO commercerack WITH SET TRUE;   -- PG15: drop WITH SET TRUE
   ```
 - `lambda` and `mail` never migrate, so give them a login that owns nothing; `migrate`, `bootstrap` and `mail-from`
   keep the owner's. On Neon this is a must: roles made by its console or API have `BYPASSRLS`, and are refused.
