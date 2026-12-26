@@ -42,9 +42,17 @@ pub fn map_err(e: sqlx::Error) -> Error {
     match &e {
         sqlx::Error::RowNotFound => Error::NotFound,
         sqlx::Error::Database(d) => match d.code().as_deref() {
-            Some("23505") => Error::conflict(d.constraint().unwrap_or("unique").to_owned()),
+            Some("23505") => {
+                tracing::debug!(constraint = ?d.constraint(), "unique violation");
+                // only a fixed, human message per known constraint; never the constraint name itself
+                Error::conflict(match d.constraint() {
+                    Some("variants_shop_sku") => "another product has this SKU",
+                    _ => "already exists",
+                })
+            }
             Some("23503") => {
-                Error::invalid(format!("reference: {}", d.constraint().unwrap_or("fk")))
+                tracing::debug!(constraint = ?d.constraint(), "fk violation");
+                Error::invalid("invalid reference")
             }
             // 🚩 never echo d.message(): it carries table/column/constraint names
             Some("23514" | "22P02" | "23502" | "22003") => {

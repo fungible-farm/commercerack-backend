@@ -233,7 +233,10 @@ async fn debit_gift_cards(
 ) -> Result<(i64, String), Error> {
     let mut taken = 0i64;
     let mut refs = Vec::new();
-    for g in cards.iter().filter(|g| g.amount.amount_minor > 0) {
+    // Redeem in id order so concurrent checkouts lock in the same order.
+    let mut ordered: Vec<_> = cards.iter().filter(|g| g.amount.amount_minor > 0).collect();
+    ordered.sort_unstable_by_key(|g| g.id);
+    for g in ordered {
         // > 0: `redeem` takes min(want, balance) from a usable card, whose balance is positive
         let t = giftcard::repo::redeem(tx, shop_id, g.id, order_id, g.amount.amount_minor).await?;
         taken = taken.saturating_add(t);
@@ -685,8 +688,9 @@ pub async fn amount_due(tx: &mut Tx, id: Uuid) -> Result<Option<Money>, Error> {
     let (status, fin, cur, total, paid) = r.ok_or(Error::NotFound)?;
     let payable =
         status == "open" && matches!(fin.as_str(), "pending" | "authorized" | "partially_paid");
+    let currency = parse_currency(&cur)?;
     Ok(payable
-        .then(|| Money::new(total - paid, parse_currency(&cur).unwrap_or(Currency::USD)))
+        .then(|| Money::new(total - paid, currency))
         .filter(|m| m.amount_minor > 0))
 }
 
@@ -699,8 +703,19 @@ pub async fn record_payment(
     ev: PaymentEvent,
     reference: &str,
 ) -> Result<Outcome, Error> {
-    let (_, _, fin) = lock(tx, id).await?;
-    let out = state::apply(fin, ev);
+    let (status, _, fin) = lock(tx, id).await?;
+    // A cancelled order never takes more money: a late capture/authorization is rejected (the
+    // payments sweep flags it for refund). Refunded/Voided/Failed still go through the state
+    // machine — cancel() records a gift-card Refunded before it sets status.
+    let out = if status == "cancelled"
+        && matches!(
+            ev,
+            PaymentEvent::Captured { .. } | PaymentEvent::Authorized { .. }
+        ) {
+        Outcome::Rejected
+    } else {
+        state::apply(fin, ev)
+    };
     if let Outcome::Applied(f) = out {
         sqlx::query("UPDATE orders SET financial_status = $2, paid_minor = $3, refunded_minor = $4 WHERE id = $1")
             .bind(id)

@@ -1,0 +1,87 @@
+# qwen4 review triage (main @ 7155b4a)
+
+The review ran on 2026-12-25 using the pi coding agent 0.73.1 with the fleet model `qwen4-35b-a3b`, served by llama-swap at `https://shinydgx.tail66c8ec.ts.net:5172/v1`. It ran two passes over every crate in `crates/*`:
+
+- [qwen4-ponytail.md](qwen4-ponytail.md) looked for over-engineering. Installing the `pi-ponytail` skill was blocked in the review environment, so this pass used an equivalent inline "make it boring" prompt.
+- [qwen4-critical.md](qwen4-critical.md) looked for correctness and security issues. The first pass on `jobs` timed out after 30 minutes and returned nothing for `api` and `server`. Narrower re-runs of those three are in [qwen4-critical-rerun.md](qwen4-critical-rerun.md).
+
+I checked every finding against the code by hand. Fixes were applied by qwen4 (pi `edit` tool) and reviewed diff by diff. The rules were no new features, no API or schema redesign, and no deleted or weakened tests.
+
+## Accepted and fixed
+
+| Commit | Area | Finding |
+| --- | --- | --- |
+| a4ab5b0 | db | `map_err` echoed Postgres constraint names to clients on 23505 and 23503, which leaked schema details. The message is now generic, and the constraint name is logged at debug level only. Many crates reported this. |
+| 21b9aa7 | order | `record_payment` applied `Captured` and `Authorized` events to cancelled orders. A late capture marked a cancelled order as paid, and the ledger did not flag a refund. Those events are now `Rejected` on cancelled orders, so the existing `flag_refund` path runs. |
+| 04b3228 | catalog | `delete_variant`: two concurrent deletes could both pass the at-least-one-variant guard. |
+| 04b3228 | catalog | `add_variant`: two concurrent adds of the same option combination could both insert. Both are fixed by locking the product row with `FOR UPDATE`. |
+| 04b3228 | catalog | `VariantInput.inventory_quantity` accepted negative values. It is now validated with `min = 0`. |
+| (see log) | inventory | `set_available`: unchecked `available - cur` i32 overflow on staff input → `checked_sub`, 400 on overflow. |
+| (see log) | order | `debit_gift_cards` redeemed in cart order under per-card `FOR UPDATE` → deadlock between checkouts sharing cards. Now redeems in gift-card id order. |
+| (see log) | auth | `revoke.rs` `verify_signature`: `(now - ts).abs()` overflowed on attacker `ts` (e.g. `i64::MIN`) → `abs_diff` in u64. |
+| (see log) | order | `amount_due`: `unwrap_or(Currency::USD)` silently charged an unparseable currency as USD → error propagated. |
+
+The four fixes above were delayed while the qwen4 endpoint hung (llama-swap reported ready but completions returned 0 bytes). Once it recovered, qwen4 applied them and I reviewed each diff.
+
+## Accepted, not yet applied
+
+These were also accepted and are optional or lower priority:
+
+- Ponytail cleanups, each to be confirmed with a build:
+  - Remove unused dependencies.
+  - Remove the duplicate doc sentence in `auth/oidc.rs`.
+  - Remove the dead shipping `get_rate`.
+  - Fix the stale shard comment in `.github/workflows/rust.yml`.
+- **cart `mark_completed`**: add an `AND status = 'open'` guard and check rows affected. The bug is latent; the fix is cheap.
+- **events `relay_drain` policy**: it applies through login-role membership. A new migration should restrict it to `current_user = 'crk_relay'`, the same `current_user` pattern the project already uses for `crk_app`.
+
+## Rejected (finding is wrong)
+
+- **payments: "UnknownIntent commits the transaction on drop".** sqlx rolls back a `Transaction` that is dropped without a commit.
+- **order preflight misses deleted variants.** `cart_lines.variant_id` is `ON DELETE CASCADE`, so the lines are removed with the variant.
+- **customer list has an unbounded limit.** `customer::list` already clamps the limit to 1..=250.
+
+## Deferred to the owner (design, API or behaviour change)
+
+These are real concerns or plausible risks. Fixing any of them would redesign behaviour or an API, which this review was not allowed to do.
+
+- A `once_per_customer` discount is keyed on the cart email, which a customer can change.
+- Operator order events are visible to the customer.
+- Race between the payments sweep and dispute handling (high severity; needs a design).
+- The OIDC JWKS refresh is fetched while holding the write lock.
+- `X-Shop-Domain` header precedence over host-based tenant resolution.
+- Webhook replay idempotency.
+- There is no guard against running the server as a superuser login role. CI relies on superuser.
+- The `crk_relay` role is granted automatically.
+- `smtp://` sends without TLS.
+- `--owner-password` is passed in argv.
+- The staff role's write RBAC does not match for `set_inventory`, `adjust` and `fulfill`.
+- Bootstrap is not atomic.
+- Logout does not revoke the IdP token.
+- The rate-limit bucket key is wrong behind a reverse proxy.
+- Media: durable delete, a decode concurrency limit, and orphaned thumbnails.
+- Ponytail refactors that would delete or weaken tests, or change config or API. These include:
+  - `variants::generate` and its proptest
+  - `backfill_once_keys`
+  - the duration parser
+  - merging `Rule` types
+  - changing `unwrap_or` to `expect`
+  - dropping columns
+  - visibility trims
+- Low-severity validation gaps:
+  - tax province with surrounding whitespace
+  - unbounded string lengths
+  - country is not checked against ISO
+
+## Verification (branch head)
+
+These commands use a local PostgreSQL 17:
+
+```
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+DATABASE_URL=postgres://postgres@127.0.0.1:55433/postgres cargo test --workspace -- --ignored
+```
+
+The result is EXIT 0: 219 tests passed and 0 failed. This includes the 84 DB tests, which the first run ignores and the `--ignored` run executes. The count is the same as the `main` baseline.

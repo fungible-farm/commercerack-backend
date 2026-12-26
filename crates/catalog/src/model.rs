@@ -107,6 +107,7 @@ pub struct VariantInput {
     pub options: Vec<String>,
     /// Initial stock at the default location.
     #[serde(default)]
+    #[validate(range(min = 0))]
     pub inventory_quantity: i32,
     #[serde(default = "yes")]
     pub track_inventory: bool,
