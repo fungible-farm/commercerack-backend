@@ -38,7 +38,7 @@ const FUEL: u64 = 50_000;
 pub enum RenderError {
     #[error("template: {0}")]
     Template(#[from] minijinja::Error),
-    #[error("payload has no recipient email")]
+    #[error("order has no recipient email")]
     NoRecipient,
 }
 
@@ -83,9 +83,9 @@ const TEMPLATES: &[(&str, &str)] = &[
 #[must_use]
 pub fn template_for(topic: Topic) -> Option<&'static str> {
     match topic {
-        Topic::OrderCreated => Some("order_confirmation"),
+        Topic::OrderCreated | Topic::ResendConfirmation => Some("order_confirmation"),
         Topic::OrderPaid => Some("payment_received"),
-        Topic::OrderFulfilled => Some("shipped"),
+        Topic::OrderFulfilled | Topic::ResendShipped => Some("shipped"),
         Topic::OrderCancelled | Topic::PaymentAnomaly => None,
     }
 }
@@ -112,7 +112,7 @@ fn env() -> Result<Environment<'static>, minijinja::Error> {
     Ok(env)
 }
 
-/// Tracking number from the latest `fulfilled` timeline entry of an Order payload.
+/// Tracking number from the latest `fulfilled` timeline entry of an order.
 fn tracking(order: &Value) -> Option<String> {
     order["events"]
         .as_array()?
@@ -163,7 +163,7 @@ fn own(source: &str, ctx: &J) -> Result<String, minijinja::Error> {
     env.render_str(source, ctx)
 }
 
-/// Render the customer email for an outbox event whose payload is an `Order`. `Ok(None)`: topic sends nothing.
+/// Render the customer email for an outbox event about `order` (a serialised `Order`). `Ok(None)`: topic sends nothing.
 pub fn render(topic: Topic, shop_name: &str, order: &Value) -> Result<Option<Email>, RenderError> {
     render_with(topic, shop_name, order, None)
 }

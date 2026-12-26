@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 
 use anyhow::Context;
 use aws_sdk_ssm::Client;
-use aws_smithy_http_client::tls::{Provider, rustls_provider::CryptoMode};
 
 const PREFIX: &str = "ssm:";
 /// `GetParameters` limit.
@@ -60,10 +59,7 @@ pub async fn resolve_ssm_references() -> anyhow::Result<()> {
     if refs.is_empty() {
         return Ok(());
     }
-    let https = aws_smithy_http_client::Builder::new()
-        .tls_provider(Provider::Rustls(CryptoMode::Ring))
-        .build_https();
-    let aws = aws_config::from_env().http_client(https).load().await;
+    let aws = crate::aws(None).await;
     let values = fetch(&Client::new(&aws), &refs).await?;
     let mut me = std::process::Command::new(std::env::current_exe()?);
     me.args(std::env::args_os().skip(1)).envs(values);

@@ -3,7 +3,7 @@
 #   just -f <infra>/pods/postgres/justfile build   # builds local image `custom-postgres`
 #   CRK_PG_IMAGE=custom-postgres just up
 # (plain postgres:16 is the default so CI/new clones work without the infra repo; no migration needs extensions beyond citext.)
-# Also: worker + Mailpit (SMTP :1025, UI http://localhost:8025). `just demo-shop` bootstraps a shop on domain localhost.
+# Also: the worker. No email is sent here: order events only show in its log. `just demo-shop` bootstraps a shop on domain localhost.
 services:
   db:
     image: ${CRK_PG_IMAGE:-postgres:16}
@@ -35,7 +35,7 @@ services:
     ports: ["127.0.0.1:8080:8080"]
     depends_on:
       db: {condition: service_healthy}
-  # outbox relay + email jobs (apalis on Postgres); mail lands in Mailpit
+  # outbox relay + sweeps; without CRK_EVENT_BUS the events are only logged
   worker:
     build: .
     command: ["worker"]
@@ -43,14 +43,8 @@ services:
       CRK_DATABASE_URL: postgres://postgres:${PGPASSWORD:-commercerack}@db:5432/commercerack
       # dev only: the compose login is the postgres superuser, which serve/worker otherwise refuse
       CRK_ALLOW_SUPERUSER_DB: "1"
-      CRK_SMTP_URL: smtp://mailpit:1025
-      CRK_MAIL_FROM: ${CRK_MAIL_FROM:-orders@localhost}
     depends_on:
       db: {condition: service_healthy}
-      mailpit: {condition: service_started}
-  mailpit:
-    image: axllent/mailpit:latest
-    ports: ["127.0.0.1:8025:8025", "127.0.0.1:1025:1025"]
   # optional S3-compatible media store: `docker compose --profile s3 up -d`
   minio:
     image: minio/minio:latest

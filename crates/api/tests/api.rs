@@ -4122,7 +4122,7 @@ async fn ships_part_then_the_rest(pool: PgPool) {
     assert_eq!(s, StatusCode::OK, "{r}");
     assert_eq!(
         t.outbox(id).await.last().map(String::as_str),
-        Some("order.fulfilled")
+        Some("email.shipped")
     );
     let (s, r) = t
         .desk(
@@ -4136,7 +4136,7 @@ async fn ships_part_then_the_rest(pool: PgPool) {
     assert_eq!(s, StatusCode::OK, "{r}");
     assert_eq!(
         t.outbox(id).await.last().map(String::as_str),
-        Some("order.created")
+        Some("email.order_confirmation")
     );
 }
 
@@ -5991,14 +5991,8 @@ async fn rows_naming_ada(su: &PgPool) -> Vec<String> {
     .expect("tables");
     let mut found = vec![];
     for t in tables {
-        // the queue keeps its payload as bytes
-        let row = if t == "apalis.jobs" {
-            "convert_from(x.job, 'UTF8')"
-        } else {
-            "x::text"
-        };
         let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT count(*) FROM {t} x WHERE {row} ~* 'ada@x|lovelace|analytical|adaptable'"
+            "SELECT count(*) FROM {t} x WHERE x::text ~* 'ada@x|lovelace|analytical|adaptable'"
         )))
         .fetch_one(su)
         .await
@@ -6015,14 +6009,6 @@ async fn rows_naming_ada(su: &PgPool) -> Vec<String> {
 async fn customer_is_erased(t: &T, su: &PgPool, tok: &str, variant: &str) {
     const OK: StatusCode = StatusCode::OK;
     const NEW: StatusCode = StatusCode::CREATED;
-    commercerack_jobs::setup(su).await.expect("queue");
-    // in production one login role runs both the worker and the API
-    for sql in [
-        "GRANT USAGE ON SCHEMA apalis TO PUBLIC",
-        "GRANT SELECT, DELETE ON apalis.jobs TO PUBLIC",
-    ] {
-        sqlx::query(sql).execute(su).await.expect("grant");
-    }
     let login = json!({"email": "ada@x.test", "password": "ada-password-123", "first_name": "Ada", "last_name": "Lovelace"});
     let (s, v) = t
         .call(
@@ -6096,12 +6082,10 @@ async fn customer_is_erased(t: &T, su: &PgPool, tok: &str, variant: &str) {
         .adm(tok, StatusCode::CONFLICT, "DELETE", &page, None)
         .await;
     assert!(why.to_string().contains("open orders first: 1"), "{why}");
-    commercerack_jobs::relay_once(su, 100).await.expect("relay"); // some copies sit in the mail queue …
     t.adm(tok, OK, "POST", &format!("{at}/fulfill"), Some(json!({})))
-        .await; // … and some in the outbox
+        .await;
     let before = rows_naming_ada(su).await;
     for table in [
-        "apalis.jobs",
         "public.carts",
         "public.customer_addresses",
         "public.customer_notes",
@@ -6110,11 +6094,14 @@ async fn customer_is_erased(t: &T, su: &PgPool, tok: &str, variant: &str) {
         "public.order_addresses",
         "public.order_notes",
         "public.orders",
-        "public.outbox_events",
         "public.refunds",
     ] {
         assert!(before.iter().any(|t| t == table), "{table} in {before:?}");
     }
+    assert!(
+        !before.iter().any(|t| t == "public.outbox_events"),
+        "ids only"
+    );
     let count = async |sql: &'static str| -> i64 {
         sqlx::query_scalar(sql).fetch_one(su).await.expect("count")
     };
@@ -6131,10 +6118,8 @@ async fn customer_is_erased(t: &T, su: &PgPool, tok: &str, variant: &str) {
     let guest_orders: Vec<String> = [
         "public.orders",
         "public.order_addresses",
-        "public.outbox_events",
         "public.carts",
         "public.customers",
-        "apalis.jobs",
     ]
     .map(str::to_owned)
     .into();
@@ -6182,11 +6167,7 @@ async fn erasing_a_customer_keeps_their_order_totals(pool: PgPool) {
     customer_is_erased(&t, &t.pool, &tok, &variant).await;
     assert_eq!(rows_naming_ada(&t.pool).await, Vec::<String>::new());
 
-    // no orders and no mail queue: still erased
-    sqlx::query("DROP SCHEMA apalis CASCADE")
-        .execute(&t.pool)
-        .await
-        .expect("drop");
+    // no orders: still erased
     let bo = Some(json!({"email": "bo@x.test"}));
     let bo = t
         .adm(&tok, StatusCode::CREATED, "POST", "/customers", bo)

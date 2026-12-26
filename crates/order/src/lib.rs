@@ -318,7 +318,7 @@ async fn preflight(
 /// Load the order and append it to the outbox under `topic` (same tx as the change).
 async fn emit(tx: &mut Tx, shop_id: Uuid, topic: Topic, id: Uuid) -> Result<Order, Error> {
     let o = get(tx, id).await?;
-    events::publish(tx, shop_id, topic, id, &o).await?;
+    events::publish(tx, shop_id, topic, id).await?;
     Ok(o)
 }
 

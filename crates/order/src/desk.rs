@@ -411,11 +411,11 @@ pub async fn resend(
         return Err(Error::conflict("this customer's data was erased"));
     }
     let topic = match email {
-        OrderEmail::Confirmation => Topic::OrderCreated,
+        OrderEmail::Confirmation => Topic::ResendConfirmation,
         OrderEmail::Shipped if fulfillment == "unfulfilled" => {
             return Err(Error::conflict("nothing has shipped yet"));
         }
-        OrderEmail::Shipped => Topic::OrderFulfilled,
+        OrderEmail::Shipped => Topic::ResendShipped,
     };
     crate::event(
         tx,

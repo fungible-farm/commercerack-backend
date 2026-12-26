@@ -1,9 +1,12 @@
 //! commercerack-events: transactional outbox.
 //!
 //! `publish` inserts into `outbox_events` inside the caller's `tenant_tx`, so an event exists iff the
-//! state change committed. `drain` (relay only) claims undispatched rows across tenants with
-//! `FOR UPDATE SKIP LOCKED` as role `crk_relay` and marks them dispatched in the caller's tx: the caller
-//! enqueues the work in the same tx, so a crash before commit re-delivers (at-least-once).
+//! state change committed. A row holds ids only, never customer data: consumers load the order themselves in
+//! a `tenant_tx` of the event's shop.
+//!
+//! The relay `claim`s undispatched rows across tenants with `FOR UPDATE SKIP LOCKED` as role `crk_relay`,
+//! sends them on, and `mark_dispatched`s the accepted ones in the same tx: a crash before commit sends them
+//! again (at-least-once).
 
 use chrono::{DateTime, Utc};
 use commercerack_core::{Error, new_id};
@@ -26,15 +29,24 @@ pub enum Topic {
     /// over-payment): operator attention, no customer email.
     #[serde(rename = "payment.anomaly")]
     PaymentAnomaly,
+    /// Staff asked for the confirmation email again. Its own topic, so that webhooks and reports do not see
+    /// a second order.
+    #[serde(rename = "email.order_confirmation")]
+    ResendConfirmation,
+    /// Staff asked for the shipping email again.
+    #[serde(rename = "email.shipped")]
+    ResendShipped,
 }
 
 impl Topic {
-    pub const ALL: [Topic; 5] = [
+    pub const ALL: [Topic; 7] = [
         Topic::OrderCreated,
         Topic::OrderPaid,
         Topic::OrderFulfilled,
         Topic::OrderCancelled,
         Topic::PaymentAnomaly,
+        Topic::ResendConfirmation,
+        Topic::ResendShipped,
     ];
 
     #[must_use]
@@ -45,6 +57,8 @@ impl Topic {
             Topic::OrderFulfilled => "order.fulfilled",
             Topic::OrderCancelled => "order.cancelled",
             Topic::PaymentAnomaly => "payment.anomaly",
+            Topic::ResendConfirmation => "email.order_confirmation",
+            Topic::ResendShipped => "email.shipped",
         }
     }
 
@@ -60,63 +74,73 @@ pub struct OutboxEvent {
     pub id: Uuid,
     pub shop_id: Uuid,
     pub topic: String,
+    /// The order.
     pub aggregate_id: Uuid,
-    pub payload: serde_json::Value,
     pub created_at: DateTime<Utc>,
 }
 
 /// Append an event in the caller's tenant tx (RLS checks `shop_id`).
-pub async fn publish<P: Serialize + ?Sized>(
+pub async fn publish(
     tx: &mut Tx,
     shop_id: Uuid,
     topic: Topic,
     aggregate_id: Uuid,
-    payload: &P,
 ) -> Result<Uuid, Error> {
     let id = new_id();
-    let payload = serde_json::to_value(payload).map_err(|e| Error::Internal(e.to_string()))?;
     sqlx::query(
-        "INSERT INTO outbox_events (id, shop_id, topic, aggregate_id, payload) VALUES ($1, $2, $3, $4, $5)",
+        "INSERT INTO outbox_events (id, shop_id, topic, aggregate_id) VALUES ($1, $2, $3, $4)",
     )
     .bind(id)
     .bind(shop_id)
     .bind(topic.as_str())
     .bind(aggregate_id)
-    .bind(payload)
     .execute(&mut **tx)
     .await
     .db()?;
     Ok(id)
 }
 
-/// Relay: claim up to `limit` undispatched events (all tenants, oldest first), mark them dispatched.
-/// Concurrent relays get disjoint batches (SKIP LOCKED). Role is reset afterwards so the caller can
-/// enqueue in the same tx. Run on a plain (non-tenant) tx; the login role must be a member of crk_relay.
-pub async fn drain(tx: &mut Tx, limit: i64) -> Result<Vec<OutboxEvent>, Error> {
-    sqlx::query("SET LOCAL ROLE crk_relay")
-        .execute(&mut **tx)
-        .await
-        .db()?;
-    let rows: Vec<OutboxEvent> = sqlx::query_as(
-        "UPDATE outbox_events o SET dispatched_at = now() FROM ( \
-           SELECT id FROM outbox_events WHERE dispatched_at IS NULL ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED \
-         ) c WHERE o.id = c.id \
-         RETURNING o.id, o.shop_id, o.topic, o.aggregate_id, o.payload, o.created_at",
+/// Relay: lock up to `limit` undispatched events (all tenants, oldest first) until the tx ends.
+/// Concurrent relays get disjoint batches (SKIP LOCKED). Run on a plain (non-tenant) tx; the login role must
+/// be a member of crk_relay.
+pub async fn claim(tx: &mut Tx, limit: i64) -> Result<Vec<OutboxEvent>, Error> {
+    relay_role(tx).await?;
+    let rows = sqlx::query_as(
+        "SELECT id, shop_id, topic, aggregate_id, created_at FROM outbox_events \
+         WHERE dispatched_at IS NULL ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED",
     )
     .bind(limit)
     .fetch_all(&mut **tx)
     .await
     .db()?;
     sqlx::query("RESET ROLE").execute(&mut **tx).await.db()?;
-    let mut rows = rows;
-    rows.sort_by_key(|e| e.id); // RETURNING order is unspecified
     Ok(rows)
+}
+
+/// Relay: record that `ids`, claimed in this tx, were sent on.
+pub async fn mark_dispatched(tx: &mut Tx, ids: &[Uuid]) -> Result<(), Error> {
+    relay_role(tx).await?;
+    sqlx::query("UPDATE outbox_events SET dispatched_at = now() WHERE id = ANY($1)")
+        .bind(ids)
+        .execute(&mut **tx)
+        .await
+        .db()?;
+    sqlx::query("RESET ROLE").execute(&mut **tx).await.db()?;
+    Ok(())
+}
+
+async fn relay_role(tx: &mut Tx) -> Result<(), Error> {
+    sqlx::query("SET LOCAL ROLE crk_relay")
+        .execute(&mut **tx)
+        .await
+        .db()?;
+    Ok(())
 }
 
 /// Events for one aggregate in the caller's tenant tx (admin timeline / tests).
 pub async fn for_aggregate(tx: &mut Tx, aggregate_id: Uuid) -> Result<Vec<OutboxEvent>, Error> {
     sqlx::query_as(
-        "SELECT id, shop_id, topic, aggregate_id, payload, created_at FROM outbox_events \
+        "SELECT id, shop_id, topic, aggregate_id, created_at FROM outbox_events \
          WHERE aggregate_id = $1 ORDER BY id",
     )
     .bind(aggregate_id)

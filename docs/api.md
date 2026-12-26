@@ -21,9 +21,9 @@ Headless Shopify-alternative backend on Postgres.
 | order | checkout → order snapshot, cancel, fulfill |
 | payments | Stripe PaymentIntents (card, Apple Pay, Google Pay), signed webhooks → `order::record_payment` (`docs/payments.md`) |
 | media | upload checks (magic bytes vs declared type, size), bounded thumbnails (`image`), object_store (fs / S3 / memory) |
-| events | transactional outbox (`outbox_events`): `publish` in the state-change tx, relay `drain` (SKIP LOCKED) |
-| notify | minijinja email templates per topic + lettre transports (SMTP / file / stub) |
-| jobs | outbox relay → apalis-postgres queue `crk.notify` → email worker; unpaid-order expiry + Stripe reconciliation sweeps |
+| events | transactional outbox (`outbox_events`): `publish` in the state-change tx, relay `claim` + `mark_dispatched` (SKIP LOCKED) |
+| notify | minijinja email templates per topic, sent through Amazon SES (one tenant per shop) |
+| jobs | outbox relay → EventBridge; email of one event (`mail::deliver`); unpaid-order expiry + Stripe reconciliation sweeps |
 | api | axum routers + utoipa OpenAPI |
 | server | `commercerack serve | worker | migrate | bootstrap [--if-missing] | openapi` |
 
@@ -166,10 +166,9 @@ shops with no rates ship free. Cart JSON adds `weight_g`, `shipping_rate`, `tax_
 | `DELETE /customers/{id}` | admin | erases their personal data; 409 while an order is open and not fully shipped |
 
 Erasing (`crates/customer/src/erase.rs`) keeps each order's number, lines, amounts, dates, country and region. It removes
-the account, sessions, addresses, notes, carts, once-per-customer discount keys, and the copies in the outbox and the mail
-queue. ⚠️ It cannot reach database backups, emails already sent, logs, unparsed Stripe events or the payment provider's own
-records. A registered customer and a guest with the same email are two records: erase both. The API's login role needs
-`USAGE` on schema `apalis` and `SELECT, DELETE` on `apalis.jobs` (it has them when it also runs the worker).
+the account, sessions, addresses, notes, carts, and once-per-customer discount keys. The
+outbox and the events on the bus hold ids only, so there is nothing to erase there. ⚠️ It cannot reach database backups, emails already sent, logs, unparsed Stripe events or the payment provider's own
+records. A registered customer and a guest with the same email are two records: erase both.
 
 ### Reports (admin)
 
@@ -301,21 +300,48 @@ Financial states: `pending → authorized → partially_paid → paid → partia
 ### Events + email
 
 Order checkout / payment-to-`paid` / fulfill / cancel each append one row to `outbox_events`
-(`order.created|paid|fulfilled|cancelled`, payload = the Order JSON) **in the same tx**, so an event exists
-iff the change committed. `commercerack worker` relays them (role `crk_relay`, the only cross-tenant policy,
-`FOR UPDATE SKIP LOCKED`) into apalis' Postgres queue in the same tx (idempotency key = event id), and the
-apalis worker renders + sends: created → order confirmation, paid → payment received, fulfilled → shipped
-(with tracking). Delivery is at-least-once; `Message-ID: <event id@commercerack>`.
-Config: `CRK_SMTP_URL` (`smtp://localhost:1025`, `smtps://…`, `file:///dir`, `stub:`), `CRK_MAIL_FROM`,
-`CRK_WORKER_POLL_MS`, `CRK_ORDER_PENDING_TTL`. The login role must be a member of `crk_app`, `crk_relay` and `crk_platform` (a superuser in dev needs `CRK_ALLOW_SUPERUSER_DB=1`).
+(`order.created|paid|fulfilled|cancelled`) **in the same tx**, so an event exists iff the change committed.
+🚩 A row holds ids only (shop, topic, order), never customer data: consumers load the order themselves.
+
+```mermaid
+flowchart LR
+  tx[order tx] --> outbox[(outbox_events<br/>ids only)]
+  outbox -->|relay: worker pass| bus{{EventBridge}}
+  bus --> q[SQS] --> mail[commercerack mail] -->|SES v2, tenant crk-shop id| customer
+  mail -.->|loads order, shop tenant tx| pg[(Postgres)]
+  bus --> hooks[merchant webhooks]
+  bus --> s3[(S3 reporting feed)]
+```
+
+The relay (`commercerack worker`, role `crk_relay`, the only cross-tenant policy, `FOR UPDATE SKIP LOCKED`) sends to
+the bus `CRK_EVENT_BUS`: `source` = `commercerack`, `detail-type` = topic, and
+
+```json
+{"event_id": "…", "shop_id": "…", "topic": "order.paid", "order_id": "…", "occurred_at": "2026-12-26T13:00:00Z"}
+```
+
+An event the bus refuses stays in the outbox. Delivery is at-least-once: consumers drop an `event_id` they have
+seen. Without `CRK_EVENT_BUS` events are only logged and no email goes out.
+
+`commercerack mail` sends created → order confirmation, paid → payment received, fulfilled → shipped (with that
+parcel's tracking). It reads the event back from the outbox in the shop's tenant tx, so a forged or foreign event
+sends nothing, and marks it (`emailed_at`) in the tx that sends, so a repeated event sends once. Each message
+carries the tags `event_id` and `topic`. Staff resending an email publish `email.order_confirmation` or
+`email.shipped`, so webhooks and reports see no second order.
+
+The shop's own wording (`/email-templates`) is used first, the built-in one when it is missing or fails. The sender is
+`shops.mail_from`, set by the operator (`commercerack mail-from`); a shop without one sends no email. Answers go to the
+shop's contact address (`Reply-To`); handling them is not this server's job.
+
 The worker purges expired sessions every 15 min.
 `commercerack worker --once` does one bounded pass of all of this and exits (cron, AWS Lambda: `docs/deploy.md`).
 The worker also runs the unpaid-order expiry sweep and, with Stripe or PayPal configured, the payments sweep (cancel intents
-of cancelled orders, refund captures an order did not take; `docs/payments.md`).
-apalis keeps its own schema `apalis` (created by the worker; separate from `crates/db/migrations`).
+of cancelled orders, refund captures an order did not take; `docs/payments.md`). `CRK_WORKER_POLL_MS`,
+`CRK_ORDER_PENDING_TTL`. The login role must be a member of `crk_app`, `crk_relay` and `crk_platform` (a superuser in
+dev needs `CRK_ALLOW_SUPERUSER_DB=1`).
 
-Demo: `just up` (API + worker + Mailpit) → `CRK_OWNER_PASSWORD=… just demo-shop` → place an order →
-open http://localhost:8025. Without Docker: `just mailpit` (or `CRK_SMTP_URL=file:///tmp/mail`), `just serve`, `just worker`.
+Demo: `just up` (API + worker) → `CRK_OWNER_PASSWORD=… just demo-shop` → place an order → `docker compose logs worker`
+shows its events. See an email without sending: `POST /admin/api/v1/email-templates/{name}/preview`.
 
 ## Run
 
@@ -333,5 +359,5 @@ just openapi                            # openapi.json for frontend client gener
 ## Not yet (see plan §3/§7)
 
 Automatic/BOGO discounts, stacking, gift card purchase as a product, claiming guest orders after email verification (SSO done; password accounts still unverified),
-a shared (cross-replica) rate limiter, carrier-calculated rates + handling fees, tax-inclusive pricing/exemptions, partial fulfillments + refunds tables, media reorder/alt edit + orphan sweep, search ranking/facets, outgoing webhooks (outbox is in place),
+a shared (cross-replica) rate limiter, carrier-calculated rates + handling fees, tax-inclusive pricing/exemptions, partial fulfillments + refunds tables, media reorder/alt edit + orphan sweep, search ranking/facets, self-service outgoing webhooks (an operator adds them as EventBridge rules),
 cancellation email, mail retry backoff, creating staff users outside Entra.
