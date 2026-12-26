@@ -264,12 +264,25 @@ pub async fn delete(tx: &mut Tx, id: Uuid) -> Result<(), Error> {
 }
 
 /// Has `email` already redeemed this once-per-customer code?
+/// Guest-era once keys (canonical email); kept for `backfill_once_keys`. Checkout uses `used_by_customer`.
 pub async fn used_by(tx: &mut Tx, id: Uuid, email: &str) -> Result<bool, Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM discount_redemptions WHERE discount_id = $1 AND once_key = $2::citext)",
     )
     .bind(id)
     .bind(crate::email_key(email))
+    .fetch_one(&mut **tx)
+    .await
+    .db()
+}
+
+/// Once-per-customer: has this signed-in customer already redeemed the code?
+pub async fn used_by_customer(tx: &mut Tx, id: Uuid, customer_id: Uuid) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM discount_redemptions WHERE discount_id = $1 AND once_key = $2::citext)",
+    )
+    .bind(id)
+    .bind(crate::customer_key(customer_id))
     .fetch_one(&mut **tx)
     .await
     .db()
@@ -305,7 +318,7 @@ pub async fn redeem(
     shop_id: Uuid,
     id: Uuid,
     order_id: Uuid,
-    email: &str,
+    customer_id: Option<Uuid>,
     address: &commercerack_core::Address,
     amount_minor: i64,
 ) -> Result<(), Error> {
@@ -326,6 +339,11 @@ pub async fn redeem(
             .unwrap_or(Ineligible::UsageLimitReached);
         return Err(Error::conflict(why.to_string()));
     };
+    let once_key = match (once, customer_id) {
+        (false, _) => None,
+        (true, Some(c)) => Some(crate::customer_key(c)),
+        (true, None) => return Err(Error::conflict(Ineligible::SignInRequired.to_string())),
+    };
     let address_key = match per_address.then(|| crate::address_key(address)) {
         Some(None) => return Err(Error::conflict(Ineligible::AddressRequired.to_string())),
         k => k.flatten(),
@@ -338,7 +356,7 @@ pub async fn redeem(
     .bind(shop_id)
     .bind(id)
     .bind(order_id)
-    .bind(once.then(|| crate::email_key(email)))
+    .bind(once_key)
     .bind(address_key)
     .bind(amount_minor)
     .execute(&mut **tx)
@@ -416,7 +434,7 @@ pub async fn backfill_once_keys(pool: &sqlx::PgPool) -> Result<u64, Error> {
         .db()?;
         for (id, discount_id, raw) in rows {
             let key = crate::email_key(&raw);
-            if key == raw {
+            if key == raw || !raw.contains('@') {
                 continue;
             }
             rewritten += sqlx::query(

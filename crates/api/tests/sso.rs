@@ -491,19 +491,40 @@ fn now_secs() -> i64 {
 impl T {
     /// Zitadel Actions v2 event delivery, signed like Zitadel (`t=…,v1=hmac(t.body)`) with `key`.
     async fn hook(&self, event_type: &str, user: &str, key: &str) -> StatusCode {
-        let body = json!({"aggregateID": user, "aggregateType": "user", "event_type": event_type,
-            "instanceID": "i1", "sequence": 7, "event_payload": "e30="})
-        .to_string();
-        let t = now_secs();
-        let k = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key.as_bytes());
-        let sig = hex::encode(ring::hmac::sign(&k, format!("{t}.{body}").as_bytes()).as_ref());
+        let (sig, body) = signed_event(event_type, user, key, now_secs());
+        self.deliver(&sig, &body).await
+    }
+
+    /// POST an already signed delivery (`ZITADEL-Signature` header value, body) as is.
+    async fn deliver(&self, sig: &str, body: &str) -> StatusCode {
         let req = Request::post("/webhooks/zitadel")
-            .header("zitadel-signature", format!("t={t},v1={sig}"))
+            .header("zitadel-signature", sig)
             .header("content-type", "application/json")
-            .body(Body::from(body))
+            .body(Body::from(body.to_owned()))
             .expect("req");
         self.app.clone().oneshot(req).await.expect("res").status()
     }
+
+    async fn revoked_at(&self, user: &str) -> i64 {
+        sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
+            "SELECT revoked_at FROM oidc_revocations WHERE subject = $1",
+        )
+        .bind(user)
+        .fetch_one(&self.pool)
+        .await
+        .expect("revoked_at")
+        .timestamp()
+    }
+}
+
+/// `(ZITADEL-Signature header, body)` of an Actions v2 user event signed at unix time `t` with `key`.
+fn signed_event(event_type: &str, user: &str, key: &str, t: i64) -> (String, String) {
+    let body = json!({"aggregateID": user, "aggregateType": "user", "event_type": event_type,
+        "instanceID": "i1", "sequence": 7, "event_payload": "e30="})
+    .to_string();
+    let k = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key.as_bytes());
+    let sig = hex::encode(ring::hmac::sign(&k, format!("{t}.{body}").as_bytes()).as_ref());
+    (format!("t={t},v1={sig}"), body)
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
@@ -587,5 +608,88 @@ async fn zitadel_event_revokes_sessions_and_direct_tokens(pool: PgPool) {
     assert_eq!(
         off.hook("user.locked", "u-rev", HOOK_KEY).await,
         StatusCode::NOT_FOUND
+    );
+}
+
+/// Replay hardening: a captured signed delivery, sent again inside the window (also with a reshaped
+/// header), is acknowledged and dropped: `revoked_at` stays at the signed `t` and sessions from a
+/// fresh login after it survive.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn replayed_zitadel_event_is_dropped(pool: PgPool) {
+    let t = T::new(pool, true).await;
+    // a record from long outside the signature window: pruned by the next delivery
+    sqlx::query(
+        "INSERT INTO oidc_webhook_events (issuer, id, signed_at) \
+         VALUES ('old', '\\x00', now() - interval '1 hour')",
+    )
+    .execute(&t.pool)
+    .await
+    .expect("stale");
+    let signed = now_secs() - 60;
+    let (sig, body) = signed_event("user.locked", "u-replay", HOOK_KEY, signed);
+    assert_eq!(t.deliver(&sig, &body).await, StatusCode::NO_CONTENT);
+    let kept: Vec<String> = sqlx::query_scalar("SELECT issuer FROM oidc_webhook_events")
+        .fetch_all(&t.pool)
+        .await
+        .expect("events");
+    assert_eq!(
+        kept,
+        [t.idp.uri()],
+        "stale record pruned, this delivery kept"
+    );
+    assert_eq!(
+        t.revoked_at("u-replay").await,
+        signed,
+        "the signed t, not now()"
+    );
+
+    // unlocked, logs in again (iat after the event)
+    let fresh = t.token_iat("u-replay", "replay@app4.test", true, Some(now_secs()));
+    let (s, a) = t.sso("shop.app4.test", &fresh, None).await;
+    assert_eq!(s, StatusCode::OK);
+    let session = a["token"].as_str().expect("session").to_owned();
+
+    let me = "/storefront/api/v1/customers/me";
+    let reshaped = sig.replacen(",v1=", ",v1=00ff,v1=", 1);
+    for (replay, what) in [(&sig, "identical"), (&reshaped, "extra v1")] {
+        assert_eq!(
+            t.deliver(replay, &body).await,
+            StatusCode::NO_CONTENT,
+            "{what}"
+        );
+        assert_eq!(t.revoked_at("u-replay").await, signed, "{what}");
+        assert_eq!(
+            t.call(me, "shop.app4.test", Some(&session), None).await.0,
+            StatusCode::OK,
+            "{what}: replay must not end the new session"
+        );
+        assert_eq!(
+            t.call(me, "shop.app4.test", Some(&fresh), None).await.0,
+            StatusCode::OK,
+            "{what}: nor refuse the fresh token"
+        );
+    }
+}
+
+/// An older signed event delivered after a newer one never moves `revoked_at` backwards.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn older_zitadel_event_never_moves_revoked_at_back(pool: PgPool) {
+    let t = T::new(pool, true).await;
+    let newer = now_secs() - 10;
+    let (sig, body) = signed_event("user.locked", "u-order", HOOK_KEY, newer);
+    assert_eq!(t.deliver(&sig, &body).await, StatusCode::NO_CONTENT);
+    let (sig, body) = signed_event("user.deactivated", "u-order", HOOK_KEY, newer - 100);
+    assert_eq!(t.deliver(&sig, &body).await, StatusCode::NO_CONTENT);
+    assert_eq!(t.revoked_at("u-order").await, newer);
+    let event: String =
+        sqlx::query_scalar("SELECT event_type FROM oidc_revocations WHERE subject = 'u-order'")
+            .fetch_one(&t.pool)
+            .await
+            .expect("event");
+    assert_eq!(
+        event, "user.locked",
+        "the latest event names the revocation"
     );
 }

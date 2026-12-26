@@ -71,6 +71,29 @@ impl Idp {
             .await;
     }
 
+    /// Like `jwks`, but the key set answers after `delay` (a slow IdP).
+    async fn jwks_slow(&self, body: &str, delay: std::time::Duration) {
+        let iss = self.iss();
+        Mock::given(method("GET"))
+            .and(path("/.well-known/openid-configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issuer": iss,
+                "jwks_uri": format!("{iss}/oauth/v2/keys"),
+                "userinfo_endpoint": format!("{iss}/oidc/v1/userinfo"),
+            })))
+            .mount(&self.server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/oauth/v2/keys"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(body.to_owned(), "application/json")
+                    .set_delay(delay),
+            )
+            .mount(&self.server)
+            .await;
+    }
+
     fn iss(&self) -> String {
         self.server.uri()
     }
@@ -276,6 +299,34 @@ async fn key_rotation_refetches_jwks() {
     v.verify(&k1).await.expect("k1 before rotation");
     idp.jwks(JWKS_ROTATED).await;
     v.verify(&k2).await.expect("k2 after rotation");
+}
+
+/// Review issue 5 (owner, 2026-12-26): a slow JWKS refetch (unknown kid) must not stall requests whose key
+/// is already cached; the fetch runs outside the key-set lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_jwks_refetch_does_not_block_cached_keys() {
+    use std::time::{Duration, Instant};
+    let idp = Idp::start(JWKS).await;
+    let mut c = idp.claims("u7");
+    c["email"] = json!("r@o.t");
+    let (k1, k2) = (sign(IDP_KEY, "k1", &c), sign(OTHER_KEY, "k2", &c));
+    let v = idp.verifier().with_jwks_min_refresh(Duration::ZERO);
+    v.verify(&k1).await.expect("k1 warms the cache");
+    idp.server.reset().await;
+    idp.jwks_slow(JWKS_ROTATED, Duration::from_secs(3)).await;
+    let rotate = v.verify(&k2);
+    let cached = async {
+        tokio::time::sleep(Duration::from_millis(300)).await; // the k2 refetch is in flight
+        let t = Instant::now();
+        v.verify(&k1).await.expect("k1 while refetching");
+        t.elapsed()
+    };
+    let (rotated, waited) = tokio::join!(rotate, cached);
+    rotated.expect("k2 after the slow refetch");
+    assert!(
+        waited < Duration::from_secs(1),
+        "cached key waited {waited:?} for the refetch"
+    );
 }
 
 /// Review round 4 F3: the key set expires. A key the IdP removed from its JWKS (compromise response, key

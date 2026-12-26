@@ -72,7 +72,7 @@ Composite FKs `(shop_id, id)` stop child rows pointing across tenants; `tenant_f
 | `CRK_OIDC_ISSUERS` | | further issuers a shop owner may select (`PUT /admin/api/v1/identity-provider`) |
 | `CRK_OIDC_WEBHOOK_KEYS` | | `<issuer>\|<key>,…` webhook signing keys of those issuers |
 | `CRK_OIDC_WEBHOOK_SIGNING_KEY` | (off) | Zitadel Actions v2 target signing key for `POST /webhooks/zitadel` (revocation) |
-| `CRK_OIDC_WEBHOOK_TOLERANCE_SECS` | 300 | replay window for that signature; 0 = off |
+| `CRK_OIDC_WEBHOOK_TOLERANCE_SECS` | 300 | window for that signature's signed `t=`, seconds; must be > 0 (0 is refused at startup). Replays inside it are dropped |
 | `CRK_OIDC_REVOKE_EVENTS` | user.deactivated,… | Zitadel event types that end a user's sessions (zitadel-sso.md) |
 | `CRK_ENTRA_ISSUER` | (off) | staff SSO via Microsoft Entra ID: `https://login.microsoftonline.com/<tenant>/v2.0`; see entra-admin.md |
 | `CRK_ENTRA_AUDIENCES` | | API app registration client id |
@@ -337,7 +337,8 @@ The worker purges expired sessions every 15 min.
 `commercerack worker --once` does one bounded pass of all of this and exits (cron, AWS Lambda: `docs/deploy.md`).
 The worker also runs the unpaid-order expiry sweep and, with Stripe or PayPal configured, the payments sweep (cancel intents
 of cancelled orders, refund captures an order did not take; `docs/payments.md`). `CRK_WORKER_POLL_MS`,
-`CRK_ORDER_PENDING_TTL`. The login role must be a member of `crk_app`, `crk_relay` and `crk_platform` (superuser in dev).
+`CRK_ORDER_PENDING_TTL`. The login role must be a member of `crk_app`, `crk_relay` and `crk_platform` (a superuser in
+dev needs `CRK_ALLOW_SUPERUSER_DB=1`).
 
 Demo: `just up` (API + worker) → `CRK_OWNER_PASSWORD=… just demo-shop` → place an order → `docker compose logs worker`
 shows its events. See an email without sending: `POST /admin/api/v1/email-templates/{name}/preview`.

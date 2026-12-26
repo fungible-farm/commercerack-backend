@@ -56,6 +56,7 @@ Config = defaults ← `CRK_*` env (figment). Stripe and PayPal vars are **unpref
 |---|---|---|---|
 | `CRK_DATABASE_URL` | `postgres://postgres@localhost/commercerack` | all | 🚩 secret |
 | `CRK_DB_MAX_CONNECTIONS` | 20 | all | pool limit per process, ≥ 1. On Lambda every concurrent instance has its own pool: use 1–2 |
+| `CRK_ALLOW_SUPERUSER_DB` | `0` | serve, worker, lambda | `1` lets them start with a login that bypasses row-level security (superuser or `BYPASSRLS`); otherwise they **refuse to start**. Local development only (`compose.yaml` sets it); never in production |
 | `CRK_BIND` | `0.0.0.0:8080` (image) | serve | |
 | `CRK_CORS_ORIGINS` | empty (no CORS) | serve | comma list of exact origins. Add Capacitor origins here (see `docs/godot-client.md`) |
 | `CRK_TRUSTED_PROXY_HOPS` | `0` | serve | = number of proxies appending to `X-Forwarded-For` (storefront nginx overwrites XFF → `1`). Never expose the API port directly when > 0. Server **refuses to start** if legacy `CRK_TRUST_FORWARDED_FOR` is set |
@@ -89,6 +90,10 @@ Config = defaults ← `CRK_*` env (figment). Stripe and PayPal vars are **unpref
   the roles and runs `GRANT crk_app TO <login>`; otherwise migration 1 fails with "must be a member of crk_app".
 - Login role: owns the schema, **not superuser**, member of `crk_app` and `crk_relay`. Requests do
   `SET LOCAL ROLE crk_app`; RLS is forced on every tenant table (tested by `non_superuser_login_role_serves_admin_and_checkout`).
+  `serve`, `worker` and `lambda` check the login (`session_user`) at start and refuse a superuser or `BYPASSRLS` role:
+  such a login skips RLS on every query outside a tenant transaction (sessions, relay, sweeps), so one shop's bug
+  could read another's rows. `migrate` and `bootstrap` may still run as an owner or superuser. Opt out for local
+  development only with `CRK_ALLOW_SUPERUSER_DB=1`.
   ```sql
   CREATE ROLE commercerack LOGIN PASSWORD '…' CREATEROLE;   -- CREATEROLE: first migration only, then ALTER … NOCREATEROLE
   CREATE DATABASE commercerack OWNER commercerack;

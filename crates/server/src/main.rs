@@ -101,6 +101,12 @@ async fn main() -> anyhow::Result<()> {
     let pool = commercerack_db::connect(&cfg.database_url, cfg.db_max_connections)
         .await
         .context("connect database")?;
+    if matches!(
+        cli.cmd,
+        Cmd::Serve | Cmd::Worker { .. } | Cmd::Lambda | Cmd::Mail
+    ) {
+        refuse_rls_bypass(&pool, cfg.allow_superuser_db).await?;
+    }
     if let Cmd::Lambda = cli.cmd {
         return Box::pin(serve_lambda(pool, cfg)).await;
     }
@@ -186,6 +192,34 @@ async fn worker(pool: sqlx::PgPool, cfg: &Config, once: bool) -> anyhow::Result<
     let idle = std::time::Duration::from_millis(cfg.worker_poll_ms);
     commercerack_jobs::run(pool, bus, idle, sweeps, shutdown()).await?;
     Ok(())
+}
+
+/// Long-running commands stop when their login skips row-level security (superuser or `BYPASSRLS`): every
+/// query outside `tenant_tx` would see all shops. `CRK_ALLOW_SUPERUSER_DB=1` (local development) only warns.
+/// `migrate` and `bootstrap` may run as an owner or superuser.
+async fn refuse_rls_bypass(pool: &sqlx::PgPool, allowed: bool) -> anyhow::Result<()> {
+    if !commercerack_db::login_bypasses_rls(pool)
+        .await
+        .context("check database login role")?
+    {
+        return Ok(());
+    }
+    let role: String = sqlx::query_scalar("SELECT session_user::text")
+        .fetch_one(pool)
+        .await
+        .context("read database login role")?;
+    if allowed {
+        tracing::warn!(
+            role,
+            "database login is a superuser or BYPASSRLS role; allowed by CRK_ALLOW_SUPERUSER_DB"
+        );
+        return Ok(());
+    }
+    anyhow::bail!(
+        "database login role \"{role}\" is a superuser or has BYPASSRLS, so row-level security would not \
+         isolate shops outside tenant transactions. Log in as a non-superuser member of crk_app, crk_relay and \
+         crk_platform (docs/deploy.md), or set CRK_ALLOW_SUPERUSER_DB=1 for local development only"
+    )
 }
 
 /// `lambda`. No migrations here: instances start concurrently, and would add their latency to cold starts.

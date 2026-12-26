@@ -35,6 +35,16 @@ pub async fn tenant_tx(pool: &PgPool, shop_id: Id) -> Result<Tx, sqlx::Error> {
     Ok(tx)
 }
 
+/// Whether this connection's login role (`session_user`, not a `SET ROLE` target) skips row-level
+/// security: a superuser or a `BYPASSRLS` role. `tenant_tx` drops to `crk_app`, but every query outside
+/// it (sessions, relay, sweeps) would then read all tenants, so `serve`/`worker`/`lambda` refuse such a
+/// login unless `CRK_ALLOW_SUPERUSER_DB` is set.
+pub async fn login_bypasses_rls<'e>(db: impl sqlx::PgExecutor<'e>) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = session_user")
+        .fetch_one(db)
+        .await
+}
+
 #[allow(clippy::needless_pass_by_value)] // used as `map_err(map_err)`
 /// Map sqlx errors onto domain errors (unique → Conflict, FK/check → Invalid).
 #[must_use]
