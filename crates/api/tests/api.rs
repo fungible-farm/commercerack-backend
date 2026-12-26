@@ -6639,6 +6639,17 @@ async fn one_customer_cannot_pile_up_unpaid_orders(pool: PgPool) {
     assert_eq!(s, StatusCode::CREATED, "{o}");
     let (s, again) = t.call("POST", &uri, Some("a.test"), None, None).await;
     assert_eq!((s, &again["id"]), (StatusCode::CREATED, &o["id"]), "repeat");
+
+    let unlimited = Config {
+        max_unpaid_orders_per_hour: 0,
+        ..mem_cfg()
+    };
+    let st = AppState::new(t.pool.clone(), unlimited).expect("state");
+    let t = T {
+        app: commercerack_api::app_with(st, None),
+        pool: t.pool,
+    };
+    t.order(&tok, v, 1).await; // 0 = no limit
 }
 
 /// Password checks queue for the CPU; the shop's database connections must not queue with them.
