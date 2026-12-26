@@ -3,7 +3,7 @@
 //! on an async worker), at most one job per CPU at a time (each also holds ~19 MiB).
 
 use std::num::NonZeroUsize;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use argon2::Argon2;
 use argon2::password_hash::rand_core::OsRng;
@@ -52,32 +52,38 @@ pub fn verify(password: &str, phc: Option<&str>) -> bool {
 }
 
 /// 🤓 bounds Argon2 memory + CPU: the blocking pool alone would run up to 512 jobs (~10 GiB) at once.
-static SLOTS: LazyLock<Semaphore> = LazyLock::new(|| {
-    Semaphore::new(std::thread::available_parallelism().map_or(4, NonZeroUsize::get))
+static SLOTS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
+    let n = std::thread::available_parallelism().map_or(4, NonZeroUsize::get);
+    Arc::new(Semaphore::new(n))
 });
 
+/// The job holds its slot itself: a request that is dropped cannot stop it, so must not free the slot.
 async fn off_runtime<T: Send + 'static>(
+    slots: &Arc<Semaphore>,
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, Error> {
-    let _slot = SLOTS
-        .acquire()
+    let slot = Arc::clone(slots)
+        .acquire_owned()
         .await
         .map_err(|e| Error::Internal(e.to_string()))?;
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(|e| Error::Internal(e.to_string()))
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        f()
+    })
+    .await
+    .map_err(|e| Error::Internal(e.to_string()))
 }
 
 /// [`hash`] on the blocking pool.
 pub async fn hash_async(password: &str) -> Result<String, Error> {
     let p = password.to_owned();
-    off_runtime(move || hash(&p)).await?
+    off_runtime(&SLOTS, move || hash(&p)).await?
 }
 
 /// [`verify`] on the blocking pool; a failed worker counts as a mismatch (fail closed).
 pub async fn verify_async(password: &str, phc: Option<&str>) -> bool {
     let (p, h) = (password.to_owned(), phc.map(str::to_owned));
-    off_runtime(move || verify(&p, h.as_deref()))
+    off_runtime(&SLOTS, move || verify(&p, h.as_deref()))
         .await
         .unwrap_or(false)
 }
@@ -113,6 +119,28 @@ mod tests {
         assert!(super::hash_async("short").await.is_err());
         assert!(ticks.load(Ordering::Relaxed) > before);
         ticker.abort();
+    }
+
+    #[tokio::test]
+    async fn a_dropped_request_keeps_its_slot_until_the_job_ends() {
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let (started, has_started) = tokio::sync::oneshot::channel();
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        let (s, wait) = (Arc::clone(&slots), std::time::Duration::from_secs(10));
+        let request = tokio::spawn(async move {
+            super::off_runtime(&s, move || {
+                let _ = started.send(());
+                ended.recv_timeout(wait).expect("released by the test");
+            })
+            .await
+        });
+        has_started.await.expect("job runs");
+        request.abort();
+        assert!(request.await.expect_err("dropped").is_cancelled());
+        assert_eq!(slots.available_permits(), 0, "the job still runs");
+        end.send(()).expect("job waits");
+        let free = tokio::time::timeout(wait, slots.acquire()).await;
+        assert!(free.expect("freed when the job ended").is_ok());
     }
 
     #[test]

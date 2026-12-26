@@ -13,6 +13,7 @@
 //! commercerack openapi > openapi.json
 //! ```
 
+mod http;
 mod lambda;
 mod secrets;
 
@@ -165,15 +166,10 @@ async fn main() -> anyhow::Result<()> {
         }
         Cmd::Worker { once } => worker(pool, &cfg, once).await,
         Cmd::Serve => {
-            let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
+            let listener = std::net::TcpListener::bind(cfg.bind)?;
             tracing::info!(addr = %cfg.bind, "listening");
             // ConnectInfo: client IP for rate limits (or X-Forwarded-For with CRK_TRUSTED_PROXY_HOPS)
-            axum::serve(
-                listener,
-                router(pool, cfg)?.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .with_graceful_shutdown(shutdown())
-            .await?;
+            http::serve(listener, router(pool, cfg)?, http::HEADERS, shutdown()).await?;
             Ok(())
         }
     }

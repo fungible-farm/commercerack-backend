@@ -423,7 +423,12 @@ async fn browse_cart_checkout_pay_fulfill(pool: PgPool) {
     assert_eq!(s, StatusCode::OK, "re-fulfill is a no-op");
     assert_eq!(
         t.outbox(oid).await,
-        ["order.created", "order.paid", "order.fulfilled"],
+        [
+            "order.created",
+            "email.order_confirmation",
+            "order.paid",
+            "order.fulfilled"
+        ],
         "one outbox event per state change, none for rejected/no-op calls"
     );
 }
@@ -1711,7 +1716,7 @@ async fn discounts_and_gift_cards(pool: PgPool) {
     assert_eq!(d["usage_count"], 1);
     assert_eq!(
         t.outbox(&oid).await,
-        ["order.created"],
+        ["order.created", "email.order_confirmation"],
         "partially paid: no order.paid"
     );
 
@@ -1984,7 +1989,7 @@ async fn discounts_and_gift_cards(pool: PgPool) {
     };
     assert_eq!(
         t.outbox(full["id"].as_str().expect("id")).await,
-        ["order.created", "order.paid"]
+        ["order.created", "email.order_confirmation", "order.paid"]
     );
 }
 
@@ -2342,7 +2347,10 @@ async fn zero_total_order_is_paid_at_checkout(pool: PgPool) {
     assert_eq!(s, StatusCode::CREATED, "{o}");
     assert_eq!(o["financial_status"], "paid", "{o}");
     let oid = o["id"].as_str().expect("id");
-    assert_eq!(t.outbox(oid).await, ["order.created", "order.paid"]);
+    assert_eq!(
+        t.outbox(oid).await,
+        ["order.created", "email.order_confirmation", "order.paid"]
+    );
 }
 
 /// Review (left-over K6): cancelling an order gives its discount use back (usage count and the
@@ -6519,6 +6527,205 @@ async fn amount_due_after_partial_capture(pool: PgPool) {
         commercerack_order::amount_due(&mut tx, oid).await.is_err(),
         "unreadable currency must not default to USD"
     );
+}
+
+/// A POST to `uri` of shop a from `ip`, behind one proxy.
+async fn post_from(t: &T, ip: &str, uri: &str, body: &Value) -> StatusCode {
+    let req = Request::post(uri)
+        .header("content-type", "application/json")
+        .header("x-shop-domain", "a.test")
+        .header("x-forwarded-for", ip)
+        .body(Body::from(body.to_string()))
+        .expect("req");
+    t.raw(req).await.0
+}
+
+/// Attack surface review: unpaid orders hold stock, so nobody places them without end.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn carts_checkouts_and_payment_calls_are_limited_per_client(pool: PgPool) {
+    let cfg = Config {
+        rate_carts_ip_per_min: 2,
+        rate_checkout_ip_per_hour: 2,
+        rate_payments_ip_per_min: 2,
+        rate_paypal_webhook_ip_per_min: 2,
+        trusted_proxy_hops: 1,
+        ..mem_cfg()
+    };
+    let t = T::with_cfg(pool, cfg.clone()).await;
+    let pay = commercerack_payments::Config {
+        stripe_secret_key: "sk_test_x".into(),
+        stripe_webhook_secret: "whsec_x".into(),
+        ..commercerack_payments::Config::default()
+    };
+    let pay = commercerack_payments::PaymentsState::new(t.pool.clone(), pay).expect("pay");
+    let st = AppState::new(t.pool.clone(), cfg).expect("state");
+    let t = T {
+        app: commercerack_api::app_with(st, Some(pay)),
+        pool: t.pool,
+    };
+    let none = uuid::Uuid::nil();
+    let checkout = format!("/storefront/api/v1/carts/{none}/checkout");
+    let order = json!({ "order_id": none });
+    for (uri, body, allowed) in [
+        (
+            "/storefront/api/v1/carts",
+            &Value::Null,
+            StatusCode::CREATED,
+        ),
+        (checkout.as_str(), &Value::Null, StatusCode::NOT_FOUND),
+        (
+            "/storefront/api/v1/payments/intents",
+            &order,
+            StatusCode::NOT_FOUND,
+        ),
+        ("/webhooks/paypal", &order, StatusCode::NOT_FOUND),
+    ] {
+        for want in [allowed, allowed, StatusCode::TOO_MANY_REQUESTS] {
+            assert_eq!(post_from(&t, "1.1.1.1", uri, body).await, want, "{uri}");
+        }
+        let other = post_from(&t, "2.2.2.2", uri, body).await;
+        assert_eq!(other, allowed, "another client: {uri}");
+    }
+    for _ in 0..4 {
+        // signed, so checked here without a call to the provider
+        let s = post_from(&t, "1.1.1.1", "/webhooks/stripe", &order).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "never limited");
+        let (s, _) = t
+            .call(
+                "GET",
+                "/storefront/api/v1/payments/config",
+                Some("a.test"),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(s, StatusCode::OK, "reading is not limited");
+    }
+}
+
+/// The order over the limit is not placed: its stock is free again. Paid orders do not count.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn one_customer_cannot_pile_up_unpaid_orders(pool: PgPool) {
+    let cfg = Config {
+        max_unpaid_orders_per_hour: 2,
+        ..mem_cfg()
+    };
+    let t = T::with_cfg(pool, cfg).await;
+    let tok = t.admin("shop-a").await;
+    let p = t.product(&tok).await;
+    let v = p["variants"][0]["id"].as_str().expect("variant");
+    let first = t.order(&tok, v, 1).await;
+    t.order(&tok, v, 1).await;
+    let before = t.available(&tok, v).await;
+
+    let cart = t.cart("a.test", None, v, 1).await;
+    let uri = format!("/storefront/api/v1/carts/{cart}/checkout");
+    let (s, e) = t.call("POST", &uri, Some("a.test"), None, None).await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{e}");
+    assert_eq!(t.available(&tok, v).await, before, "nothing is held");
+
+    let id = first["id"].as_str().expect("id");
+    assert_eq!(t.outbox(id).await, ["order.created"], "no email yet");
+    sqlx::query(
+        "UPDATE orders SET financial_status = 'paid', paid_minor = total_minor WHERE id = $1::uuid",
+    )
+    .bind(id)
+    .execute(&t.pool)
+    .await
+    .expect("paid");
+    let (s, o) = t.call("POST", &uri, Some("a.test"), None, None).await;
+    assert_eq!(s, StatusCode::CREATED, "{o}");
+    let (s, again) = t.call("POST", &uri, Some("a.test"), None, None).await;
+    assert_eq!((s, &again["id"]), (StatusCode::CREATED, &o["id"]), "repeat");
+}
+
+/// Password checks queue for the CPU; the shop's database connections must not queue with them.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn password_checks_hold_no_transaction(pool: PgPool) {
+    let t = T::new(pool).await;
+    let post = |uri: &'static str, n: usize| {
+        let body = json!({ "email": format!("n{n}@x.test"), "password": "correct horse battery" });
+        let t = &t;
+        async move {
+            t.call("POST", uri, Some("a.test"), None, Some(body))
+                .await
+                .0
+        }
+    };
+    let burst = async {
+        let mut all = tokio::task::JoinSet::new();
+        for n in 0..12 {
+            let app = t.app.clone();
+            let uri = [
+                "/storefront/api/v1/auth/login",
+                "/storefront/api/v1/customers",
+            ][n % 2];
+            let body =
+                json!({ "email": format!("n{n}@x.test"), "password": "correct horse battery" });
+            let req = Request::post(uri)
+                .header("content-type", "application/json")
+                .header("x-shop-domain", "a.test")
+                .body(Body::from(body.to_string()))
+                .expect("req");
+            all.spawn(async move { app.oneshot(req).await.expect("response").status() });
+        }
+        all.join_all().await
+    };
+    let watch = async {
+        let mut longest = 0.0_f64;
+        loop {
+            let held: Option<f64> = sqlx::query_scalar(
+                "SELECT max(extract(epoch FROM clock_timestamp() - state_change))::float8 FROM pg_stat_activity \
+                 WHERE datname = current_database() AND state = 'idle in transaction'",
+            )
+            .fetch_one(&t.pool)
+            .await
+            .expect("activity");
+            longest = longest.max(held.unwrap_or(0.0));
+            if longest > 0.2 {
+                return longest;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        s = burst => assert!(s.iter().all(|s| *s != StatusCode::INTERNAL_SERVER_ERROR), "{s:?}"),
+        held = watch => panic!("a transaction waited {held} s for a password check"),
+    }
+    assert_eq!(
+        post("/storefront/api/v1/auth/login", 1).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        post("/storefront/api/v1/auth/login", 0).await,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+/// An upload that stalls is answered and dropped.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_stalled_request_times_out(pool: PgPool) {
+    let cfg = Config {
+        request_timeout_secs: 1,
+        ..mem_cfg()
+    };
+    let t = T::with_cfg(pool, cfg).await;
+    let (_open, never) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(1);
+    let stalled = Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(never));
+    let req = Request::post("/storefront/api/v1/auth/login")
+        .header("content-type", "application/json")
+        .header("x-shop-domain", "a.test")
+        .body(stalled)
+        .expect("req");
+    let wait = std::time::Duration::from_secs(10);
+    let got = tokio::time::timeout(wait, t.raw(req))
+        .await
+        .expect("answered");
+    assert_eq!(got.0, StatusCode::SERVICE_UNAVAILABLE);
 }
 
 /// Review issue 6 (owner, 2026-12-26): the shop comes from `X-Shop-Domain` (else `Host`), so every

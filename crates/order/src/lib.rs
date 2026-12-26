@@ -218,6 +218,35 @@ pub async fn checkout(
     }
 }
 
+/// Refuse `order` when its customer placed more than `max` orders within the hour that nobody paid: each holds
+/// stock. Call it in the checkout's tx. 0 = no limit.
+///
+/// # Errors
+/// `RateLimited`; the caller rolls the checkout back.
+pub async fn check_unpaid(tx: &mut Tx, order: &Order, max: u32) -> Result<(), Error> {
+    if max == 0 || order.financial_status != FinancialStatus::Pending {
+        return Ok(());
+    }
+    // checkouts of one customer take turns here, so none of them misses the others' orders
+    sqlx::query("SELECT 1 FROM customers WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(order.customer_id)
+        .execute(&mut **tx)
+        .await
+        .db()?;
+    let unpaid: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM orders WHERE customer_id = $1 AND status = 'open' \
+           AND financial_status = 'pending' AND created_at > now() - interval '1 hour'",
+    )
+    .bind(order.customer_id)
+    .fetch_one(&mut **tx)
+    .await
+    .db()?;
+    if unpaid > i64::from(max) {
+        return Err(Error::RateLimited);
+    }
+    Ok(())
+}
+
 /// Take the shop's next order number (row lock on `shops` until commit) and set it on the order.
 async fn assign_number(tx: &mut Tx, shop_id: Uuid, id: Uuid) -> Result<(), Error> {
     let number: i64 = sqlx::query_scalar(
@@ -278,7 +307,21 @@ async fn settle_zero_total(tx: &mut Tx, shop_id: Uuid, id: Uuid) -> Result<(), E
         serde_json::json!({ "event": { "type": "zero_total" }, "reference": "zero_total", "outcome": "paid" }),
     )
     .await?;
+    confirm(tx, shop_id, id).await?;
     emit(tx, shop_id, Topic::OrderPaid, id).await?;
+    Ok(())
+}
+
+/// Queue the confirmation email, once per order. Only when the order is paid for (or authorized): anyone can
+/// place an unpaid order with somebody else's address. The caller holds the order's lock.
+async fn confirm(tx: &mut Tx, shop_id: Uuid, id: Uuid) -> Result<(), Error> {
+    let queued = events::for_aggregate(tx, id)
+        .await?
+        .iter()
+        .any(|e| e.topic == Topic::EmailConfirmation.as_str());
+    if !queued {
+        events::publish(tx, shop_id, Topic::EmailConfirmation, id).await?;
+    }
     Ok(())
 }
 
@@ -749,6 +792,15 @@ pub async fn record_payment(
         serde_json::json!({ "event": ev, "reference": reference, "outcome": out }),
     )
     .await?;
+    if matches!(
+        (ev, out),
+        (
+            PaymentEvent::Authorized { .. } | PaymentEvent::Captured { .. },
+            Outcome::Applied(_)
+        )
+    ) {
+        confirm(tx, shop_id, id).await?;
+    }
     if becomes_paid(fin.status, out) {
         emit(tx, shop_id, Topic::OrderPaid, id).await?;
     }

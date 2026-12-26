@@ -29,10 +29,10 @@ pub enum Topic {
     /// over-payment): operator attention, no customer email.
     #[serde(rename = "payment.anomaly")]
     PaymentAnomaly,
-    /// Staff asked for the confirmation email again. Its own topic, so that webhooks and reports do not see
-    /// a second order.
+    /// The confirmation email is due: the order was paid for or authorized, or staff asked for it again. Its
+    /// own topic, so that webhooks and reports do not see a second order.
     #[serde(rename = "email.order_confirmation")]
-    ResendConfirmation,
+    EmailConfirmation,
     /// Staff asked for the shipping email again.
     #[serde(rename = "email.shipped")]
     ResendShipped,
@@ -45,7 +45,7 @@ impl Topic {
         Topic::OrderFulfilled,
         Topic::OrderCancelled,
         Topic::PaymentAnomaly,
-        Topic::ResendConfirmation,
+        Topic::EmailConfirmation,
         Topic::ResendShipped,
     ];
 
@@ -57,7 +57,7 @@ impl Topic {
             Topic::OrderFulfilled => "order.fulfilled",
             Topic::OrderCancelled => "order.cancelled",
             Topic::PaymentAnomaly => "payment.anomaly",
-            Topic::ResendConfirmation => "email.order_confirmation",
+            Topic::EmailConfirmation => "email.order_confirmation",
             Topic::ResendShipped => "email.shipped",
         }
     }

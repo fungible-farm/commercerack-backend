@@ -44,9 +44,11 @@ Composite FKs `(shop_id, id)` stop child rows pointing across tenants; `tenant_f
 - `/admin/api/v1/*` — `Authorization: Bearer <staff session | API key>`; tenant from the token. Roles: staff < admin < owner (reads: staff, writes: admin).
 - `/storefront/api/v1/*` — tenant from `X-Shop-Domain`, else `Host`. Optional customer bearer; a token from another shop is rejected.
 - `/openapi.json`, `/docs` (Scalar), `/healthz`.
-- Errors: `{"error": {"code": "not_found|invalid|conflict|unauthorized|forbidden|rate_limited|internal", "message": "…"}}`.
+- Errors: `{"error": {"code": "not_found|invalid|conflict|unauthorized|forbidden|rate_limited|busy|internal", "message": "…"}}`.
 - Rate limits (in process, per replica; 429 `rate_limited`): staff + customer login and registration, discount +
-  gift card code attempts. Config below (`0` disables a limit).
+  gift card code attempts, new carts, checkouts, payment calls. Config below (`0` disables a limit).
+- Time limits: 60 s per request, 15 s per SQL statement, 5 s per lock wait, 30 s idle inside a transaction, 10 s
+  for a free connection. Running into one is 503 `busy`: nothing was committed, so the client may send it again.
 - Staff login runs exactly one argon2 verify whether the email exists or not (no timing oracle). Argon2 runs on the blocking pool, at most one job per CPU (`password::hash_async` / `verify_async`).
 - Customers: `POST /customers` creates a **new registered** customer; a guest record with the same email (from
   guest checkouts) stays separate and its orders are **not** adopted, and later anonymous checkouts never attach
@@ -67,6 +69,12 @@ Composite FKs `(shop_id, id)` stop child rows pointing across tenants; `tenant_f
 | `CRK_RATE_LOGIN_ACCOUNT_PER_MIN` | 10 | attempts per account (shop + email, trimmed and case-folded exactly as login matches it) **from one client IP**: one source guessing at an account does not touch the owner's budget |
 | `CRK_RATE_LOGIN_ACCOUNT_GLOBAL_PER_MIN` | 100 | attempts per account from all clients together (distributed guessing). A client IP that logged in to (or registered) that account successfully in the last 30 days is exempt, so others cannot lock the owner out of the addresses they use |
 | `CRK_RATE_CODES_PER_MIN` | 20 | discount + gift card code attempts per client IP |
+| `CRK_RATE_CARTS_IP_PER_MIN` | 60 | new carts per client IP |
+| `CRK_RATE_CHECKOUT_IP_PER_HOUR` | 30 | checkouts per client IP |
+| `CRK_RATE_PAYMENTS_IP_PER_MIN` | 30 | POSTs to `/storefront/api/v1/payments/*` per client IP; each one calls the provider |
+| `CRK_RATE_PAYPAL_WEBHOOK_IP_PER_MIN` | 120 | `POST /webhooks/paypal` per client IP; verifying one is a call to PayPal. Over it: 429, and PayPal sends the event again. `/webhooks/stripe` is verified here, so it has no limit |
+| `CRK_MAX_UNPAID_ORDERS_PER_HOUR` | 5 | open unpaid orders one customer (by email) may have placed in the last hour. The next checkout is 429 and holds no stock |
+| `CRK_REQUEST_TIMEOUT_SECS` | 60 | whole request, body included; then 503. Raise it if staff upload large images over slow links |
 | `CRK_OIDC_ISSUER` | (off) | customer SSO issuer, exactly as the IdP advertises it (e.g. `https://auth.app4.dog`); unset → `/auth/oidc` is 404. See zitadel-sso.md |
 | `CRK_OIDC_AUDIENCES` | | comma-separated accepted `aud` (Zitadel project id); required with an issuer |
 | `CRK_OIDC_ISSUERS` | | further issuers a shop owner may select (`PUT /admin/api/v1/identity-provider`) |
@@ -323,11 +331,15 @@ the bus `CRK_EVENT_BUS`: `source` = `commercerack`, `detail-type` = topic, and
 An event the bus refuses stays in the outbox. Delivery is at-least-once: consumers drop an `event_id` they have
 seen. Without `CRK_EVENT_BUS` events are only logged and no email goes out.
 
-`commercerack mail` sends created → order confirmation, paid → payment received, fulfilled → shipped (with that
+`commercerack mail` sends `email.order_confirmation` → order confirmation, paid → payment received, fulfilled → shipped (with that
 parcel's tracking). It reads the event back from the outbox in the shop's tenant tx, so a forged or foreign event
 sends nothing, and marks it (`emailed_at`) in the tx that sends, so a repeated event sends once. Each message
-carries the tags `event_id` and `topic`. Staff resending an email publish `email.order_confirmation` or
-`email.shipped`, so webhooks and reports see no second order.
+carries the tags `event_id` and `topic`.
+
+🚩 `order.created` sends no email: anyone can place an order with anyone's address. `email.order_confirmation` is
+published once per order, in the tx of its first authorised or captured payment (staff recording an offline payment
+included), or at checkout when nothing is due. Staff resending an email publish the same topic or `email.shipped`,
+so webhooks and reports see no second order.
 
 The shop's own wording (`/email-templates`) is used first, the built-in one when it is missing or fails. The sender is
 `shops.mail_from`, set by the operator (`commercerack mail-from`); a shop without one sends no email. Answers go to the

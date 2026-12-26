@@ -33,6 +33,7 @@ serde_json.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+tower.workspace = true
 tower-http.workspace = true
 utoipa.workspace = true
 utoipa-axum.workspace = true
@@ -44,6 +45,7 @@ governor.workspace = true
 hashlink.workspace = true
 
 [dev-dependencies]
+tokio-stream.workspace = true
 rustls.workspace = true
 commercerack-jobs.workspace = true
 form_urlencoded.workspace = true
@@ -55,7 +57,6 @@ ring.workspace = true
 hex.workspace = true
 image.workspace = true
 http-body-util.workspace = true
-tower.workspace = true
 tokio.workspace = true
 serde_json.workspace = true
 

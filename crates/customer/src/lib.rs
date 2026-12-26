@@ -64,9 +64,13 @@ fn invalid(e: &validator::ValidationErrors) -> Error {
 /// Register a new account. Existing registered email → Conflict.
 /// A guest record with the same email is left alone (separate row): owning an email is not proven here,
 /// so its guest orders are never adopted (review B1; linking needs a verified-email flow).
-pub async fn register(tx: &mut Tx, shop_id: Uuid, r: Register) -> Result<CustomerProfile, Error> {
-    r.validate().map_err(|e| invalid(&e))?;
-    let hash = password::hash_async(&r.password).await?;
+/// `hash` comes from [`password_hash`].
+pub async fn register(
+    tx: &mut Tx,
+    shop_id: Uuid,
+    r: Register,
+    hash: &str,
+) -> Result<CustomerProfile, Error> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "INSERT INTO customers (id, shop_id, email, password_hash, first_name, last_name, accepts_marketing) \
          VALUES ($1, $2, $3, $4, $5, $6, $7) \
@@ -86,20 +90,32 @@ pub async fn register(tx: &mut Tx, shop_id: Uuid, r: Register) -> Result<Custome
     .ok_or_else(|| Error::conflict("email already registered"))
 }
 
-/// Verify credentials; `None` on any mismatch (no user enumeration).
-pub async fn authenticate(tx: &mut Tx, email: &str, pw: &str) -> Result<Option<Uuid>, Error> {
-    let row: Option<(Uuid, Option<String>)> =
-        sqlx::query_as("SELECT id, password_hash FROM customers WHERE email = $1::citext AND password_hash IS NOT NULL")
+/// Check a registration and hash its password. Slow on purpose (Argon2, and a queue for it), so call it
+/// before opening a tx: a login burst must not hold the connections of the whole shop.
+pub async fn password_hash(r: &Register) -> Result<String, Error> {
+    r.validate().map_err(|e| invalid(&e))?;
+    password::hash_async(&r.password).await
+}
+
+/// Account of `email` and its password hash.
+pub type Credentials = Option<(Uuid, String)>;
+
+pub async fn credentials(tx: &mut Tx, email: &str) -> Result<Credentials, Error> {
+    sqlx::query_as("SELECT id, password_hash FROM customers WHERE email = $1::citext AND password_hash IS NOT NULL")
             .bind(commercerack_core::normalize_email(email))
             .fetch_optional(&mut **tx)
             .await
-            .db()?;
-    let (id, hash) = row.map_or((None, None), |(id, h)| (Some(id), h));
-    Ok(if password::verify_async(pw, hash.as_deref()).await {
-        id
-    } else {
-        None
-    })
+            .db()
+}
+
+/// Verify a password; `None` on any mismatch, after the same work (no user enumeration). Slow: call it
+/// outside a tx, as [`password_hash`].
+pub async fn authenticate(found: Credentials, pw: &str) -> Option<Uuid> {
+    let (id, hash) = found.unzip();
+    password::verify_async(pw, hash.as_deref())
+        .await
+        .then_some(id)
+        .flatten()
 }
 
 /// Find-or-create the guest customer for an anonymous checkout. Never a registered account: a guest

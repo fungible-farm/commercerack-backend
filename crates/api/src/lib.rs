@@ -25,6 +25,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::FromRef;
+use axum::middleware::from_fn_with_state;
 use axum::routing::get;
 use commercerack_core::config::Config;
 use sqlx::PgPool;
@@ -193,9 +194,13 @@ pub fn app_with(
         state.payments = p.status();
         let p = p.with_oidc(Option::<commercerack_auth::OidcBearer>::from_ref(&state));
         let (pay, _) = commercerack_payments::storefront_routes(p.clone()).split_for_parts();
+        let hooks = commercerack_payments::webhook_routes(p);
         router = router
-            .nest(PAYMENTS_PREFIX, pay)
-            .merge(commercerack_payments::webhook_routes(p));
+            .nest(
+                PAYMENTS_PREFIX,
+                pay.layer(from_fn_with_state(state.clone(), limit::payments)),
+            )
+            .merge(hooks.layer(from_fn_with_state(state.clone(), limit::webhooks)));
     }
     if state.media.local {
         router = router.route("/media/{*key}", get(admin_media::serve));
@@ -215,8 +220,23 @@ pub fn app_with(
         .merge(Scalar::with_url("/docs", spec))
         .layer(axum::middleware::map_response(vary_on_shop))
         .layer(cors)
+        .layer(tower::util::option_layer(timeout(
+            state.cfg.request_timeout_secs,
+        )))
         .layer(tower_http::trace::TraceLayer::new_for_http())
         .with_state(state)
+}
+
+/// `CRK_REQUEST_TIMEOUT_SECS`, body upload included. A dropped handler rolls its transaction back; a payment
+/// call that was under way is settled by its webhook or the payments sweep.
+fn timeout(secs: u64) -> Option<tower_http::timeout::TimeoutLayer> {
+    let after = std::time::Duration::from_secs(secs);
+    (secs > 0).then(|| {
+        tower_http::timeout::TimeoutLayer::with_status_code(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            after,
+        )
+    })
 }
 
 /// The tenant comes from `X-Shop-Domain` (else `Host`), so caches must key on it (review issue 6).

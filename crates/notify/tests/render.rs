@@ -70,7 +70,7 @@ fn missing_email_is_an_error() {
     let mut o = order();
     o["email"] = Value::Null;
     assert!(matches!(
-        render(Topic::OrderCreated, "S", &o),
+        render(Topic::EmailConfirmation, "S", &o),
         Err(RenderError::NoRecipient)
     ));
     o["email"] = " ".into();
@@ -82,7 +82,7 @@ fn missing_email_is_an_error() {
 
 #[test]
 fn subject_header_injection_is_flattened() {
-    let e = render(Topic::OrderCreated, "Evil\r\nBcc: x@y.test", &order())
+    let e = render(Topic::EmailConfirmation, "Evil\r\nBcc: x@y.test", &order())
         .expect("r")
         .expect("e");
     assert!(
@@ -102,7 +102,7 @@ async fn ses_gets_the_tenant_the_event_and_the_message() {
         .mount(&server)
         .await;
     let mailer = Mailer::new(ses(&server));
-    let mut e = render(Topic::OrderCreated, "Demo", &order())
+    let mut e = render(Topic::EmailConfirmation, "Demo", &order())
         .expect("r")
         .expect("e");
     e.reply_to = Some("help@example.test".into());
@@ -111,7 +111,7 @@ async fn ses_gets_the_tenant_the_event_and_the_message() {
         shop_name: "Café \"Demo\"",
         from: "orders@shop.test",
         event_id: Uuid::from_u128(9),
-        topic: Topic::OrderCreated,
+        topic: Topic::EmailConfirmation,
     };
     assert_eq!(mailer.send(&e, &sender).await.expect("send"), "ses-1");
 
@@ -124,7 +124,7 @@ async fn ses_gets_the_tenant_the_event_and_the_message() {
         body["EmailTags"],
         json!([
             {"Name": "event_id", "Value": "00000000-0000-0000-0000-000000000009"},
-            {"Name": "topic", "Value": "order_created"},
+            {"Name": "topic", "Value": "email_order_confirmation"},
         ])
     );
     let raw = base64::engine::general_purpose::STANDARD
@@ -174,15 +174,17 @@ async fn a_refusal_by_ses_is_an_error_that_says_why() {
 /// A resent email reads the same as the first one.
 #[test]
 fn resends_use_the_same_template() {
-    for (first, again) in [
-        (Topic::OrderCreated, Topic::ResendConfirmation),
-        (Topic::OrderFulfilled, Topic::ResendShipped),
-    ] {
-        assert_eq!(
-            render(first, "Demo", &order()).expect("first"),
-            render(again, "Demo", &order()).expect("again")
-        );
-    }
+    assert_eq!(
+        render(Topic::OrderFulfilled, "Demo", &order()).expect("first"),
+        render(Topic::ResendShipped, "Demo", &order()).expect("again")
+    );
+}
+
+/// Anyone can place an order with somebody else's address.
+#[test]
+fn an_order_alone_sends_no_email() {
+    let mail = render(Topic::OrderCreated, "Demo", &order()).expect("render");
+    assert_eq!(mail, None);
 }
 
 fn ses(server: &MockServer) -> aws_sdk_sesv2::Client {

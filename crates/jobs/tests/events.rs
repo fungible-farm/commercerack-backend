@@ -240,7 +240,7 @@ fn skipped(d: &Delivery) -> bool {
 async fn one_event_is_one_email(pool: PgPool) {
     let shop = shop(&pool, "aa", Some("orders@a.test")).await;
     let order = order(&pool, shop).await;
-    let event = emit(&pool, shop, Topic::OrderCreated, order).await;
+    let event = emit(&pool, shop, Topic::EmailConfirmation, order).await;
     let (server, mailer) = ses(200).await;
     let (x, y) = tokio::join!(
         deliver(&pool, &mailer, shop, event),
@@ -286,9 +286,9 @@ async fn nothing_is_sent_without_a_reason(pool: PgPool) {
         shop(&pool, "bb", None).await,
     );
     let (of_a, of_b) = (order(&pool, a).await, order(&pool, b).await);
-    let created = emit(&pool, a, Topic::OrderCreated, of_a).await;
+    let created = emit(&pool, a, Topic::EmailConfirmation, of_a).await;
     let cancelled = emit(&pool, a, Topic::OrderCancelled, of_a).await;
-    let no_sender = emit(&pool, b, Topic::OrderCreated, of_b).await;
+    let no_sender = emit(&pool, b, Topic::EmailConfirmation, of_b).await;
     let (server, mailer) = ses(200).await;
     for (shop, event, why) in [
         (b, created, "an event of another shop"),
@@ -356,7 +356,7 @@ async fn own_wording_is_used_or_the_built_in_one(pool: PgPool) {
         .await
         .expect("contact");
     let (server, mailer) = ses(200).await;
-    for topic in [Topic::OrderCreated, Topic::OrderPaid] {
+    for topic in [Topic::EmailConfirmation, Topic::OrderPaid] {
         let event = emit(&pool, shop, topic, order).await;
         let d = deliver(&pool, &mailer, shop, event).await.expect("send");
         assert_eq!(d, sent());
@@ -470,7 +470,7 @@ async fn the_relay_empties_the_outbox_then_rests(pool: PgPool) {
     let s = shop(&pool, "aa", None).await;
     let o = order(&pool, s).await;
     for _ in 0..101 {
-        emit(&pool, s, Topic::OrderCreated, o).await; // one more than a batch
+        emit(&pool, s, Topic::EmailConfirmation, o).await; // one more than a batch
     }
     let hour = Duration::from_secs(3600);
     let relay = tokio::spawn(commercerack_jobs::relay_loop(pool.clone(), Bus::Log, hour));

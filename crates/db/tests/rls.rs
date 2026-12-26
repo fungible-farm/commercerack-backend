@@ -1,6 +1,6 @@
 //! Tenant isolation: RLS must hide other shops' rows inside tenant_tx, and fail closed without a tenant.
-use commercerack_core::new_id;
-use commercerack_db::{MIGRATOR, tenant_tx};
+use commercerack_core::{Error, new_id};
+use commercerack_db::{MIGRATOR, map_err, tenant_tx};
 use sqlx::PgPool;
 
 async fn shop(pool: &PgPool, handle: &str) -> uuid::Uuid {
@@ -268,4 +268,49 @@ async fn login_bypasses_rls_detects_superuser_and_narrow_roles(pool: PgPool) {
             .await
             .expect("drop role");
     }
+}
+
+/// Every tenant tx has its limits, they end with it, and running into one is `Busy`, not a server fault.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn tenant_transactions_have_limits(pool: PgPool) {
+    const LIMITS: &str = "SELECT current_user::text, current_setting('statement_timeout'), \
+        current_setting('lock_timeout'), current_setting('idle_in_transaction_session_timeout')";
+    type Limits = (String, String, String, String);
+    let a = shop(&pool, "shop-a").await;
+    let mut tx = tenant_tx(&pool, a).await.expect("tx");
+    let (role, statement, lock, idle): Limits = sqlx::query_as(LIMITS)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("in");
+    assert_eq!(
+        [&*role, &*statement, &*lock, &*idle],
+        ["crk_app", "15s", "5s", "30s"]
+    );
+
+    // another tx that waits for a lock this one holds
+    sqlx::query("SELECT 1 FROM shops FOR UPDATE")
+        .execute(&mut *tx)
+        .await
+        .expect("lock");
+    let mut other = tenant_tx(&pool, a).await.expect("tx");
+    sqlx::query("SET LOCAL lock_timeout = '50ms'")
+        .execute(&mut *other)
+        .await
+        .expect("shorter, for the test");
+    let e = sqlx::query("SELECT 1 FROM shops FOR UPDATE")
+        .execute(&mut *other)
+        .await
+        .expect_err("waits");
+    assert!(matches!(map_err(e), Error::Busy));
+    drop(other);
+
+    tx.commit().await.expect("commit");
+    let mut conn = pool.acquire().await.expect("conn");
+    let (role, statement, ..): Limits = sqlx::query_as(LIMITS)
+        .fetch_one(&mut *conn)
+        .await
+        .expect("after");
+    assert_ne!(role, "crk_app", "gone with the tx");
+    assert_eq!(statement, "0", "gone with the tx");
 }
