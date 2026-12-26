@@ -71,6 +71,8 @@ pub enum Ineligible {
     AddressAlreadyUsed,
     /// Once-per-address code, but the shipping address has no usable street line (`address_key` = `None`).
     AddressRequired,
+    /// Once-per-customer code on a guest cart: only a signed-in customer can use it (owner, 2026-12-26).
+    SignInRequired,
 }
 
 impl std::fmt::Display for Ineligible {
@@ -96,6 +98,7 @@ impl std::fmt::Display for Ineligible {
             Ineligible::AddressRequired => {
                 f.write_str("discount code needs a shipping address with a street line")
             }
+            Ineligible::SignInRequired => f.write_str("sign in to use this discount code"),
         }
     }
 }
@@ -145,9 +148,15 @@ pub fn amount(r: &Rule, subtotal_minor: i64, now: DateTime<Utc>) -> Result<i64, 
     Ok(raw.min(sub))
 }
 
-/// Once-per-customer key: one inbox = one key. Lowercased, `+tag` stripped, provider rules
-/// (Gmail/Googlemail dots) via `structured-email-address`; googlemail.com → gmail.com.
-/// Unparseable input → trimmed + lowercased (never empty for non-empty input).
+/// `once_key` of a signed-in customer for once-per-customer codes.
+#[must_use]
+pub fn customer_key(customer_id: uuid::Uuid) -> String {
+    format!("customer:{customer_id}")
+}
+
+/// Guest-era once-per-customer key (kept for `repo::backfill_once_keys`): one inbox = one key. Lowercased,
+/// `+tag` stripped, provider rules (Gmail/Googlemail dots) via `structured-email-address`; googlemail.com →
+/// gmail.com. Unparseable input → trimmed + lowercased (never empty for non-empty input).
 /// e.g. `R.E.X+a@Gmail.com` → `rex@gmail.com`.
 #[must_use]
 pub fn email_key(email: &str) -> String {

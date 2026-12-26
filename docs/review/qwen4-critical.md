@@ -763,16 +763,7 @@ Scope read in full: `src/{lib,amount,config,http,ledger,status,sweep}.rs`, `test
 
 ## Findings
 
-### 1. HIGH — Auto-refund sweep races a lost dispute → the customer is paid twice
-`crates/payments/src/sweep.rs:95-97` (read), `sweep.rs:200-240` (refund)
-
-The `owed` snapshot (`refund_due_minor - dispute_unapplied_minor`) is read, the tx is dropped (`sweep.rs:104`), and only *then* is the Stripe refund created (`sweep.rs:210-214`). A `charge.dispute.closed` (lost) webhook landing in that window increments `dispute_unapplied_minor` (`ledger.rs:363-370`) *after* the sweep already decided the money was still refundable.
-
-**Scenario**: order paid by intent A; stray intent B captures 1999 → order rejects → `refund_due_minor = 1999`. Sweep reads `owed = 1999`. Before the Stripe call, the shopper disputes B and loses: `settle_dispute` computes `room = captured(1999) − refund_due(1999) = 0`, books `dispute_unapplied_minor = 1999` — the bank has already returned the money. The sweep, working from its stale snapshot, still calls `CreateRefund` for 1999. The customer receives the funds twice and the shop eats both. The test `lost_dispute_only_reverses_what_the_order_took` only covers the *sequential* ordering, not this race.
-
-**Fix (minimal)**: reserve before calling Stripe. In a tenant tx, atomically `UPDATE payment_intents SET refund_requested_minor = refund_due_minor - dispute_unapplied_minor WHERE id = $1 AND refund_requested_minor < refund_due_minor - dispute_unapplied_minor RETURNING …`, commit, then call Stripe with the reserved amount; on Stripe failure, decrement `refund_requested_minor` back (compensating update) or let the next sweep retry the same idempotency key. The `FOR UPDATE` row lock plus the reserved amount closes the window.
-
-### 2. HIGH — `UnknownIntent` consumes the webhook event instead of rolling back; an orphaned intent can never pay its order
+### 1. HIGH — `UnknownIntent` consumes the webhook event instead of rolling back; an orphaned intent can never pay its order
 `crates/payments/src/ledger.rs:126-128`
 
 ```rust
@@ -787,28 +778,28 @@ The comment says "rollback", but the code returns `Ok` and lets the `Tx` drop �
 
 **Fix (minimal)**: two parts. (a) Make the code match the comment: `tx.rollback().await.db()?;` before returning `UnknownIntent`, so Stripe retries the event for up to 3 days. (b) Better, heal the orphan: when `shop_id`/`order_id` are present in the event/PI metadata (they always are — set at `http.rs:190-193`, and disputes resolve metadata via the PI retrieve at `http.rs:274-283`), insert the missing `payment_intents` row from that metadata instead of discarding the event. At minimum, log `UnknownIntent` at `error` level so operators see the gap.
 
-### 3. LOW — Reconcile uses a deterministic synthetic event id; a repeat status is permanently swallowed
+### 2. LOW — Reconcile uses a deterministic synthetic event id; a repeat status is permanently swallowed
 `crates/payments/src/sweep.rs:153` (`format!("reconcile:{pi}:{status}")`)
 
 Reconcile events are deduped in `stripe_events` like real webhooks. If a local status oscillates back to a value previously reconciled (e.g. `processing` → webhook `requires_payment_method` after an async debit failure → Stripe retry brings it back to `processing`), the event id `reconcile:<pi>:Processing` already exists, `apply_event` returns `Applied::Duplicate` (`ledger.rs:113-117`) and the status transition is silently skipped. The intent can sit locally stale beyond the 7-day reconcile window.
 
 **Fix**: make the synthetic id unique per attempt, e.g. `reconcile:{pi}:{status}:{now_nanos}` (reconcile is already guarded by the `t.status != local` filter and the intent-row lock, so it doesn't need event dedup), or pass a flag to `apply_event` to skip the `stripe_events` insert for reconciliations.
 
-### 4. LOW — One failing shop aborts the whole sweep
+### 3. LOW — One failing shop aborts the whole sweep
 `crates/payments/src/sweep.rs:86, 106-113`
 
 `self.reconcile(shop).await?` and `ledger::apply_event`'s `?` propagate out of `run_once`. A single shop with a persistently failing webhook application (e.g. a constraint violation from a malformed ledger row) stops reconciliation, cancellation, **and auto-refunds for every shop after it** on that run, indefinitely — captured money on cancelled orders goes un-refunded.
 
 **Fix**: per-shop error isolation: wrap each shop's work, `tracing::error!` and `continue` on failure (optionally record the failing shop id for alerting), returning `Ok(r)` at the end.
 
-### 5. LOW — Currency unit refusal list is a hardcoded snapshot of Stripe behaviour
+### 4. LOW — Currency unit refusal list is a hardcoded snapshot of Stripe behaviour
 `crates/payments/src/amount.rs:14` (`UNSUPPORTED`), `amount.rs:22-31`
 
 The guard rejects 7 named currencies and anything `Currency::from_str` doesn't know, but accepts every other code Stripe knows. If Stripe adds a currency whose `amount` unit differs from the ISO minor unit (or reclassifies one), orders in that currency are charged at the wrong factor (×10/×100/÷10) with no error. The module docs call this an owner decision, so this is a residual-risk note rather than a bug today.
 
 **Fix**: keep the deny-list but add a CI/integration check that round-trips a known amount for every currency the shop actually enables, or restrict checkout to an explicit *allow*-list of currencies the shop supports.
 
-### 6. LOW — `stripe_unparsed_events` retains full webhook payloads (PII) with no retention policy
+### 5. LOW — `stripe_unparsed_events` retains full webhook payloads (PII) with no retention policy
 `crates/payments/src/http.rs:243-262`, `crates/db/migrations/20261221050000_review_round4.sql:5-14`
 
 Authentic-but-unparseable events are stored verbatim (including customer email, payment-method ids, card details Stripe chose to include) in a non-RLS platform table, keyed by event id, with only `attempts`/`last_seen_at` bookkeeping and no purge. This is an unbounded PII store outside the tenant deletion story (`ON DELETE CASCADE` doesn't apply — the table has no `shop_id`).

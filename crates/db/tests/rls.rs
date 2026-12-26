@@ -138,6 +138,14 @@ async fn crk_app_grants_are_narrow(pool: PgPool) {
             "write oidc_revocations",
         ),
         (
+            "SELECT count(*) FROM oidc_webhook_events",
+            "read oidc_webhook_events",
+        ),
+        (
+            "DELETE FROM oidc_webhook_events",
+            "delete oidc_webhook_events",
+        ),
+        (
             "UPDATE shop_domains SET is_primary = false",
             "edit shop_domains",
         ),

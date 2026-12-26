@@ -69,6 +69,20 @@ pub struct Order {
     pub created_at: DateTime<Utc>,
 }
 
+/// Event kinds a shopper may see (owner decision 2026-12-26, allow-list): anything else on the timeline
+/// (`payment_anomaly`, `refund_required`, `auto_refund*`, `restocked`, staff edits, …) is for operators.
+pub const SHOPPER_EVENTS: &[&str] = &["placed", "payment", "fulfilled", "cancelled"];
+
+impl Order {
+    /// The storefront view: only `SHOPPER_EVENTS` on the timeline.
+    #[must_use]
+    pub fn for_shopper(mut self) -> Self {
+        self.events
+            .retain(|e| SHOPPER_EVENTS.contains(&e.kind.as_str()));
+        self
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize, utoipa::IntoParams)]
 pub struct OrderQuery {
     pub limit: Option<i64>,
@@ -136,7 +150,8 @@ pub async fn checkout(
         .clone()
         .ok_or_else(|| Error::invalid("shipping_address is required"))?;
     preflight(tx, &c, cart_id, who).await?;
-    let customer_id = match c.customer_id.or(who) {
+    let signed_in = c.customer_id.or(who); // a guest row from ensure_guest is not a sign-in
+    let customer_id = match signed_in {
         Some(id) => id,
         None => customer::ensure_guest(tx, shop_id, &email).await?,
     };
@@ -170,7 +185,7 @@ pub async fn checkout(
             shop_id,
             d.discount_id,
             id,
-            &email,
+            signed_in,
             &ship,
             d.amount.amount_minor,
         )
