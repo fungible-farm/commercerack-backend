@@ -18,6 +18,7 @@
 mod bus;
 pub mod mail;
 mod once;
+mod supervise;
 
 pub use bus::{Bus, Detail, SOURCE};
 pub use once::{PassReport, run_once};
@@ -28,6 +29,8 @@ use std::time::Duration;
 use commercerack_events as events;
 use commercerack_payments::sweep::{SweepReport, Sweeper};
 use sqlx::PgPool;
+use supervise::{Loops, repeat};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 #[derive(Debug, thiserror::Error)]
@@ -75,22 +78,23 @@ pub async fn relay_once(pool: &PgPool, bus: &Bus, limit: i64) -> Result<usize, J
 /// Events per relay tx. The rows stay locked while the bus is called.
 const RELAY_BATCH: i64 = 100;
 
-/// Relay forever: batches of `RELAY_BATCH`, sleep `idle` when the outbox is empty.
-pub async fn relay_loop(pool: PgPool, bus: Bus, idle: Duration) {
-    loop {
+/// Relay until `stop`: batches of `RELAY_BATCH`, sleep `idle` when the outbox is empty.
+pub async fn relay_loop(pool: PgPool, bus: Bus, idle: Duration, stop: CancellationToken) {
+    repeat(stop, || async {
         match relay_once(&pool, &bus, RELAY_BATCH).await {
-            Ok(n) if i64::try_from(n) == Ok(RELAY_BATCH) => continue,
+            Ok(n) if i64::try_from(n) == Ok(RELAY_BATCH) => return Duration::ZERO,
             Ok(_) => {}
             Err(e) => tracing::error!(error = %e, "outbox relay"),
         }
-        tokio::time::sleep(idle).await;
-    }
+        idle
+    })
+    .await;
 }
 
-/// `commercerack worker`: relay loop and sweeps until `shutdown`.
+/// `commercerack worker`: relay loop and sweeps until `shutdown`. Passes under way then finish.
 ///
 /// # Errors
-/// Bad payments configuration.
+/// Bad payments configuration, or a loop that ended by itself (see `supervise`).
 pub async fn run(
     pool: PgPool,
     bus: Bus,
@@ -98,40 +102,47 @@ pub async fn run(
     sweeps: Sweeps,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), JobsError> {
-    let relay = tokio::spawn(relay_loop(pool.clone(), bus, idle));
-    let sessions = tokio::spawn(purge_sessions_loop(pool.clone(), PURGE_SESSIONS_EVERY));
-    let imports = tokio::spawn(imports_loop(pool.clone(), idle.max(SHOPS_SWEEP_MIN)));
-    let carts = (sweeps.cart_ttl_days != 0)
-        .then(|| tokio::spawn(purge_carts_loop(pool.clone(), sweeps.cart_ttl_days)));
-    let expiry = sweeps
-        .pending_ttl
-        .filter(|t| !t.is_zero())
-        .map(|ttl| tokio::spawn(expire_loop(pool.clone(), ttl, sweep_every(ttl))));
-    let payments = match &sweeps.payments {
-        Some(cfg) => {
-            let s = Sweeper::new(pool.clone(), cfg)
-                .map_err(|e| JobsError::Worker(format!("payments client: {e}")))?;
-            Some(tokio::spawn(payments_loop(s, idle.max(SHOPS_SWEEP_MIN))))
-        }
+    let sweeper = match &sweeps.payments {
+        Some(cfg) => Some(
+            Sweeper::new(pool.clone(), cfg)
+                .map_err(|e| JobsError::Worker(format!("payments client: {e}")))?,
+        ),
         None => None,
     };
-    shutdown.await;
-    relay.abort();
-    sessions.abort();
-    imports.abort();
-    for h in [carts, expiry, payments].into_iter().flatten() {
-        h.abort();
+    let shops = idle.max(SHOPS_SWEEP_MIN);
+    let mut loops = Loops::default();
+    let p = pool.clone();
+    loops.start("relay", |stop| relay_loop(p, bus, idle, stop));
+    let p = pool.clone();
+    loops.start("sessions", |stop| {
+        purge_sessions_loop(p, PURGE_SESSIONS_EVERY, stop)
+    });
+    let p = pool.clone();
+    loops.start("imports", |stop| imports_loop(p, shops, stop));
+    if sweeps.cart_ttl_days != 0 {
+        let p = pool.clone();
+        loops.start("carts", |stop| {
+            purge_carts_loop(p, sweeps.cart_ttl_days, stop)
+        });
     }
-    Ok(())
+    if let Some(ttl) = sweeps.pending_ttl.filter(|t| !t.is_zero()) {
+        loops.start("expiry", |stop| {
+            expire_loop(pool, ttl, sweep_every(ttl), stop)
+        });
+    }
+    if let Some(s) = sweeper {
+        loops.start("payments", |stop| payments_loop(s, shops, stop));
+    }
+    loops.run_until(shutdown).await
 }
 
 /// Shortest period between sweeps that read every shop (payments, imports).
 const SHOPS_SWEEP_MIN: Duration = Duration::from_secs(5);
 
 /// Reconcile stale open intents with Stripe, cancel intents of cancelled orders and refund captures the
-/// order did not take, forever.
-async fn payments_loop(s: Sweeper, every: Duration) {
-    loop {
+/// order did not take, until `stop`.
+async fn payments_loop(s: Sweeper, every: Duration, stop: CancellationToken) {
+    repeat(stop, || async {
         match payments_tick(&s).await {
             Ok(Some(r)) => tracing::info!(
                 cancelled = r.cancelled,
@@ -142,8 +153,9 @@ async fn payments_loop(s: Sweeper, every: Duration) {
             Ok(None) => {}
             Err(e) => tracing::error!(error = %e, "payments sweep"),
         }
-        tokio::time::sleep(every).await;
-    }
+        every
+    })
+    .await;
 }
 
 /// One payments sweep (`Sweeper::run_once`). `Some` only when it cancelled or refunded something,
@@ -218,14 +230,15 @@ pub async fn expire_pending(pool: &PgPool, ttl: Duration) -> Result<usize, JobsE
     Ok(n)
 }
 
-/// Run `expire_pending` every `every` until aborted.
-pub async fn expire_loop(pool: PgPool, ttl: Duration, every: Duration) {
-    loop {
+/// Run `expire_pending` every `every` until `stop`.
+async fn expire_loop(pool: PgPool, ttl: Duration, every: Duration, stop: CancellationToken) {
+    repeat(stop, || async {
         if let Err(e) = expire_pending(&pool, ttl).await {
             tracing::error!(error = %e, "order expiry");
         }
-        tokio::time::sleep(every).await;
-    }
+        every
+    })
+    .await;
 }
 
 /// Expired sessions deleted per statement (short row locks; the loop repeats while a batch is full).
@@ -245,14 +258,15 @@ pub async fn imports(pool: &PgPool, budget: Duration) -> Result<usize, JobsError
         .map_err(|e| JobsError::Worker(format!("imports: {e}")))
 }
 
-/// Run `imports` every `every` until aborted.
-async fn imports_loop(pool: PgPool, every: Duration) {
-    loop {
+/// Run `imports` every `every` until `stop`.
+async fn imports_loop(pool: PgPool, every: Duration, stop: CancellationToken) {
+    repeat(stop, || async {
         if let Err(e) = imports(&pool, Duration::from_mins(1)).await {
             tracing::error!(error = %e, "imports");
         }
-        tokio::time::sleep(every).await;
-    }
+        every
+    })
+    .await;
 }
 
 /// Delete expired sessions (`lookup_session` already ignores them; this bounds table growth).
@@ -279,16 +293,17 @@ pub async fn purge_sessions(pool: &PgPool) -> Result<u64, JobsError> {
     }
 }
 
-/// Run `purge_sessions` every `every` until aborted.
-pub async fn purge_sessions_loop(pool: PgPool, every: Duration) {
-    loop {
+/// Run `purge_sessions` every `every` until `stop`.
+async fn purge_sessions_loop(pool: PgPool, every: Duration, stop: CancellationToken) {
+    repeat(stop, || async {
         match purge_sessions(&pool).await {
             Ok(0) => {}
             Ok(n) => tracing::info!(sessions = n, "purged expired sessions"),
             Err(e) => tracing::error!(error = %e, "session purge"),
         }
-        tokio::time::sleep(every).await;
-    }
+        every
+    })
+    .await;
 }
 
 /// Carts deleted per shop per pass (the rest wait for the next pass).
@@ -312,16 +327,17 @@ pub async fn purge_carts(pool: &PgPool, days: u32) -> Result<u64, JobsError> {
     Ok(n)
 }
 
-/// Run `purge_carts` every hour until aborted.
-async fn purge_carts_loop(pool: PgPool, days: u32) {
-    loop {
+/// Run `purge_carts` every hour until `stop`.
+async fn purge_carts_loop(pool: PgPool, days: u32, stop: CancellationToken) {
+    repeat(stop, || async {
         match purge_carts(&pool, days).await {
             Ok(0) => {}
             Ok(n) => tracing::info!(carts = n, "purged old carts"),
             Err(e) => tracing::error!(error = %e, "cart purge"),
         }
-        tokio::time::sleep(Duration::from_hours(1)).await;
-    }
+        Duration::from_hours(1)
+    })
+    .await;
 }
 
 #[cfg(test)]

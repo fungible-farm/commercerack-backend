@@ -1,6 +1,8 @@
 //! Staff side of an order: search, tags, notes and shipments. Nothing here reaches the storefront, which
 //! serves [`Order`] itself.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use commercerack_core::{Address, Error, new_id, normalize_tags};
 use commercerack_db::{DbResultExt, Tx};
@@ -11,7 +13,7 @@ use uuid::Uuid;
 use commercerack_events::Topic;
 use commercerack_inventory as inventory;
 
-use crate::{FinancialStatus, ORDER_COLS, Order, OrderRow, hydrate, state};
+use crate::{FinancialStatus, ORDER_COLS, Order, OrderRow, by_order, hydrate_all, state};
 
 /// An order as staff see it.
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -100,64 +102,89 @@ pub async fn search(tx: &mut Tx, q: &StaffOrderQuery) -> Result<Vec<StaffOrder>,
     .fetch_all(&mut **tx)
     .await
     .db()?;
-    let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
-        let o = hydrate(tx, r).await?;
-        out.push(with_staff_side(tx, o).await?);
-    }
-    Ok(out)
+    let orders = hydrate_all(tx, rows).await?;
+    with_staff_side(tx, orders).await
 }
 
 pub async fn get(tx: &mut Tx, id: Uuid) -> Result<StaffOrder, Error> {
     let o = crate::get(tx, id).await?;
-    with_staff_side(tx, o).await
+    let mut one = with_staff_side(tx, vec![o]).await?;
+    one.pop().ok_or(Error::NotFound)
 }
 
-async fn with_staff_side(tx: &mut Tx, order: Order) -> Result<StaffOrder, Error> {
-    let tags = sqlx::query_scalar("SELECT tags FROM orders WHERE id = $1")
-        .bind(order.id)
-        .fetch_one(&mut **tx)
-        .await
-        .db()?;
-    let notes = sqlx::query_as(
-        "SELECT id, author, body, created_at FROM order_notes WHERE order_id = $1 ORDER BY id",
+/// Tags, notes and shipments of all `orders`: three statements, however many orders.
+async fn with_staff_side(tx: &mut Tx, orders: Vec<Order>) -> Result<Vec<StaffOrder>, Error> {
+    let ids: Vec<Uuid> = orders.iter().map(|o| o.id).collect();
+    let tags: Vec<(Uuid, Vec<String>)> =
+        sqlx::query_as("SELECT id, tags FROM orders WHERE id = ANY($1)")
+            .bind(&ids)
+            .fetch_all(&mut **tx)
+            .await
+            .db()?;
+    let mut tags: HashMap<Uuid, Vec<String>> = tags.into_iter().collect();
+    let notes: Vec<(Uuid, Uuid, String, String, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT order_id, id, author, body, created_at FROM order_notes WHERE order_id = ANY($1) ORDER BY id",
     )
-    .bind(order.id)
+    .bind(&ids)
     .fetch_all(&mut **tx)
     .await
     .db()?;
+    let mut notes = by_order(
+        notes
+            .into_iter()
+            .map(|(order, id, author, body, created_at)| {
+                (
+                    order,
+                    Note {
+                        id,
+                        author,
+                        body,
+                        created_at,
+                    },
+                )
+            }),
+    );
     #[allow(clippy::type_complexity)]
     let shipped: Vec<(
+        Uuid,
         Uuid,
         Option<String>,
         Option<String>,
         DateTime<Utc>,
         sqlx::types::Json<Vec<ShippedLine>>,
     )> = sqlx::query_as(
-        "SELECT f.id, f.tracking, f.carrier, f.created_at, \
+        "SELECT f.order_id, f.id, f.tracking, f.carrier, f.created_at, \
            jsonb_agg(jsonb_build_object('line_id', l.order_line_id, 'quantity', l.quantity) ORDER BY l.order_line_id) \
          FROM fulfillments f JOIN fulfillment_lines l ON l.fulfillment_id = f.id \
-         WHERE f.order_id = $1 GROUP BY f.id ORDER BY f.created_at, f.id",
+         WHERE f.order_id = ANY($1) GROUP BY f.id ORDER BY f.created_at, f.id",
     )
-    .bind(order.id)
+    .bind(&ids)
     .fetch_all(&mut **tx)
     .await
     .db()?;
-    Ok(StaffOrder {
-        order,
-        tags,
-        notes,
-        fulfillments: shipped
-            .into_iter()
-            .map(|(id, tracking, carrier, created_at, lines)| Fulfillment {
-                id,
-                tracking,
-                carrier,
-                lines: lines.0,
-                created_at,
-            })
-            .collect(),
-    })
+    let mut shipped = by_order(shipped.into_iter().map(
+        |(order, id, tracking, carrier, created_at, lines)| {
+            (
+                order,
+                Fulfillment {
+                    id,
+                    tracking,
+                    carrier,
+                    lines: lines.0,
+                    created_at,
+                },
+            )
+        },
+    ));
+    Ok(orders
+        .into_iter()
+        .map(|order| StaffOrder {
+            tags: tags.remove(&order.id).unwrap_or_default(),
+            notes: notes.remove(&order.id).unwrap_or_default(),
+            fulfillments: shipped.remove(&order.id).unwrap_or_default(),
+            order,
+        })
+        .collect())
 }
 
 pub async fn add_note(

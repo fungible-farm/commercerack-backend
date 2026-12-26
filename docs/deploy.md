@@ -118,6 +118,13 @@ Config = defaults ← `CRK_*` env (figment). Stripe and PayPal vars are **unpref
   ```
   `serve` and `worker` migrate when they start, so their login must own the schema.
 - Managed PG (RDS/Cloud SQL/Neon): fine; connections = `CRK_DB_MAX_CONNECTIONS` × (api replicas + workers) + headroom.
+- 🚩 PG16+: end that `GRANT` with `WITH INHERIT TRUE, SET TRUE`. The login that ran the first migration is a member
+  already, with both off, and a plain `GRANT` by the superuser leaves them off: the worker then logs `permission
+  denied to set role "crk_relay"` and no event or email leaves the outbox. Check, must be `t, t, t`:
+  ```sql
+  SELECT pg_has_role('commercerack', 'crk_app', 'SET'), pg_has_role('commercerack', 'crk_relay', 'SET'),
+         pg_has_role('commercerack', 'crk_platform', 'USAGE');
+  ```
 
 ### AWS Lambda / scale to zero
 
@@ -256,7 +263,7 @@ Deploy credentials (registry push, cluster) are not in either repo: **operator c
 
 - [ ] `STRIPE_*` live keys, webhook endpoint + secret, domains registered
 - [ ] `PAYPAL_*`: live app, `PAYPAL_ENV=live`, webhook on `/webhooks/paypal` ([payments.md](payments.md#paypal))
-- [ ] DB login is non-superuser, member of `crk_app` + `crk_relay`; `CREATEROLE` removed after first migrate
+- [ ] DB login is non-superuser, member of `crk_app` + `crk_relay` with `SET` (query in §3); `CREATEROLE` removed after first migrate
 - [ ] `CRK_CORS_ORIGINS` lists exactly the web/Capacitor origins in use
 - [ ] `CRK_TRUSTED_PROXY_HOPS` matches the proxy chain; API port not public
 - [ ] Media on S3 or a persistent volume (image default `/tmp/media` is ephemeral)

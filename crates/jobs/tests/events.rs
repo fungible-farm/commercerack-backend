@@ -473,7 +473,12 @@ async fn the_relay_empties_the_outbox_then_rests(pool: PgPool) {
         emit(&pool, s, Topic::EmailConfirmation, o).await; // one more than a batch
     }
     let hour = Duration::from_secs(3600);
-    let relay = tokio::spawn(commercerack_jobs::relay_loop(pool.clone(), Bus::Log, hour));
+    let relay = tokio::spawn(commercerack_jobs::relay_loop(
+        pool.clone(),
+        Bus::Log,
+        hour,
+        tokio_util::sync::CancellationToken::new(),
+    ));
     tokio::time::timeout(Duration::from_secs(15), async {
         while waiting().await > 0 {
             tokio::time::sleep(Duration::from_millis(20)).await;

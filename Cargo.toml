@@ -66,6 +66,7 @@ tower = { version = "0.5", features = ["util"] }
 axum-server = { version = "0.9", default-features = false } # axum::serve has no header timeout
 hyper-util = { version = "0.1", features = ["tokio"] }
 tokio-stream = "0.1"
+tokio-util = "0.7" # CancellationToken
 tower-http = { version = "0.6", features = ["trace", "cors", "set-header", "timeout"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }

@@ -5,6 +5,8 @@
 pub mod desk;
 pub use commercerack_rules::order as state;
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use commercerack_cart as cart;
 use commercerack_core::{Address, Currency, Error, Money, money::parse_currency, new_id};
@@ -517,39 +519,95 @@ pub async fn list(
     .fetch_all(&mut **tx)
     .await
     .db()?;
-    let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
-        out.push(hydrate(tx, r).await?);
-    }
-    Ok(out)
+    hydrate_all(tx, rows).await
 }
 
 async fn hydrate(tx: &mut Tx, r: OrderRow) -> Result<Order, Error> {
-    let cur: Currency = parse_currency(&r.currency)?;
-    let m = |a| Money::new(a, cur);
-    #[allow(clippy::type_complexity)]
-    let lines: Vec<(Uuid, Option<Uuid>, Option<Uuid>, Option<String>, String, String, i64, i32, i64, i32)> = sqlx::query_as(
-        "SELECT id, variant_id, product_id, sku, title, variant_title, unit_price_minor, quantity, total_minor, fulfilled_qty \
-         FROM order_lines WHERE order_id = $1 ORDER BY id",
+    let mut one = hydrate_all(tx, vec![r]).await?;
+    one.pop().ok_or(Error::NotFound)
+}
+
+#[derive(sqlx::FromRow)]
+struct LineRow {
+    order_id: Uuid,
+    id: Uuid,
+    variant_id: Option<Uuid>,
+    product_id: Option<Uuid>,
+    sku: Option<String>,
+    title: String,
+    variant_title: String,
+    unit_price_minor: i64,
+    quantity: i32,
+    total_minor: i64,
+    fulfilled_qty: i32,
+}
+
+/// Rows with the id of their order, as lists per order; each list keeps the order of the rows.
+fn by_order<T>(rows: impl IntoIterator<Item = (Uuid, T)>) -> HashMap<Uuid, Vec<T>> {
+    let mut m: HashMap<Uuid, Vec<T>> = HashMap::new();
+    for (id, t) in rows {
+        m.entry(id).or_default().push(t);
+    }
+    m
+}
+
+/// Lines, address and timeline of all `rows`: three statements, however many orders. Keeps their order.
+async fn hydrate_all(tx: &mut Tx, rows: Vec<OrderRow>) -> Result<Vec<Order>, Error> {
+    let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+    let lines: Vec<LineRow> = sqlx::query_as(
+        "SELECT order_id, id, variant_id, product_id, sku, title, variant_title, unit_price_minor, quantity, \
+           total_minor, fulfilled_qty FROM order_lines WHERE order_id = ANY($1) ORDER BY id",
     )
-    .bind(r.id)
+    .bind(&ids)
     .fetch_all(&mut **tx)
     .await
     .db()?;
-    let addr: Option<sqlx::types::Json<Address>> = sqlx::query_scalar(
-        "SELECT to_jsonb(a) - 'shop_id' - 'order_id' - 'kind' - 'created_at' - 'updated_at' FROM order_addresses a \
-         WHERE order_id = $1 AND kind = 'shipping'",
+    let mut lines = by_order(lines.into_iter().map(|l| (l.order_id, l)));
+    let addresses: Vec<(Uuid, sqlx::types::Json<Address>)> = sqlx::query_as(
+        "SELECT order_id, to_jsonb(a) - 'shop_id' - 'order_id' - 'kind' - 'created_at' - 'updated_at' \
+         FROM order_addresses a WHERE order_id = ANY($1) AND kind = 'shipping'",
     )
-    .bind(r.id)
-    .fetch_optional(&mut **tx)
+    .bind(&ids)
+    .fetch_all(&mut **tx)
     .await
     .db()?;
-    let events: Vec<(String, serde_json::Value, DateTime<Utc>)> =
-        sqlx::query_as("SELECT kind, data, created_at FROM order_events WHERE order_id = $1 ORDER BY created_at, id")
-            .bind(r.id)
-            .fetch_all(&mut **tx)
-            .await
-            .db()?;
+    let mut addresses: HashMap<Uuid, Address> =
+        addresses.into_iter().map(|(id, a)| (id, a.0)).collect();
+    let events: Vec<(Uuid, String, serde_json::Value, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT order_id, kind, data, created_at FROM order_events WHERE order_id = ANY($1) ORDER BY created_at, id",
+    )
+    .bind(&ids)
+    .fetch_all(&mut **tx)
+    .await
+    .db()?;
+    let mut events = by_order(events.into_iter().map(|(id, kind, data, created_at)| {
+        (
+            id,
+            OrderEvent {
+                kind,
+                data,
+                created_at,
+            },
+        )
+    }));
+    rows.into_iter()
+        .map(|r| {
+            let lines = lines.remove(&r.id).unwrap_or_default();
+            let events = events.remove(&r.id).unwrap_or_default();
+            let address = addresses.remove(&r.id);
+            assemble(r, lines, address, events)
+        })
+        .collect()
+}
+
+fn assemble(
+    r: OrderRow,
+    lines: Vec<LineRow>,
+    shipping_address: Option<Address>,
+    events: Vec<OrderEvent>,
+) -> Result<Order, Error> {
+    let cur: Currency = parse_currency(&r.currency)?;
+    let m = |a| Money::new(a, cur);
     Ok(Order {
         id: r.id,
         number: r.number,
@@ -567,43 +625,23 @@ async fn hydrate(tx: &mut Tx, r: OrderRow) -> Result<Order, Error> {
         financial_status: FinancialStatus::parse(&r.financial_status)
             .ok_or_else(|| Error::Internal("bad financial_status".into()))?,
         fulfillment_status: r.fulfillment_status,
-        shipping_address: addr.map(|a| a.0),
+        shipping_address,
         lines: lines
             .into_iter()
-            .map(
-                |(
-                    id,
-                    variant_id,
-                    product_id,
-                    sku,
-                    title,
-                    variant_title,
-                    unit,
-                    quantity,
-                    total,
-                    fulfilled,
-                )| OrderLine {
-                    id,
-                    variant_id,
-                    product_id,
-                    sku,
-                    title,
-                    variant_title,
-                    unit_price: m(unit),
-                    quantity,
-                    total: m(total),
-                    fulfilled_quantity: fulfilled,
-                },
-            )
-            .collect(),
-        events: events
-            .into_iter()
-            .map(|(kind, data, created_at)| OrderEvent {
-                kind,
-                data,
-                created_at,
+            .map(|l| OrderLine {
+                id: l.id,
+                variant_id: l.variant_id,
+                product_id: l.product_id,
+                sku: l.sku,
+                title: l.title,
+                variant_title: l.variant_title,
+                unit_price: m(l.unit_price_minor),
+                quantity: l.quantity,
+                total: m(l.total_minor),
+                fulfilled_quantity: l.fulfilled_qty,
             })
             .collect(),
+        events,
         cancelled_at: r.cancelled_at,
         created_at: r.created_at,
     })

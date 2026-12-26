@@ -23,10 +23,12 @@ serde_json.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["time", "sync"] }
+tokio-util.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 base64.workspace = true
 wiremock.workspace = true
 aws-sdk-sesv2.workspace = true
