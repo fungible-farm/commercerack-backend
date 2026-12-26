@@ -641,6 +641,18 @@ async fn open_qty(tx: &mut Tx, id: Uuid) -> Result<Vec<(Uuid, i32)>, Error> {
         .db()
 }
 
+/// Paid money that has not gone back and is not promised to a refund still waiting for its provider.
+async fn held(tx: &mut Tx, id: Uuid, fin: state::Fin) -> Result<i64, Error> {
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(sum(amount_minor), 0)::bigint FROM refunds WHERE order_id = $1 AND status = 'pending'",
+    )
+    .bind(id)
+    .fetch_one(&mut **tx)
+    .await
+    .db()?;
+    Ok((fin.paid_minor - fin.refunded_minor - pending).max(0))
+}
+
 /// Cancel an open order: release committed stock, give the discount use back, credit gift card tender;
 /// void the payment if no money moved. Paid orders stay paid (refund separately). Stripe is reconciled
 /// by the worker's payments sweep (`commercerack_payments::sweep`): it cancels the order's open intents,
@@ -655,9 +667,10 @@ pub async fn cancel(tx: &mut Tx, shop_id: Uuid, id: Uuid, reason: &str) -> Resul
     inventory::release(tx, shop_id, &qty, &format!("order:{id}")).await?;
     discount::repo::release_order(tx, id).await?;
     // gift card tender goes back to the cards; card/wallet money is refunded via the provider
-    let credited = giftcard::repo::refund_order(tx, shop_id, id).await?;
+    let held = held(tx, id, fin).await?;
+    let credited = giftcard::repo::refund_order(tx, shop_id, id, held).await?;
     let fin = if credited > 0 {
-        record_payment(
+        let out = record_payment(
             tx,
             shop_id,
             id,
@@ -667,6 +680,12 @@ pub async fn cancel(tx: &mut Tx, shop_id: Uuid, id: Uuid, reason: &str) -> Resul
             "gift_card",
         )
         .await?;
+        // the card was credited in this tx: an order that does not take the refund must undo it
+        if !matches!(out, Outcome::Applied(_)) {
+            return Err(Error::Internal(
+                "gift card refund not taken by the order".into(),
+            ));
+        }
         lock(tx, id).await?.2
     } else {
         fin
