@@ -45,7 +45,6 @@ These were also accepted and are optional or lower priority:
 
 These are real concerns or plausible risks. Fixing any of them would redesign behaviour or an API, which this review was not allowed to do.
 
-- The OIDC JWKS refresh is fetched while holding the write lock.
 - `X-Shop-Domain` header precedence over host-based tenant resolution.
 - Webhook replay idempotency.
 - There is no guard against running the server as a superuser login role. CI relies on superuser.
@@ -75,6 +74,7 @@ These are real concerns or plausible risks. Fixing any of them would redesign be
 - **Race between the payments sweep and dispute handling: accepted risk, no code change.** The sweep reads `refund_due_minor - dispute_unapplied_minor`, calls the provider, then records `refund_requested_minor`. A lost dispute that lands between the read and the provider call can refund the shopper a second time. A dispute filed after the refund went out cannot be prevented by the sweep either; Stripe treats it as a dispute on a refunded charge, answered with evidence of the refund. Watch for `auto_refund` events followed by a lost dispute on the same intent.
 - **Once-per-customer discount codes require sign-in** (password or SSO). The redemption is keyed on the customer account (`customer:<uuid>`), so editing the cart email no longer reuses a code. Guests see "sign in to use this discount code". Migration `20261226090000` rekeys past redemptions to their order's customer.
 - **Shoppers see an allow-list of order events.** Storefront order responses (`/customers/me/orders`, checkout, `/carts/{id}/order`) keep only `commercerack_order::SHOPPER_EVENTS` (placed, payment, fulfilled, cancelled); operator entries such as `payment_anomaly` and `refund_required` stay on the admin API.
+- **JWKS refetch runs outside the key-set lock.** A single-flight mutex serialises fetches; the `RwLock` is held only to check and swap, so tokens with a cached key keep verifying while a slow IdP answers (`slow_jwks_refetch_does_not_block_cached_keys`).
 
 ## Verification (branch head)
 
