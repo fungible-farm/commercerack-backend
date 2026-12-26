@@ -22,6 +22,11 @@ workflow-policy:
     python3 scripts/check_review_workflow.py .github/workflows/review.yml
     python3 -m unittest discover -s scripts -p 'test_*.py'
 
+# known vulnerabilities, unsound and yanked crates in Cargo.lock; unmaintained ones only warn.
+# needs cargo-audit >= 0.22 (older ones cannot read CVSS 4 advisories)
+audit:
+    cargo audit --deny unsound --deny yanked
+
 # DB-backed tests (RLS, catalog → cart → checkout → orders e2e); needs DATABASE_URL
 api-test:
     cargo test --workspace -- --ignored

@@ -1,0 +1,23 @@
+# Known vulnerabilities in Cargo.lock (RustSec). Daily too: an advisory can appear without a commit here.
+name: audit
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths: ["**/Cargo.toml", Cargo.lock, justfile, .github/workflows/audit.yml]
+  schedule:
+    - cron: "17 3 * * *"
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
+        with:
+          tool: just,cargo-audit
+      - run: just audit
