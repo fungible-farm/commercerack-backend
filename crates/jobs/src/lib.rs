@@ -101,6 +101,8 @@ pub async fn run(
     let relay = tokio::spawn(relay_loop(pool.clone(), bus, idle));
     let sessions = tokio::spawn(purge_sessions_loop(pool.clone(), PURGE_SESSIONS_EVERY));
     let imports = tokio::spawn(imports_loop(pool.clone(), idle.max(SHOPS_SWEEP_MIN)));
+    let carts = (sweeps.cart_ttl_days != 0)
+        .then(|| tokio::spawn(purge_carts_loop(pool.clone(), sweeps.cart_ttl_days)));
     let expiry = sweeps
         .pending_ttl
         .filter(|t| !t.is_zero())
@@ -117,7 +119,7 @@ pub async fn run(
     relay.abort();
     sessions.abort();
     imports.abort();
-    for h in [expiry, payments].into_iter().flatten() {
+    for h in [carts, expiry, payments].into_iter().flatten() {
         h.abort();
     }
     Ok(())
@@ -159,6 +161,8 @@ pub async fn payments_tick(s: &Sweeper) -> Result<Option<SweepReport>, commercer
 pub struct Sweeps {
     /// Reservation expiry (`CRK_ORDER_PENDING_TTL`); `None` or zero disables.
     pub pending_ttl: Option<Duration>,
+    /// Delete carts untouched for this many days (`CRK_CART_TTL_DAYS`); 0 = keep them.
+    pub cart_ttl_days: u32,
     /// Payment reconciliation (`commercerack_payments::sweep`) when Stripe or PayPal is configured.
     pub payments: Option<commercerack_payments::Config>,
 }
@@ -284,6 +288,39 @@ pub async fn purge_sessions_loop(pool: PgPool, every: Duration) {
             Err(e) => tracing::error!(error = %e, "session purge"),
         }
         tokio::time::sleep(every).await;
+    }
+}
+
+/// Carts deleted per shop per pass (the rest wait for the next pass).
+const PURGE_CARTS_BATCH: i64 = 10_000;
+
+/// Delete old carts of every shop: they hold emails and addresses, and anyone can create them.
+/// Returns how many were deleted.
+///
+/// # Errors
+/// Database failure (that shop's batch rolls back).
+pub async fn purge_carts(pool: &PgPool, days: u32) -> Result<u64, JobsError> {
+    let shops: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM shops ORDER BY id")
+        .fetch_all(pool)
+        .await?;
+    let mut n = 0;
+    for shop in shops {
+        let mut tx = commercerack_db::tenant_tx(pool, shop).await?;
+        n += commercerack_cart::purge(&mut tx, days, PURGE_CARTS_BATCH).await?;
+        tx.commit().await?;
+    }
+    Ok(n)
+}
+
+/// Run `purge_carts` every hour until aborted.
+async fn purge_carts_loop(pool: PgPool, days: u32) {
+    loop {
+        match purge_carts(&pool, days).await {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(carts = n, "purged old carts"),
+            Err(e) => tracing::error!(error = %e, "cart purge"),
+        }
+        tokio::time::sleep(Duration::from_hours(1)).await;
     }
 }
 

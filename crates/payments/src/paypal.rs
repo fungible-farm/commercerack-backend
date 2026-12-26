@@ -7,6 +7,7 @@
 use std::time::{Duration, Instant};
 
 use commercerack_core::Error;
+use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use tokio::sync::Mutex;
@@ -313,7 +314,7 @@ pub struct Client {
     http: reqwest::Client,
     base: String,
     id: String,
-    secret: String,
+    secret: secrecy::SecretString,
     token: Mutex<Option<(String, Instant)>>,
 }
 
@@ -353,7 +354,7 @@ impl Client {
         let req = self
             .http
             .post(format!("{}/v1/oauth2/token", self.base))
-            .basic_auth(&self.id, Some(&self.secret))
+            .basic_auth(&self.id, Some(self.secret.expose_secret()))
             .header("content-type", "application/x-www-form-urlencoded")
             .body("grant_type=client_credentials");
         let t: Token = read(req).await?;

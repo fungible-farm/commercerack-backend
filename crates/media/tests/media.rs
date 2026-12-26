@@ -3,7 +3,9 @@
 use std::io::Cursor;
 
 use commercerack_media::image_ops::{MAX_DIM, fit};
-use commercerack_media::{ImageKind, MediaError, Store, check, dimensions, sniff, thumbnail};
+use commercerack_media::{
+    ImageKind, MediaError, Store, accepted, check, dimensions, sniff, thumbnail,
+};
 use image::{DynamicImage, ImageFormat, RgbImage, RgbaImage};
 use proptest::prelude::*;
 use serde_json::Value;
@@ -42,6 +44,24 @@ fn check_cases() {
             _ => panic!("case needs want or err: {c}"),
         }
     }
+}
+
+#[test]
+fn a_format_without_a_decoder_is_refused() {
+    let small = [ImageKind::Jpeg, ImageKind::Png];
+    assert_eq!(accepted("image/png", &small), Ok(ImageKind::Png));
+    for m in ["image/gif", "image/webp", "text/html"] {
+        assert_eq!(
+            accepted(m, &small),
+            Err(MediaError::UnsupportedType(m.into()))
+        );
+    }
+    for k in small {
+        assert!(ImageKind::DECODED.contains(&k), "{k:?}");
+    }
+    let built = |k| ImageKind::DECODED.contains(&k);
+    assert_eq!(built(ImageKind::Gif), cfg!(feature = "gif"));
+    assert_eq!(built(ImageKind::Webp), cfg!(feature = "webp"));
 }
 
 #[test]

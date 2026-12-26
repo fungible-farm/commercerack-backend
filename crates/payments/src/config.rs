@@ -2,17 +2,20 @@
 //! 🤓 kept separate from commercerack_core::config so a shop without payment keys still boots.
 
 use figment::Figment;
-use figment::providers::{Env, Serialized};
+use figment::providers::Env;
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+/// `{:?}` of Config (or anything embedding it, e.g. jobs::Sweeps) redacts the `SecretString` fields.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct Config {
     /// `sk_test_…` / `rk_test_…`. 🚩 never commit; inject via env / secret store.
-    pub stripe_secret_key: String,
+    pub stripe_secret_key: SecretString,
     /// `pk_test_…`, exposed to the browser by `GET …/payments/config`.
     pub stripe_publishable_key: String,
     /// `whsec_…` from the dashboard webhook endpoint or `stripe listen`.
-    pub stripe_webhook_secret: String,
+    pub stripe_webhook_secret: SecretString,
     /// Override API base, e.g. a wiremock server in tests.
     pub stripe_api_base: Option<String>,
     /// `manual` = authorize now, capture later; anything else = automatic capture. Stripe only: PayPal
@@ -21,7 +24,7 @@ pub struct Config {
     /// REST app client id; public, the JS SDK runs with it.
     pub paypal_client_id: String,
     /// 🚩 never commit; inject via env / secret store.
-    pub paypal_client_secret: String,
+    pub paypal_client_secret: SecretString,
     /// Id of the app's webhook on `/webhooks/paypal`; not a secret, but deliveries verify against it.
     pub paypal_webhook_id: String,
     /// `sandbox` (default) or `live`.
@@ -46,53 +49,34 @@ pub struct ProviderStatus {
     pub capture_later: bool,
 }
 
-/// 🚩 manual Debug: `{:?}` of Config (or anything embedding it, e.g. jobs::Sweeps) must never print secrets.
-impl std::fmt::Debug for Config {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Config")
-            .field("stripe_secret_key", &"<redacted>")
-            .field("stripe_publishable_key", &self.stripe_publishable_key)
-            .field("stripe_webhook_secret", &"<redacted>")
-            .field("stripe_api_base", &self.stripe_api_base)
-            .field("payments_capture", &self.payments_capture)
-            .field("paypal_client_id", &self.paypal_client_id)
-            .field("paypal_client_secret", &"<redacted>")
-            .field("paypal_webhook_id", &self.paypal_webhook_id)
-            .field("paypal_env", &self.paypal_env)
-            .field("paypal_api_base", &self.paypal_api_base)
-            .finish()
-    }
-}
-
 impl Config {
     /// # Errors
     /// Malformed env values.
     pub fn from_env() -> Result<Self, Box<figment::Error>> {
-        Figment::from(Serialized::defaults(Config::default()))
-            .merge(Env::raw().only(&[
-                "stripe_secret_key",
-                "stripe_publishable_key",
-                "stripe_webhook_secret",
-                "stripe_api_base",
-                "payments_capture",
-                "paypal_client_id",
-                "paypal_client_secret",
-                "paypal_webhook_id",
-                "paypal_env",
-                "paypal_api_base",
-            ]))
-            .extract()
-            .map_err(Box::new)
+        Figment::from(Env::raw().only(&[
+            "stripe_secret_key",
+            "stripe_publishable_key",
+            "stripe_webhook_secret",
+            "stripe_api_base",
+            "payments_capture",
+            "paypal_client_id",
+            "paypal_client_secret",
+            "paypal_webhook_id",
+            "paypal_env",
+            "paypal_api_base",
+        ]))
+        .extract()
+        .map_err(Box::new)
     }
 
     #[must_use]
     pub fn stripe_enabled(&self) -> bool {
-        !self.stripe_secret_key.is_empty()
+        !self.stripe_secret_key.expose_secret().is_empty()
     }
 
     #[must_use]
     pub fn paypal_enabled(&self) -> bool {
-        !self.paypal_client_id.is_empty() && !self.paypal_client_secret.is_empty()
+        !self.paypal_client_id.is_empty() && !self.paypal_client_secret.expose_secret().is_empty()
     }
 
     #[must_use]
@@ -108,8 +92,8 @@ impl Config {
             ProviderStatus {
                 provider: "stripe".into(),
                 enabled: self.stripe_enabled(),
-                live: live(&self.stripe_secret_key),
-                webhook: !self.stripe_webhook_secret.is_empty(),
+                live: live(self.stripe_secret_key.expose_secret()),
+                webhook: !self.stripe_webhook_secret.expose_secret().is_empty(),
                 capture_later: self.manual_capture(),
             },
             ProviderStatus {
@@ -137,10 +121,11 @@ impl Config {
     /// # Errors
     /// The env var to fix.
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.stripe_enabled() && self.stripe_webhook_secret.is_empty() {
+        if self.stripe_enabled() && self.stripe_webhook_secret.expose_secret().is_empty() {
             return Err("STRIPE_WEBHOOK_SECRET is required when STRIPE_SECRET_KEY is set");
         }
-        if self.paypal_client_id.is_empty() != self.paypal_client_secret.is_empty() {
+        if self.paypal_client_id.is_empty() != self.paypal_client_secret.expose_secret().is_empty()
+        {
             return Err("PAYPAL_CLIENT_ID and PAYPAL_CLIENT_SECRET go together");
         }
         if self.paypal_enabled() && self.paypal_webhook_id.is_empty() {
@@ -164,6 +149,7 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::Config;
+    use secrecy::{ExposeSecret, SecretString};
 
     type Break = fn(&mut Config);
 
@@ -229,7 +215,7 @@ mod tests {
             jail.set_env("PAYMENTS_CAPTURE", "manual");
             jail.set_env("CRK_STRIPE_PUBLISHABLE_KEY", "ignored: prefixed");
             let c = Config::from_env().expect("config");
-            assert_eq!(c.stripe_secret_key, "sk_test_env");
+            assert_eq!(c.stripe_secret_key.expose_secret(), "sk_test_env");
             assert!(c.manual_capture());
             assert_eq!(c.stripe_publishable_key, "");
             Ok(())
@@ -273,8 +259,12 @@ mod tests {
         assert_eq!(ok.validate(), Ok(()));
         assert_eq!(Config::default().validate(), Ok(()), "no payments at all");
         let broken: [(&str, Break); 5] = [
-            ("STRIPE_WEBHOOK_SECRET", |c| c.stripe_webhook_secret.clear()),
-            ("PAYPAL_CLIENT_SECRET", |c| c.paypal_client_secret.clear()),
+            ("STRIPE_WEBHOOK_SECRET", |c| {
+                c.stripe_webhook_secret = SecretString::default();
+            }),
+            ("PAYPAL_CLIENT_SECRET", |c| {
+                c.paypal_client_secret = SecretString::default();
+            }),
             ("PAYPAL_CLIENT_ID", |c| c.paypal_client_id.clear()),
             ("PAYPAL_WEBHOOK_ID", |c| c.paypal_webhook_id.clear()),
             ("PAYPAL_ENV", |c| c.paypal_env = Some("production".into())),
@@ -286,7 +276,7 @@ mod tests {
         }
         assert!(
             !Config {
-                paypal_client_secret: String::new(),
+                paypal_client_secret: SecretString::default(),
                 ..ok
             }
             .paypal_enabled()

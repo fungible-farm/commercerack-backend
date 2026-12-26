@@ -36,6 +36,17 @@ impl ImageKind {
         }
     }
 
+    /// Formats this build can decode (cargo features `gif`, `webp`), so the ones staff may upload.
+    /// Files stored earlier in another format are still served.
+    pub const DECODED: &'static [ImageKind] = &[
+        ImageKind::Jpeg,
+        ImageKind::Png,
+        #[cfg(feature = "gif")]
+        ImageKind::Gif,
+        #[cfg(feature = "webp")]
+        ImageKind::Webp,
+    ];
+
     /// Content type from a file extension (for serving stored keys).
     #[must_use]
     pub fn from_ext(ext: &str) -> Option<ImageKind> {
@@ -104,11 +115,17 @@ pub fn check_size(size: usize, limit: usize) -> Result<(), MediaError> {
     Ok(())
 }
 
+/// The declared type, if it is one of `decoded` (callers pass [`ImageKind::DECODED`]).
+pub fn accepted(declared: &str, decoded: &[ImageKind]) -> Result<ImageKind, MediaError> {
+    ImageKind::from_mime(declared)
+        .filter(|k| decoded.contains(k))
+        .ok_or_else(|| MediaError::UnsupportedType(declared.into()))
+}
+
 /// Validate an upload: non-empty, `<= limit` bytes, declared type supported and equal to the sniffed type.
 pub fn check(declared: &str, b: &[u8], limit: usize) -> Result<ImageKind, MediaError> {
     check_size(b.len(), limit)?;
-    let want = ImageKind::from_mime(declared)
-        .ok_or_else(|| MediaError::UnsupportedType(declared.into()))?;
+    let want = accepted(declared, ImageKind::DECODED)?;
     let got = sniff(b).ok_or(MediaError::NotAnImage)?;
     if want != got {
         return Err(MediaError::Mismatch {

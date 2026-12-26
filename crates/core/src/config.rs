@@ -3,14 +3,17 @@
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
 
-use serde::{Deserialize, Serialize};
+use secrecy::SecretString;
+use serde::Deserialize;
 
 /// Zitadel event types that end a user's shop sessions by default (`CRK_OIDC_REVOKE_EVENTS`).
 pub const DEFAULT_OIDC_REVOKE_EVENTS: &str = "user.deactivated,user.locked,user.removed,user.token.removed,user.refresh.token.removed,user.human.signed.out";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Secrets are `SecretString`: `{:?}` prints them as redacted, and there is no `Serialize`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct Config {
-    pub database_url: String,
+    pub database_url: SecretString,
     /// Connection pool limit per process. On AWS Lambda every concurrent instance has its own pool: keep
     /// it small (1–2).
     pub db_max_connections: NonZeroU32,
@@ -22,6 +25,18 @@ pub struct Config {
     pub bind: SocketAddr,
     /// Customer/staff session lifetime in hours.
     pub session_ttl_hours: i64,
+    /// A staff session ends after this many hours without a request; 0 = only at its lifetime.
+    pub staff_idle_hours: i64,
+    /// Serve `/admin/api/v1`. Off on an instance that only faces shoppers.
+    #[serde(deserialize_with = "flag")]
+    pub serve_admin: bool,
+    /// Serve `/openapi.json` and `/docs`, which runs a script from a CDN. `commercerack openapi` prints the
+    /// same document.
+    #[serde(deserialize_with = "flag")]
+    pub serve_docs: bool,
+    /// Days until a cart nobody touched is deleted; its id also stops opening the order it became, unless the
+    /// customer is signed in. 0 = never.
+    pub cart_ttl_days: u32,
     /// Comma-separated CORS origins for the storefront; empty → none.
     pub cors_origins: String,
     /// EventBridge bus (name or ARN) that the worker sends order events to; its rules send the emails. Empty →
@@ -78,9 +93,9 @@ pub struct Config {
     pub oidc_issuers: String,
     /// Webhook signing keys of those issuers: `<issuer>|<key>,…` (the default issuer uses
     /// `CRK_OIDC_WEBHOOK_SIGNING_KEY`).
-    pub oidc_webhook_keys: String,
+    pub oidc_webhook_keys: SecretString,
     /// Zitadel Actions v2 target signing key for `POST /webhooks/zitadel` (revocation events); empty → 404.
-    pub oidc_webhook_signing_key: String,
+    pub oidc_webhook_signing_key: SecretString,
     /// Replay window for that webhook's `ZITADEL-Signature` timestamp, seconds; must be > 0 (each
     /// accepted delivery is also remembered for this long, so a replay inside it is dropped).
     pub oidc_webhook_tolerance_secs: i64,
@@ -124,6 +139,10 @@ impl Default for Config {
             allow_superuser_db: false,
             bind: SocketAddr::from(([0, 0, 0, 0], 8080)),
             session_ttl_hours: 24 * 30,
+            staff_idle_hours: 12,
+            serve_admin: true,
+            serve_docs: false,
+            cart_ttl_days: 90,
             cors_origins: String::new(),
             event_bus: String::new(),
             ses_region: String::new(),
@@ -147,8 +166,8 @@ impl Default for Config {
             oidc_issuer: String::new(),
             oidc_audiences: String::new(),
             oidc_issuers: String::new(),
-            oidc_webhook_keys: String::new(),
-            oidc_webhook_signing_key: String::new(),
+            oidc_webhook_keys: SecretString::default(),
+            oidc_webhook_signing_key: SecretString::default(),
             oidc_webhook_tolerance_secs: 300,
             oidc_revoke_events: DEFAULT_OIDC_REVOKE_EVENTS.into(),
             entra_issuer: String::new(),
@@ -161,7 +180,7 @@ impl Default for Config {
 
 impl Config {
     pub fn load() -> Result<Self, Box<figment::Error>> {
-        use figment::providers::{Env, Serialized};
+        use figment::providers::Env;
         if std::env::var_os("CRK_TRUST_FORWARDED_FOR").is_some() {
             // removed (review round 2 F2): leftmost X-Forwarded-For is client-controlled
             return Err(Box::new(figment::Error::from(
@@ -170,8 +189,7 @@ impl Config {
                     .to_owned(),
             )));
         }
-        let cfg: Self = figment::Figment::from(Serialized::defaults(Self::default()))
-            .merge(Env::prefixed("CRK_"))
+        let cfg: Self = figment::Figment::from(Env::prefixed("CRK_"))
             .extract()
             .map_err(Box::new)?;
         if cfg.oidc_webhook_tolerance_secs <= 0 {
@@ -203,6 +221,23 @@ mod tests {
             assert_eq!(Config::load().expect("env").db_max_connections.get(), 2);
             jail.set_env("CRK_DB_MAX_CONNECTIONS", "0");
             assert!(Config::load().is_err(), "a pool of 0 could never connect");
+            Ok(())
+        });
+    }
+
+    #[test]
+    #[allow(clippy::result_large_err)] // figment::Jail closures return figment::Error
+    fn secrets_are_read_but_not_printed() {
+        use secrecy::ExposeSecret;
+        figment::Jail::expect_with(|jail| {
+            jail.clear_env();
+            jail.set_env("CRK_DATABASE_URL", "postgres://u:hunter2@h/d");
+            jail.set_env("CRK_OIDC_WEBHOOK_KEYS", "https://a|hunter2");
+            jail.set_env("CRK_OIDC_WEBHOOK_SIGNING_KEY", "hunter2");
+            let c = Config::load().expect("env");
+            assert_eq!(c.database_url.expose_secret(), "postgres://u:hunter2@h/d");
+            assert_eq!(c.oidc_webhook_signing_key.expose_secret(), "hunter2");
+            assert!(!format!("{c:?}").contains("hunter2"), "{c:?}");
             Ok(())
         });
     }

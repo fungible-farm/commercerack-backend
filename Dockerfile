@@ -4,8 +4,10 @@ FROM rust:1-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
+# cargo features: `lambda` is for the AWS bundle, not for this image
+ARG FEATURES=ssm,gif,webp
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/src/target \
-    cargo build --release --locked -p commercerack-server && cp target/release/commercerack-server /commercerack
+    cargo build --release --locked -p commercerack-server --no-default-features --features "$FEATURES" && cp target/release/commercerack-server /commercerack
 
 FROM gcr.io/distroless/cc-debian12:nonroot
 COPY --from=build /commercerack /usr/local/bin/commercerack

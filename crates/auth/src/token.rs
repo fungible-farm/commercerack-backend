@@ -46,7 +46,19 @@ pub async fn create_session(
     subject_id: Id,
     ttl_hours: i64,
 ) -> Result<String, Error> {
-    insert_session(pool, shop_id, kind, subject_id, ttl_hours, None).await
+    insert_session(pool, shop_id, kind, subject_id, ttl_hours, None, None).await
+}
+
+/// [`create_session`] for staff: it also ends after `idle_hours` without a request (0 = no such limit).
+pub async fn create_staff_session(
+    pool: &PgPool,
+    shop_id: Id,
+    staff_id: Id,
+    ttl_hours: i64,
+    idle_hours: i64,
+) -> Result<String, Error> {
+    let idle = Some(idle_hours).filter(|h| *h != 0);
+    insert_session(pool, shop_id, Kind::Staff, staff_id, ttl_hours, idle, None).await
 }
 
 /// Like [`create_session`], remembering the IdP login `(issuer, subject)` it came from, so an IdP
@@ -59,7 +71,7 @@ pub async fn create_idp_session(
     ttl_hours: i64,
     idp: (&str, &str),
 ) -> Result<String, Error> {
-    insert_session(pool, shop_id, kind, subject_id, ttl_hours, Some(idp)).await
+    insert_session(pool, shop_id, kind, subject_id, ttl_hours, None, Some(idp)).await
 }
 
 async fn insert_session(
@@ -68,17 +80,26 @@ async fn insert_session(
     kind: Kind,
     subject_id: Id,
     ttl_hours: i64,
+    idle_hours: Option<i64>,
     idp: Option<(&str, &str)>,
 ) -> Result<String, Error> {
     let t = generate();
-    sqlx::query("INSERT INTO sessions (token_hash, shop_id, kind, subject_id, expires_at, idp_issuer, idp_subject) VALUES ($1, $2, $3, $4, $5, $6, $7)")
+    // with an idle limit, `expires_at` moves with use (see lookup_session), up to `ends_at`
+    let ends = Utc::now() + Duration::hours(ttl_hours);
+    let expires = idle_hours.map_or(ends, |h| ends.min(Utc::now() + Duration::hours(h)));
+    sqlx::query(
+        "INSERT INTO sessions (token_hash, shop_id, kind, subject_id, expires_at, idp_issuer, idp_subject, ends_at, idle_ttl) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9 * interval '1 hour')",
+    )
         .bind(digest(&t))
         .bind(shop_id)
         .bind(kind.as_str())
         .bind(subject_id)
-        .bind(Utc::now() + Duration::hours(ttl_hours))
+        .bind(expires)
         .bind(idp.map(|i| i.0))
         .bind(idp.map(|i| i.1))
+        .bind(ends)
+        .bind(idle_hours)
         .execute(pool)
         .await
         .db()?;
@@ -108,43 +129,84 @@ pub async fn revoke_session(pool: &PgPool, token: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// `(shop_id, subject_id)` for a live session of `kind`.
+/// `(shop_id, subject_id)` for a live session of `kind`. Use keeps a session with an idle limit alive.
 pub async fn lookup_session(
     pool: &PgPool,
     token: &str,
     kind: Kind,
 ) -> Result<Option<(Id, Id)>, Error> {
-    sqlx::query_as("SELECT shop_id, subject_id FROM sessions WHERE token_hash = $1 AND kind = $2 AND expires_at > now()")
+    // `stale`: a twentieth of the idle time has passed, so a busy session is not written on every request
+    let row: Option<(Id, Id, bool)> = sqlx::query_as(
+        "SELECT shop_id, subject_id, \
+           idle_ttl IS NOT NULL AND expires_at < least(ends_at, now() + idle_ttl * 0.95) \
+         FROM sessions WHERE token_hash = $1 AND kind = $2 AND expires_at > now()",
+    )
+    .bind(digest(token))
+    .bind(kind.as_str())
+    .fetch_optional(pool)
+    .await
+    .db()?;
+    if let Some((_, _, true)) = row {
+        sqlx::query(
+            "UPDATE sessions SET expires_at = least(ends_at, now() + idle_ttl) WHERE token_hash = $1 AND expires_at > now()",
+        )
         .bind(digest(token))
-        .bind(kind.as_str())
-        .fetch_optional(pool)
+        .execute(pool)
         .await
-        .db()
+        .db()?;
+    }
+    Ok(row.map(|(shop, subject, _)| (shop, subject)))
 }
 
-/// Create an admin API key; returns `(id, plaintext token)`.
+/// Longest life of an API key, and what it gets when nobody asks for another.
+pub const API_KEY_MAX_DAYS: u32 = 730;
+pub const API_KEY_DEFAULT_DAYS: u32 = 365;
+
+/// A key just made; `token` is not stored and cannot be shown again.
+pub struct NewKey {
+    pub id: Id,
+    pub token: String,
+    pub expires_at: chrono::DateTime<Utc>,
+}
+
+/// Create an admin API key that works for `days`.
+///
+/// # Errors
+/// `Invalid`: an owner key, or `days` outside 1 to [`API_KEY_MAX_DAYS`].
 pub async fn create_api_key(
     pool: &PgPool,
     shop_id: Id,
     name: &str,
     role: Role,
-) -> Result<(Id, String), Error> {
+    days: u32,
+) -> Result<NewKey, Error> {
     if role == Role::Owner {
         return Err(Error::invalid("api keys cannot have owner role"));
     }
-    let (id, t) = (new_id(), generate());
-    sqlx::query(
-        "INSERT INTO api_keys (token_hash, id, shop_id, name, role) VALUES ($1, $2, $3, $4, $5)",
+    if !(1..=API_KEY_MAX_DAYS).contains(&days) {
+        return Err(Error::invalid(format!(
+            "expires_in_days must be 1 to {API_KEY_MAX_DAYS}"
+        )));
+    }
+    let (id, token) = (new_id(), generate());
+    let expires_at = sqlx::query_scalar(
+        "INSERT INTO api_keys (token_hash, id, shop_id, name, role, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, now() + $6 * interval '1 day') RETURNING expires_at",
     )
-    .bind(digest(&t))
+    .bind(digest(&token))
     .bind(id)
     .bind(shop_id)
     .bind(name)
     .bind(role.as_str())
-    .execute(pool)
+    .bind(i64::from(days))
+    .fetch_one(pool)
     .await
     .db()?;
-    Ok((id, t))
+    Ok(NewKey {
+        id,
+        token,
+        expires_at,
+    })
 }
 
 /// An admin API key without its secret.
@@ -156,6 +218,8 @@ pub struct ApiKey {
     pub role: String,
     pub created_at: chrono::DateTime<Utc>,
     pub last_used_at: Option<chrono::DateTime<Utc>>,
+    /// The key stops working then. Null: made before keys expired; replace it.
+    pub expires_at: Option<chrono::DateTime<Utc>>,
     /// Set when the key was revoked; it no longer works.
     pub revoked_at: Option<chrono::DateTime<Utc>>,
 }
@@ -163,8 +227,8 @@ pub struct ApiKey {
 /// The shop's keys: working ones first, then newest first.
 pub async fn list_api_keys(pool: &PgPool, shop_id: Id) -> Result<Vec<ApiKey>, Error> {
     sqlx::query_as(
-        "SELECT id, name, role, created_at, last_used_at, revoked_at FROM api_keys WHERE shop_id = $1 \
-         ORDER BY revoked_at IS NOT NULL, id DESC",
+        "SELECT id, name, role, created_at, last_used_at, expires_at, revoked_at FROM api_keys WHERE shop_id = $1 \
+         ORDER BY revoked_at IS NOT NULL OR coalesce(expires_at <= now(), false), id DESC",
     )
     .bind(shop_id)
     .fetch_all(pool)
@@ -201,13 +265,14 @@ pub async fn staff_sessions(pool: &PgPool, shop_id: Id) -> Result<Vec<(Id, i64)>
     .db()
 }
 
-/// `(shop_id, key_id, role, key name)` for a non-revoked key; bumps last_used_at.
+/// `(shop_id, key_id, role, key name)` for a key neither revoked nor expired; bumps last_used_at.
 pub async fn lookup_api_key(
     pool: &PgPool,
     token: &str,
 ) -> Result<Option<(Id, Id, Role, String)>, Error> {
     let row: Option<(Id, Id, String, String)> = sqlx::query_as(
-        "UPDATE api_keys SET last_used_at = now() WHERE token_hash = $1 AND revoked_at IS NULL RETURNING shop_id, id, role, name",
+        "UPDATE api_keys SET last_used_at = now() WHERE token_hash = $1 AND revoked_at IS NULL \
+         AND coalesce(expires_at > now(), true) RETURNING shop_id, id, role, name",
     )
     .bind(digest(token))
     .fetch_optional(pool)

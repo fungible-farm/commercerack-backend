@@ -42,8 +42,8 @@ commercerack-payments = { path = "crates/payments" }
 commercerack-events = { path = "crates/events" }
 commercerack-notify = { path = "crates/notify" }
 commercerack-jobs = { path = "crates/jobs" }
-commercerack-media = { path = "crates/media" }
-commercerack-api = { path = "crates/api" }
+commercerack-media = { path = "crates/media", default-features = false }
+commercerack-api = { path = "crates/api", default-features = false }
 anyhow = "1"
 argon2 = { version = "0.5", features = ["std"] }
 axum = { version = "0.8", features = ["multipart"] }
@@ -58,6 +58,7 @@ rand = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+secrecy = { version = "0.10", features = ["serde"] } # settings that must not reach a log
 sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls", "migrate", "macros", "uuid", "chrono", "json"] }
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"] }
@@ -65,7 +66,7 @@ tower = { version = "0.5", features = ["util"] }
 axum-server = { version = "0.9", default-features = false } # axum::serve has no header timeout
 hyper-util = { version = "0.1", features = ["tokio"] }
 tokio-stream = "0.1"
-tower-http = { version = "0.6", features = ["trace", "cors", "timeout"] }
+tower-http = { version = "0.6", features = ["trace", "cors", "set-header", "timeout"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 utoipa = { version = "5", features = ["axum_extras", "uuid", "chrono"] }
@@ -78,7 +79,7 @@ proptest = "1.12"
 wiremock = "0.6"
 lettre = { version = "0.11.26", default-features = false, features = ["builder"] } # MIME only; SES sends
 object_store = { version = "0.14", default-features = false, features = ["fs", "aws-base", "reqwest", "ring"] }
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] } # gif, webp: features of commercerack-media
 bytes = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] } # TLS for object_store S3; ring provider (no aws-lc)
 minijinja = { version = "3", features = ["serde", "fuel"] }

@@ -274,7 +274,7 @@ async fn webhook_key_selects_the_issuer(pool: PgPool) {
         media_store: "memory:".into(),
         oidc_issuers: b.uri(),
         oidc_webhook_signing_key: "key-a".into(),
-        oidc_webhook_keys: format!("{}|key-b, https://not-allowed.example|key-x", b.uri()),
+        oidc_webhook_keys: format!("{}|key-b, https://not-allowed.example|key-x", b.uri()).into(),
         ..Config::default()
     };
     let default = Verifier::new(OidcConfig {

@@ -217,12 +217,12 @@ async fn login(
     let mut t = tx(&st, shop_id).await?;
     audit::record_sign_in(&mut t, shop_id, uid, "password").await?;
     commit(t).await?;
-    let token = token::create_session(
+    let token = token::create_staff_session(
         &st.pool,
         shop_id,
-        token::Kind::Staff,
         uid,
         st.cfg.session_ttl_hours,
+        st.cfg.staff_idle_hours,
     )
     .await?;
     st.limits.login_succeeded(&ip, &scope, &b.email);
@@ -300,12 +300,12 @@ async fn entra_login(
     };
     audit::record_sign_in(&mut db, shop_id, uid, "entra").await?;
     commit(db).await?;
-    let token = token::create_session(
+    let token = token::create_staff_session(
         &st.pool,
         shop_id,
-        token::Kind::Staff,
         uid,
         st.cfg.entra_session_ttl_hours,
+        st.cfg.staff_idle_hours,
     )
     .await?;
     tracing::info!(target: "audit", event = "admin.login", method = "entra", outcome = "success",
@@ -558,11 +558,14 @@ async fn audit_log(
 pub struct NewApiKey {
     pub name: String,
     pub role: Role,
+    /// 1 to 730; 365 when left out.
+    pub expires_in_days: Option<u32>,
 }
 
 #[derive(Serialize, ToSchema)]
 pub struct ApiKeyCreated {
     pub id: Uuid,
+    pub expires_at: chrono::DateTime<chrono::Utc>,
     /// Shown once; store it securely.
     pub token: String,
 }
@@ -581,8 +584,14 @@ async fn create_api_key(
     // `api_keys` is out of reach of the tenant tx, so the entry is committed first: a key never exists
     // unrecorded. One connection at a time (Lambda pools hold 1-2).
     commit(staff_tx(&st, &s).await?).await?;
-    let (id, token) = token::create_api_key(&st.pool, s.shop_id, &b.name, b.role).await?;
-    Ok((StatusCode::CREATED, Json(ApiKeyCreated { id, token })))
+    let days = b.expires_in_days.unwrap_or(token::API_KEY_DEFAULT_DAYS);
+    let k = token::create_api_key(&st.pool, s.shop_id, &b.name, b.role, days).await?;
+    let created = ApiKeyCreated {
+        id: k.id,
+        expires_at: k.expires_at,
+        token: k.token,
+    };
+    Ok((StatusCode::CREATED, Json(created)))
 }
 
 // ------------------------------------------------------------------ catalog

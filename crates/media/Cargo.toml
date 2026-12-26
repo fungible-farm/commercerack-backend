@@ -6,6 +6,12 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["gif", "webp"]
+# formats staff may upload; each one is a decoder that reads untrusted bytes
+gif = ["image/gif"]
+webp = ["image/webp"]
+
 [dependencies]
 bytes.workspace = true
 image.workspace = true

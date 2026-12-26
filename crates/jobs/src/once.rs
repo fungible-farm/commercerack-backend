@@ -8,8 +8,8 @@ use commercerack_payments::sweep::{SweepReport, Sweeper};
 use sqlx::PgPool;
 
 use crate::{
-    Bus, JobsError, RELAY_BATCH, Sweeps, expire_pending, imports, payments_tick, purge_sessions,
-    relay_once,
+    Bus, JobsError, RELAY_BATCH, Sweeps, expire_pending, imports, payments_tick, purge_carts,
+    purge_sessions, relay_once,
 };
 
 /// Batches relayed per pass (the rest waits for the next pass).
@@ -29,11 +29,13 @@ pub struct PassReport {
     pub relayed: usize,
     /// Expired sessions deleted.
     pub sessions: u64,
+    /// Old carts deleted.
+    pub carts: u64,
     /// Batches of CSV imports applied.
     pub imports: usize,
 }
 
-/// Run every sweep once: payments, unpaid-order expiry, outbox relay, session purge, CSV imports.
+/// Run every sweep once: payments, unpaid-order expiry, outbox relay, session and cart purge, CSV imports.
 /// Payments go first, so an order whose webhook was missed is paid instead of expired.
 /// Passes may overlap: rows are claimed with `SKIP LOCKED`.
 ///
@@ -54,6 +56,9 @@ pub async fn run_once(pool: &PgPool, bus: &Bus, sweeps: &Sweeps) -> Result<PassR
     }
     report.relayed = failed.keep("relay", relay(pool, bus).await);
     report.sessions = failed.keep("sessions", purge_sessions(pool).await);
+    if sweeps.cart_ttl_days != 0 {
+        report.carts = failed.keep("carts", purge_carts(pool, sweeps.cart_ttl_days).await);
+    }
     // last: it takes all the time it gets, and goes on in the next pass
     report.imports = failed.keep("imports", imports(pool, IMPORTS_PER_PASS).await);
     failed.into_result().map(|()| report)

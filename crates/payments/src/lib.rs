@@ -22,6 +22,7 @@ pub mod sweep;
 use commercerack_core::Error;
 pub use config::Config;
 pub use http::{PaymentsApi, PaymentsState, storefront_routes, webhook_routes};
+use secrecy::ExposeSecret;
 
 /// Longest wait for one HTTP request to a payment provider.
 pub(crate) const HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
@@ -35,7 +36,8 @@ pub fn stripe_client(cfg: &Config) -> Result<Option<stripe::Client>, Error> {
         return Ok(None);
     }
     // the library waits forever by default, and one call that hangs would stop the payments sweep
-    let mut b = stripe::ClientBuilder::new(cfg.stripe_secret_key.clone()).timeout(HTTP_TIMEOUT);
+    let mut b =
+        stripe::ClientBuilder::new(cfg.stripe_secret_key.expose_secret()).timeout(HTTP_TIMEOUT);
     if let Some(url) = &cfg.stripe_api_base {
         b = b.url(url.clone());
     }

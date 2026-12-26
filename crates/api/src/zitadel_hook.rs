@@ -5,6 +5,7 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use commercerack_core::Error;
+use secrecy::ExposeSecret;
 use serde::Deserialize;
 
 use crate::AppState;
@@ -25,17 +26,18 @@ fn webhook_keys(st: &AppState) -> Vec<(String, String)> {
     let mut keys: Vec<(String, String)> = st
         .cfg
         .oidc_webhook_keys
+        .expose_secret()
         .split(',')
         .filter_map(|p| p.trim().rsplit_once('|'))
         .filter(|(i, k)| !k.is_empty() && st.oidc.is_allowed(i))
         .map(|(i, k)| (i.to_owned(), k.to_owned()))
         .collect();
     if let Some(d) = st.oidc.default_verifier()
-        && !st.cfg.oidc_webhook_signing_key.is_empty()
+        && !st.cfg.oidc_webhook_signing_key.expose_secret().is_empty()
     {
         keys.push((
             d.config().issuer.clone(),
-            st.cfg.oidc_webhook_signing_key.clone(),
+            st.cfg.oidc_webhook_signing_key.expose_secret().to_owned(),
         ));
     }
     keys

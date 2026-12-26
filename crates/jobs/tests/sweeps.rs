@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use commercerack_core::new_id;
 use commercerack_db::{MIGRATOR, tenant_tx};
-use commercerack_jobs::{Bus, Sweeps, payments_tick, run};
+use commercerack_jobs::{Bus, Sweeps, payments_tick, run, run_once};
 use commercerack_payments::Config;
 use commercerack_payments::ledger::{self, NewIntent};
 use commercerack_payments::sweep::{SweepReport, Sweeper};
@@ -134,7 +134,7 @@ async fn worker_expires_pending_orders(pool: PgPool) {
 
     let zero = Sweeps {
         pending_ttl: Some(Duration::ZERO),
-        payments: None,
+        ..Sweeps::default()
     };
     let mut polls = 0;
     let ran = with_worker(&pool, zero, || {
@@ -153,7 +153,7 @@ async fn worker_expires_pending_orders(pool: PgPool) {
 
     let ttl = Sweeps {
         pending_ttl: Some(Duration::from_mins(1)),
-        payments: None,
+        ..Sweeps::default()
     };
     let expired = with_worker(&pool, ttl, || {
         let pool = pool.clone();
@@ -201,8 +201,8 @@ async fn worker_sweeps_payments(pool: PgPool) {
     tx.commit().await.expect("commit");
 
     let sweeps = Sweeps {
-        pending_ttl: None,
         payments: Some(cfg.clone()),
+        ..Sweeps::default()
     };
     let swept = with_worker(&pool, sweeps, || {
         let pool = pool.clone();
@@ -312,4 +312,59 @@ async fn worker_purges_expired_sessions(pool: PgPool) {
     })
     .await;
     assert!(purged, "worker purges expired sessions");
+}
+
+/// Carts changed 100 and 80 days ago; returns the newer one.
+async fn two_carts(pool: &PgPool, shop: Uuid) -> Uuid {
+    let kept = Uuid::new_v4();
+    for (id, days) in [(Uuid::new_v4(), 100), (kept, 80)] {
+        sqlx::query(
+            "INSERT INTO carts (id, shop_id, email, currency, updated_at) \
+             VALUES ($1, $2, 'ada@x.test', 'USD', now() - $3 * interval '1 day')",
+        )
+        .bind(id)
+        .bind(shop)
+        .bind(days)
+        .execute(pool)
+        .await
+        .expect("cart");
+    }
+    kept
+}
+
+async fn carts(pool: &PgPool) -> Vec<Uuid> {
+    sqlx::query_scalar("SELECT id FROM carts")
+        .fetch_all(pool)
+        .await
+        .expect("carts")
+}
+
+/// `run` deletes old carts, and none with a limit of 0; so does one pass.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn old_carts_are_deleted(pool: PgPool) {
+    let (shop, _) = shop_with_order(&pool).await;
+    let kept = two_carts(&pool, shop).await;
+    let limit = |cart_ttl_days| Sweeps {
+        cart_ttl_days,
+        ..Sweeps::default()
+    };
+    let off = run_once(&pool, &Bus::Log, &limit(0)).await.expect("pass");
+    assert_eq!((off.carts, carts(&pool).await.len()), (0, 2));
+    let mut polls = 0;
+    with_worker(&pool, limit(0), || {
+        polls += 1;
+        async move { polls > 5 }
+    })
+    .await;
+    assert_eq!(carts(&pool).await.len(), 2, "0 keeps them");
+
+    let one = run_once(&pool, &Bus::Log, &limit(90)).await.expect("pass");
+    assert_eq!((one.carts, carts(&pool).await), (1, vec![kept]));
+    let gone = with_worker(&pool, limit(70), || {
+        let pool = pool.clone();
+        async move { carts(&pool).await.is_empty() }
+    })
+    .await;
+    assert!(gone, "the worker's loop deletes too");
 }
