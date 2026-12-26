@@ -4,6 +4,7 @@ description = "CSV export and resumable CSV import of products, stock, customers
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 rust-version.workspace = true
 
 [dependencies]

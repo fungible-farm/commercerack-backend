@@ -4,6 +4,7 @@ description = "product media: magic-byte sniffing, thumbnails (image), object_st
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 rust-version.workspace = true
 
 [dependencies]

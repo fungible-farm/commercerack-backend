@@ -4,6 +4,7 @@ description = "shipping zones + rates (flat, weight-tiered, price-tiered, free-o
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 rust-version.workspace = true
 
 [dependencies]

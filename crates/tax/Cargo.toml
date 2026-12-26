@@ -4,6 +4,7 @@ description = "tax rates by country/province and half-even tax computation"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 rust-version.workspace = true
 
 [dependencies]

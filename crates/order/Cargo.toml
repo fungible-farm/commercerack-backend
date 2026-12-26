@@ -4,6 +4,7 @@ description = "checkout -> order, financial/fulfillment state machines"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 rust-version.workspace = true
 
 [dependencies]

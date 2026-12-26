@@ -4,6 +4,7 @@ description = "sqlx Postgres pool, migrations, tenant-scoped transactions"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 rust-version.workspace = true
 
 [dependencies]
