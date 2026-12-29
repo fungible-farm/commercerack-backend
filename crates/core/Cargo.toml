@@ -4,6 +4,7 @@ description = "Shared primitives: uuid v7 ids, integer money, errors, config"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 rust-version.workspace = true
 
 [features]

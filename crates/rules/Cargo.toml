@@ -4,6 +4,7 @@ description = "Pure business rules shared by the server and the browser (wasm32)
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 rust-version.workspace = true
 
 [features]
